@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from scripts.s3_conformance_runner import (
     RawCaseResult,
     classify_case,
     execute_ceph_s3_tests,
+    execute_minio_mint,
     load_profile,
     main as runner_main,
     parse_junit_xml,
@@ -361,6 +363,42 @@ class S3ConformanceRunnerTests(unittest.TestCase):
 
         scrubbed = redact_secrets(f"aws_secret_access_key = {sk}", [ak, sk])
         self.assertNotIn(sk, scrubbed)
+
+    def test_mint_checks_each_runner_exit_and_uses_the_sdk_log_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mint = root / "mint"
+            out = root / "results"
+            out.mkdir()
+            targets = ["aws-sdk-go", "aws-sdk-java", "s3cmd", "awscli"]
+            scripts = {
+                "aws-sdk-go-v2": '''set -eu
+[[ "$PWD" == */aws-sdk-go-v2 && $# == 2 && "$SERVER_REGION" == eu-west-1 ]]
+echo "$SECRET_KEY" >"$2"
+echo "$SECRET_KEY" >"$AWS_SHARED_CREDENTIALS_FILE"
+echo '{"name":"aws-sdk-go-v2","function":"PutObject","status":"PASS"}' >"$1"''',
+                "aws-sdk-java-v2": "exit 7",
+                "s3cmd": "exit 0",
+                "awscli": '''echo '{"name":"awscli","function":"GetObject","status":"PASS"}' >"$1"
+exit 1''',
+            }
+            for name, source in scripts.items():
+                script = mint / "run" / "core" / name / "run.sh"
+                script.parent.mkdir(parents=True)
+                script.write_text(source)
+            stale = out / "mint-logs" / "s3cmd" / "log.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_text('{"name":"s3cmd","function":"stale","status":"PASS"}')
+            profile = replace(self.profile, mint_allowed_targets=targets)
+            rows = execute_minio_mint(mint_dir=mint, profile=profile, endpoint="http://127.0.0.1:9000",
+                                      region="eu-west-1", access_key="fixture-access", secret_key="fixture-secret",
+                                      tls_ca_bundle=None, output_dir=out, secrets=["fixture-secret"])
+            self.assertEqual([r.case_id for r in rows if r.raw_status == "fail"],
+                             ["aws-sdk-java::run.sh", "s3cmd::run.sh", "awscli::run.sh"])
+            self.assertEqual(classify_case(rows[0], profile).category, CATEGORY_PASS)
+            self.assertEqual(classify_case(replace(rows[0], raw_status="fail"), profile).category, CATEGORY_REGRESSION)
+            self.assertFalse(any("stale" in row.case_id for row in rows))
+            self.assertFalse(any("fixture-secret" in f.read_text() for f in out.rglob("*") if f.is_file()))
 
     def test_execute_minio_mint_runs_only_allowed_targets_and_records_excluded_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -42,6 +42,7 @@ ALL_CATEGORIES = (
 SUITE_CEPH = "ceph-s3-tests"
 SUITE_MINT = "minio-mint"
 CEPH_PACKAGES = ("s3tests", "s3tests_boto3")
+MINT_SDK_V2 = {"aws-sdk-go": "aws-sdk-go-v2", "aws-sdk-java": "aws-sdk-java-v2"}
 
 DEFAULT_PROFILE_PATH = (
     Path(__file__).resolve().parent.parent / "configs" / "s3-conformance-rustfs-profile.json"
@@ -357,7 +358,9 @@ def _match_vendor_exclusion(case: RawCaseResult, profile: LoadedProfile) -> str 
         target = case.target.strip()
         if target and target in profile.mint_excluded_targets:
             return f"Excluded MinIO/KES proprietary Mint target: {target}"
-        if target and profile.mint_allowed_targets and target not in profile.mint_allowed_targets:
+        allowed = set(profile.mint_allowed_targets)
+        allowed.update(MINT_SDK_V2[name] for name in profile.mint_allowed_targets if name in MINT_SDK_V2)
+        if target and allowed and target not in allowed:
             return f"Target {target!r} is outside allowed AWS S3 SDK Mint targets"
         probe_text = f"{target}::{case.case_id} {case.message}"
         for pat in profile.mint_exclude_patterns:
@@ -397,6 +400,11 @@ def _is_in_passing_baseline(case: RawCaseResult, profile: LoadedProfile) -> bool
     candidates = set(names) | {f"{case.suite}::{name}" for name in names}
     if case.target and not case.case_id.startswith(f"{case.target}::"):
         candidates.add(f"{case.target}::{case.case_id}")
+    if case.suite == SUITE_MINT:
+        for name, versioned in MINT_SDK_V2.items():
+            if case.case_id.startswith(versioned + "::"):
+                alias = name + case.case_id[len(versioned):]
+                candidates.update((alias, f"{case.suite}::{alias}"))
     return bool(candidates & profile.passing_baseline_cases)
 
 
@@ -717,6 +725,7 @@ def execute_minio_mint(
     endpoint: str,
     access_key: str,
     secret_key: str,
+    region: str = "us-east-1",
     tls_ca_bundle: Path | None,
     output_dir: Path,
     secrets: Sequence[str],
@@ -726,68 +735,59 @@ def execute_minio_mint(
         raise ConformanceConfigError(f"--mint-dir does not exist: {mint_dir}")
 
     host, port, is_secure = parse_endpoint_components(endpoint)
-    mint_log_dir = output_dir / "mint-logs"
+    mint_dir = mint_dir.resolve()
+    mint_log_dir = (output_dir / "mint-logs").resolve()
     mint_log_dir.mkdir(parents=True, exist_ok=True)
     combined_jsonl = output_dir / "mint-results.jsonl"
     collected_lines: list[str] = []
 
     for target in profile.mint_allowed_targets:
         target_script = mint_dir / "run" / "core" / target / "run.sh"
+        if not target_script.is_file() and target in MINT_SDK_V2:
+            target_script = mint_dir / "run" / "core" / MINT_SDK_V2[target] / "run.sh"
         mint_entrypoint = mint_dir / "entrypoint.sh"
         target_log_dir = mint_log_dir / target
         target_log_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target_log_dir) as scratch:
+            work = Path(scratch)
+            raw_log, error_log = work / "log.json", work / "error.log"
+            if target_script.is_file():
+                cmd = ["bash", str(target_script), str(raw_log), str(error_log)]
+                cwd = target_script.parent
+            elif mint_entrypoint.is_file():
+                cmd = ["bash", str(mint_entrypoint), target]
+                cwd = mint_dir
+            else:
+                raise ConformanceConfigError(f"Mint target runner not found for {target!r} under {mint_dir}")
+            env = {
+                **os.environ,
+                "SERVER_ENDPOINT": f"{host}:{port}", "SERVER_REGION": region,
+                "ACCESS_KEY": access_key, "SECRET_KEY": secret_key,
+                "ENABLE_HTTPS": "1" if is_secure else "0",
+                "ENABLE_VIRTUAL_STYLE": os.environ.get("ENABLE_VIRTUAL_STYLE", "0"),
+                "MINT_MODE": "core", "MINT_LOG_DIR": scratch,
+                "MINT_DATA_DIR": os.environ.get("MINT_DATA_DIR", str(mint_dir / "data")),
+                "AWS_CONFIG_FILE": str(work / "aws-config"),
+                "AWS_SHARED_CREDENTIALS_FILE": str(work / "aws-credentials"),
+            }
+            if tls_ca_bundle is not None:
+                env["SSL_CERT_FILE"] = str(tls_ca_bundle.resolve())
+                env["AWS_CA_BUNDLE"] = str(tls_ca_bundle.resolve())
+            completed = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+            if raw_log.is_file():
+                lines = raw_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            else:
+                lines = [line.strip() for line in completed.stdout.splitlines() if line.strip().startswith("{")]
+            lines = [redact_secrets(line, secrets) for line in lines if line.strip()]
+            diagnostic = error_log.read_text(encoding="utf-8", errors="replace") if error_log.is_file() else completed.stderr
         log_file = target_log_dir / "log.json"
-
-        if target_script.is_file():
-            cmd = ["bash", str(target_script)]
-        elif mint_entrypoint.is_file():
-            cmd = ["bash", str(mint_entrypoint), target]
-        else:
-            raise ConformanceConfigError(
-                f"Mint target runner not found for {target!r} under {mint_dir}"
-            )
-
-        env = {
-            **os.environ,
-            "SERVER_ENDPOINT": f"{host}:{port}",
-            "ACCESS_KEY": access_key,
-            "SECRET_KEY": secret_key,
-            "ENABLE_HTTPS": "1" if is_secure else "0",
-            "MINT_MODE": "core",
-            "MINT_LOG_DIR": str(target_log_dir),
-        }
-        if tls_ca_bundle is not None:
-            env["SSL_CERT_FILE"] = str(tls_ca_bundle)
-            env["AWS_CA_BUNDLE"] = str(tls_ca_bundle)
-
-        completed = subprocess.run(
-            cmd,
-            cwd=str(mint_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if log_file.is_file():
-            for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    collected_lines.append(redact_secrets(line, secrets))
-        else:
-            for line in completed.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("{") and stripped.endswith("}"):
-                    collected_lines.append(redact_secrets(stripped, secrets))
-            if completed.returncode != 0 and not collected_lines:
-                fallback = json.dumps(
-                    {
-                        "name": f"{target}:runner",
-                        "target": target,
-                        "function": "run.sh",
-                        "status": "FAIL",
-                        "error": redact_secrets(completed.stderr.strip()[:400], secrets),
-                    }
-                )
-                collected_lines.append(fallback)
+        log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (target_log_dir / "error.log").write_text(redact_secrets(diagnostic, secrets), encoding="utf-8")
+        cases = parse_mint_jsonl(log_file, secrets=secrets)
+        if not cases or (completed.returncode and all(case.raw_status != "fail" for case in cases)):
+            lines.append(json.dumps({"target": target, "function": "run.sh", "status": "FAIL",
+                                     "error": f"runner exit {completed.returncode}, parsed {len(cases)} cases"}))
+        collected_lines.extend(lines)
 
     combined_jsonl.write_text("\n".join(collected_lines) + ("\n" if collected_lines else ""), encoding="utf-8")
     return parse_mint_jsonl(combined_jsonl, secrets=secrets)
@@ -1009,6 +1009,7 @@ def run_conformance(
                 endpoint=endpoint,
                 access_key=access_key,
                 secret_key=secret_key,
+                region=region,
                 tls_ca_bundle=tls_ca_bundle,
                 output_dir=resolved_output,
                 secrets=secrets,
