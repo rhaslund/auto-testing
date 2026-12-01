@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check that table-suite privileged commands are decided on the remote host."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from scripts.prepare_table_smoke import prepare, validate
@@ -15,6 +17,35 @@ ROOT = Path(__file__).resolve().parent
 
 
 class TableRemotePrivilegeTests(unittest.TestCase):
+    def test_rest_signer_uses_the_suite_credentials_and_region(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                matches = "Credential=table-fixture/" in auth and "/ap-south-1/s3/aws4_request" in auth
+                self.send_response(204 if matches else 403)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                script = f'''source "{ROOT / 'rustfs-table-test.sh'}"
+unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY RUSTFS_REGION
+ACCESS_KEY=table-fixture SECRET_KEY=fixture-secret REGION=ap-south-1
+API_ENDPOINT=http://127.0.0.1:{server.server_port}
+signed_rest GET /iceberg/v1/config
+'''
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                                        env={**os.environ, "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "204")
+
     def test_dry_run_performs_no_remote_or_bucket_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

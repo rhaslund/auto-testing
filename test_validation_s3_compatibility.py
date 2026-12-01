@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
 import json
+import os
 import re
 from pathlib import Path
+import subprocess
 import unittest
 
 
@@ -11,6 +13,18 @@ SCRIPT = ROOT / "rustfs-s3-compat-test.sh"
 
 
 class S3CompatibilityCatalogTests(unittest.TestCase):
+    def test_private_webhook_origin_requires_explicit_operator_configuration(self) -> None:
+        origin = "http://fixture.local:18686"
+        env = {**os.environ, "RUSTFS_NOTIFY_WEBHOOK_ENDPOINT": origin + "/notify"}
+        env.pop("RUSTFS_OUTBOUND_ALLOW_ORIGINS", None)
+        command = ["bash", "-c", 'source "$1"; rustfs_config_body /data/fixture', "_", str(SCRIPT)]
+        for allowed in ("", origin):
+            with self.subTest(allowed=bool(allowed)):
+                configured = {**env, "RUSTFS_OUTBOUND_ALLOW_ORIGINS": allowed} if allowed else env
+                result = subprocess.run(command, env=configured, text=True, capture_output=True, check=True)
+                actual = [line for line in result.stdout.splitlines() if line.startswith("RUSTFS_OUTBOUND_ALLOW_ORIGINS=")]
+                self.assertEqual(actual, ["RUSTFS_OUTBOUND_ALLOW_ORIGINS=" + origin] if allowed else [])
+
     def test_every_existing_compatibility_case_is_catalogued_and_reusable(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
         source_cases = dict(

@@ -166,10 +166,11 @@ aws_code_of() { printf '%s' "$1" | grep -oE 'HTTP [0-9]{3}' | tail -1 | grep -oE
 signed_rest() {
   local method="$1" path="$2" body="${3:-}"
   # shellcheck disable=SC2016
-  python3 - "$method" "${API_ENDPOINT}${path}" "${body}" <<'PYEOF'
-import sys, datetime, hashlib, hmac, urllib.request, urllib.error
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
+    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" <<'PYEOF'
+import sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
 method, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
-ak, sk, region = __import__("os").environ["RUSTFS_ACCESS_KEY"], __import__("os").environ["RUSTFS_SECRET_KEY"], "us-east-1"
+ak, sk, region = os.environ["RUSTFS_ACCESS_KEY"], os.environ["RUSTFS_SECRET_KEY"], os.environ["RUSTFS_REGION"]
 service = "s3"
 def _b(x): return x if isinstance(x, bytes) else x.encode("utf-8")
 def csign(key, msg): return hmac.new(_b(key), _b(msg), hashlib.sha256).digest()
