@@ -131,6 +131,32 @@ wait_mqtt 1 'late event' || exit 1
         self.assertEqual((self.path / "tmp/rustfs-mqtt-events.jsonl").read_text(), "")
         self.assert_subscriber_stopped()
 
+    def test_source_procedure_provisions_the_same_mqtt_target_it_enables(self):
+        result = self.run_shell("""
+for VALIDATION_CASE in source-procedure.tier.tier-102 source-procedure.tier.aud-103; do
+  case_uses_mqtt || exit 2
+  rustfs_config_body /data/test | grep -qx RUSTFS_NOTIFY_MQTT_ENABLE_PRIMARY=true || exit 3
+done
+for VALIDATION_CASE in tiering.transition-and-restore events.delivery audit.request-correlation; do
+  if case_uses_mqtt; then exit 4; fi
+  rustfs_config_body /data/test | grep -qx RUSTFS_NOTIFY_MQTT_ENABLE_PRIMARY=false || exit 5
+done
+""")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_interrupted_validation_records_teardown_result(self):
+        for outcome in ("PASS", "FAIL"):
+            with self.subTest(outcome=outcome):
+                result = self.run_shell("""
+VALIDATION_ENV_ACTIVE=1
+CURRENT_TOPOLOGY=single-single
+env_teardown() { test "$TEARDOWN" = PASS; }
+validation_write_result() { echo "$1/$3" > "$MQTT_FIXTURE/result"; }
+exit 19
+""", TEARDOWN=outcome)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.path / "result").read_text().strip(), f"INFRA_ERROR/{outcome}")
+
     def test_missing_external_broker_fails_before_subscriber_start(self):
         result = self.run_shell(
             "mqtt_port_open() { return 1; }; mqtt_prepare",

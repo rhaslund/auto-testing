@@ -229,18 +229,24 @@ finish_log_capture() {
 }
 
 suite_exit() {
-  local exit_code="${1:-$?}"
+  local exit_code="${1:-$?}" interrupted_validation=0 cleanup_status=PASS
   trap - EXIT INT TERM
   trap '' PIPE
   if [ "${CASE_ACTIVE:-0}" -eq 1 ] && declare -F case_cleanup >/dev/null 2>&1; then
     case_cleanup "signal-or-exit" >> "${TEST_TMP}/test.out" 2>&1 || true
   fi
   if [ "${VALIDATION_ENV_ACTIVE:-0}" -eq 1 ]; then
+    interrupted_validation=1
     VALIDATION_ENV_ACTIVE=0
-    env_teardown "${CURRENT_TOPOLOGY}" || exit_code=1
+    env_teardown "${CURRENT_TOPOLOGY}" || cleanup_status=FAIL
   fi
-  if declare -F mqtt_stop >/dev/null; then mqtt_stop || exit_code=1; fi
-  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || exit_code=1; fi
+  if declare -F mqtt_stop >/dev/null; then mqtt_stop || cleanup_status=FAIL; fi
+  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || cleanup_status=FAIL; fi
+  if [ "${interrupted_validation}" -eq 1 ]; then
+    validation_write_result INFRA_ERROR "validation stopped before the case finished" "${cleanup_status}" || exit_code=1
+    [ "${exit_code}" -ne 0 ] || exit_code=1
+  fi
+  [ "${cleanup_status}" = PASS ] || exit_code=1
   if finish_log_capture "${exit_code}"; then
     exit_code=0
   else
@@ -249,7 +255,7 @@ suite_exit() {
     # (a straggler producer holding the FIFO write end) says nothing about the
     # suite result - the case verdicts already carry the product signal. A red
     # run with all-green cases is noise (see the 09-21 run 35560597650).
-    if [ "${exit_code}" -eq 124 ]; then
+    if [ "${exit_code}" -eq 124 ] && [ "${interrupted_validation}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
       log "log capture helper timed out; suite result stands"
       exit_code=0
     fi
@@ -710,12 +716,17 @@ wait_service_active() {
   die "${node}: timed out waiting for ${RUSTFS_SERVICE} (${SERVICE_TIMEOUT}s)"
 }
 
+case_uses_mqtt() {
+  case "${VALIDATION_CASE}" in
+    tiering.transition-and-restore|events.delivery|audit.request-correlation) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 rustfs_config_body() {
   local volumes="$1"
   local mqtt_enabled=true
-  if [ "${VALIDATION_CASE}" = events.delivery ] || [ "${VALIDATION_CASE}" = audit.request-correlation ]; then
-    mqtt_enabled=false
-  fi
+  case_uses_mqtt || mqtt_enabled=false
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -1274,7 +1285,7 @@ resolve_topology() {
 env_setup() {
   local topo="$1" url script
   resolve_topology "${topo}"
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
+  if case_uses_mqtt; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
   url="$(resolve_package_url)"
   log "environment setup: topology=${topo} source=${SOURCE_NODE} target=${TARGET_NODE} endpoint=${ENDPOINT}"
   API_ENDPOINT="${ENDPOINT}"
@@ -1340,7 +1351,7 @@ EOF
       || die "failed to create unique warm-tier bucket ${TIER_BUCKET}: ${AWS_OUT}"
     if [ "${VALIDATION_CASE}" != tiering.transition-and-restore ]; then
       receiver_start
-      if [ "${VALIDATION_CASE}" != events.delivery ] && [ "${VALIDATION_CASE}" != audit.request-correlation ]; then
+      if case_uses_mqtt; then
         mqtt_start
       fi
       # EVT and AUD use the API-managed module switches.
@@ -1782,9 +1793,13 @@ validation_write_result() {
   if [ "${verdict}" != RUNNING ]; then
     args+=(--candidate-manifest "${VALIDATION_CANDIDATE_MANIFEST}"
       --rc-bin "${RC_BIN}" --testing-commit "${VALIDATION_TESTING_COMMIT}"
-      --binary-sha256 "${VALIDATION_BINARY_SHA256}"
-      --evidence "evidence/${VALIDATION_CASE}/test.log"
-      --evidence "evidence/${VALIDATION_CASE}/suite-result.json")
+      --binary-sha256 "${VALIDATION_BINARY_SHA256}")
+    local artifact
+    for artifact in test.log suite-result.json; do
+      if [ "${verdict}" != INFRA_ERROR ] || [ -f "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/${artifact}" ]; then
+        args+=(--evidence "evidence/${VALIDATION_CASE}/${artifact}")
+      fi
+    done
   fi
   if [ "${verdict}" = PASS ]; then
     local item
@@ -3595,7 +3610,7 @@ main() {
   need_cmd python3 "Python 3 (path canonicalization and receiver)"
   need_cmd curl "HTTP client"
   need_cmd openssl "OpenSSL (SigV4)"
-  if [ -z "${VALIDATION_CASE}" ]; then
+  if case_uses_mqtt; then
     need_cmd mosquitto_sub "mosquitto clients"
     need_cmd mosquitto_pub "mosquitto clients"
   fi
@@ -3612,7 +3627,7 @@ main() {
   log "rc: path=${RC_BIN} version=${RC_VERSION} sha256=${RC_SHA256:-dry-run} config=${RC_CONFIG_DIR}"
 
   # Fail dependency preflight before purging packages, data, or server logs.
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_prepare; fi
+  if case_uses_mqtt; then mqtt_prepare; fi
   receiver_install
   local overall_fail=0 topo
   for topo in "${SELECTED_TOPOLOGIES[@]}"; do

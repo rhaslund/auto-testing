@@ -360,6 +360,47 @@ class HistoricalS3RegressionTest(unittest.TestCase):
                 calls = self.assert_case(212, scenario, False)
                 self.assertEqual(calls.splitlines()[-1], "s3api delete-bucket --bucket s3c212-b")
 
+    def test_restore_setup_failure_only_cleans_owned_resources(self):
+        shell = r'''
+source "$RUNNER"
+make_test_file() { :; }
+aws_run() {
+  echo "$*" >> "$CALL_LOG"
+  AWS_CODE=0
+  AWS_OUT='{}'
+  case "$2" in
+    list-buckets)
+      AWS_OUT='{"Buckets":[]}'
+      if [ "$SCENARIO" = foreign ]; then AWS_OUT='{"Buckets":[{"Name":"s3c1206-warm"}]}'; fi
+      ;;
+    create-bucket)
+      if [ "$SCENARIO" = create-failed ] && [ "$4" = s3c1206-warm ]; then AWS_CODE=1; fi
+      ;;
+    restore-object) AWS_CODE=1; AWS_OUT=InvalidObjectState ;;
+  esac
+}
+rc_run() { echo "$1 $2 $3" >> "$CALL_LOG"; RC_CODE=1; RC_OUT=Conflict; }
+test_s3c1206
+'''
+        for scenario, removed in (
+            ("add-conflict", {"s3c1206-b1", "s3c1206-warm"}),
+            ("create-failed", {"s3c1206-b1"}),
+            ("foreign", set()),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, "calls")
+                result = subprocess.run(
+                    ["bash", "-c", shell],
+                    env={**os.environ, "RUNNER": str(SCRIPT), "CALL_LOG": str(log), "SCENARIO": scenario, "TMPDIR": directory},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                calls = log.read_text().splitlines()
+                self.assertEqual({s.split()[-1] for s in calls if s.startswith("s3api delete-bucket --")}, removed)
+                self.assertNotIn("ilm tier remove", calls)
+                if scenario == "foreign":
+                    self.assertEqual(calls, ["s3api list-buckets"])
+
     def test_version_only_bucket_and_cleanup(self):
         for scenario in ("accepts-history", "accepts-marker", "wrong-error",
                          "visible-marker", "lost-marker", "corrupt-body",

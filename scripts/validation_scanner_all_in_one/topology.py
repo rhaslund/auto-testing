@@ -32,6 +32,10 @@ DEFAULT_ALL_IN_ONE_ENV: dict[str, str] = {
     "RUSTFS_HEAL_MRF_ENABLE": "true",
     "RUSTFS_SCANNER_CYCLE": "5",
     "RUSTFS_SCANNER_BITROT_CYCLE_SECS": "0",
+    # Exercise the young-object normal path and revisit the same fixture in deep mode within the next cycles.
+    "RUSTFS_HEAL_OBJECT_SELECT_PROB": "1",
+    "RUSTFS_SCANNER_DEEP_VERIFY_COOLDOWN_SECS": "3",
+    "RUSTFS_OBS_LOGGER_LEVEL": "info,rustfs::scanner::folder=debug,rustfs::heal::channel=debug,rustfs::heal::manager=debug,rustfs::heal::task=debug",
     "RUSTFS_ILM_DEBUG_DAY_SECS": "10",
     "RUSTFS_SCANNER_SPEED": "default",
     "RUSTFS_OBS_LOG_STDOUT_ENABLED": "true",

@@ -3145,7 +3145,41 @@ test_s3c1205() {
 
 test_s3c1206() (
   local src=s3c1206-b1 dst=s3c1206-warm tier=S3C1206WARM input="${TEST_TMP}/s3c1206.bin" code deadline
-  new_bucket "${src}" && new_bucket "${dst}" || return 1
+  local src_owned=0 dst_owned=0 tier_owned=0
+  cleanup_restore_tier() {
+    if [ "${src_owned}" -eq 1 ]; then
+      if [ "${tier_owned}" -eq 1 ]; then
+        aws_run s3api delete-bucket-lifecycle --bucket "${src}"
+        assert_aws_ok || return 1
+      fi
+      aws_run s3api delete-object --bucket "${src}" --key f
+      assert_aws_ok || return 1
+    fi
+    if [ "${tier_owned}" -eq 1 ]; then
+      rc_run ilm tier remove "${tier}" local --force
+      assert_rc_ok || return 1
+      rc_run rm --recursive --force "local/${dst}/"
+      assert_rc_ok || return 1
+    fi
+    if [ "${dst_owned}" -eq 1 ]; then
+      aws_run s3api delete-bucket --bucket "${dst}"
+      assert_aws_ok || return 1
+    fi
+    if [ "${src_owned}" -eq 1 ]; then
+      aws_run s3api delete-bucket --bucket "${src}"
+      assert_aws_ok || return 1
+    fi
+  }
+  aws_run s3api list-buckets
+  assert_aws_ok || return 1
+  jq -e --arg src "${src}" --arg dst "${dst}" '
+    (.Buckets | type == "array") and all(.Buckets[]; .Name != $src and .Name != $dst)
+  ' <<<"${AWS_OUT}" >/dev/null || { echo "restore fixture buckets already exist or cannot be verified"; return 1; }
+  trap 'cleanup_restore_tier || exit 1' EXIT
+  new_bucket "${src}" || return 1
+  src_owned=1
+  new_bucket "${dst}" || return 1
+  dst_owned=1
   make_test_file "${input}" 1048576
   aws_run s3api put-object --bucket "${src}" --key f --body "${input}"
   assert_aws_ok || return 1
@@ -3153,20 +3187,7 @@ test_s3c1206() (
   assert_aws_fails_with InvalidObjectState || return 1
   rc_run ilm tier add rustfs "${tier}" local --endpoint "${ENDPOINT}" --bucket "${dst}" --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
   assert_rc_ok || return 1
-  cleanup_restore_tier() {
-    aws_run s3api delete-bucket-lifecycle --bucket "${src}"
-    aws_run s3api delete-object --bucket "${src}" --key f
-    assert_aws_ok || return 1
-    rc_run ilm tier remove "${tier}" local --force
-    assert_rc_ok || return 1
-    rc_run rm --recursive --force "local/${dst}/"
-    assert_rc_ok || return 1
-    aws_run s3api delete-bucket --bucket "${dst}"
-    assert_aws_ok || return 1
-    aws_run s3api delete-bucket --bucket "${src}"
-    assert_aws_ok
-  }
-  trap 'cleanup_restore_tier || exit 1' EXIT
+  tier_owned=1
   rc_run ilm rule add "local/${src}" --storage-class "${tier}" --transition-days 0
   assert_rc_ok || return 1
   code="$(s3_signed_curl POST "/rustfs/admin/v3/ilm/transition/run?bucket=${src}")"

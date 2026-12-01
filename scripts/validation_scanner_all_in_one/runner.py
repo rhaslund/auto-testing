@@ -1022,6 +1022,8 @@ class LiveAllInOneDriver:
                 bitrot_ilm_cfg,
             )
 
+            # The foreground writer cannot enqueue this version before the replication rule exists.
+            existing_replica = self._put_payload(site_a, bplan.bucket_repl_source, "repl/before-rule.bin", 4096)
             self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
             self._mirror_candidates = self.owned_site_a | self.owned_site_b
             self._configure_site_replication(site_a)
@@ -1238,6 +1240,7 @@ class LiveAllInOneDriver:
             usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
             deadline = self._clock_fn() + self.convergence_timeout
             target_cycle = fence_cycle + (2 if unrec_obs else 1)
+            work_before = normalize_scanner_source_counters(status_before)
             while self._clock_fn() < deadline:
                 try:
                     snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
@@ -1255,12 +1258,26 @@ class LiveAllInOneDriver:
                             r.get("Key") == repl_dm_key for r in (b_brepl.get("DeleteMarkers") or [])
                         )
                         srepl_ready = len(b_srepl.get("Versions") or []) >= site_repl_writes
-                        if dm_ready and srepl_ready:
-                            break
+                        existing_ready = any(row.get("Key") == existing_replica["key"] for row in b_brepl.get("Versions", []))
+                        if dm_ready and srepl_ready and existing_ready:
+                            work_now = normalize_scanner_source_counters(self._fleet_scanner_status(site_a))
+                            if all(
+                                name in work_now and name in work_before
+                                and work_now[name]["checked"] > work_before[name]["checked"]
+                                and sum(work_now[name][field] - work_before[name][field] for field in ("queued", "executed")) > 0
+                                for name in SCANNER_WORK_SOURCES
+                            ):
+                                break
                     except ProbeError:
                         pass
                 self._sleep_fn(self.poll_interval)
 
+            destination_sha = self._get_payload_sha256(site_b, bplan.bucket_repl_target, existing_replica["key"], None)
+            self.evidence.save("preexisting-bucket-replica", {
+                "key": existing_replica["key"], "source_sha256": existing_replica["sha256"], "destination_sha256": destination_sha,
+            })
+            if destination_sha != existing_replica["sha256"]:
+                raise ProbeError("Bucket replication did not copy the version written before its rule was enabled", "FAIL")
             status_after = self._fleet_scanner_status(site_a)
             epoch_trace.append(self._extract_epoch_cycle(status_after))
 
