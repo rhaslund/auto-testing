@@ -2042,6 +2042,26 @@ def make_bytes(tag: str, n: int) -> bytes:
     return bytes(buf[:n])
 
 
+def check_immutable_copy(rc, source_dir: Path, destination: str) -> tuple[str, str]:
+    source_dir.mkdir()
+    source = source_dir / "immutable.bin"
+    target = destination + "/" + source.name
+    original = b"v1"
+    source.write_bytes(original)
+    # An individual file takes rclone's single-file path, bypassing its directory comparison.
+    args = ("copy", "--immutable", "--checksum", "--retries", "1", str(source_dir), destination)
+    rc(*args)
+    if rc("cat", target).stdout != original:
+        return "FAIL", "initial immutable object did not match the source"
+    source.write_bytes(b"v2-mutated")
+    conflict = rc(*args, check=False)
+    if conflict.returncode == 0 or b"immutable file modified" not in conflict.stderr.lower():
+        return "FAIL", "rclone did not report an immutable conflict"
+    if rc("cat", target).stdout != original:
+        return "FAIL", "immutable conflict changed the stored object"
+    return "PASS", "rclone rejected the change and preserved the original bytes"
+
+
 def main() -> int:
     conf = os.environ["RCLONE_CONFIG"]
     ca_bundle = os.environ.get("RUSTFS_CA_BUNDLE", "")
@@ -2097,15 +2117,7 @@ def main() -> int:
             return "PASS", "rclone copy --checksum + check --download + lsjson verified"
 
         def c03():
-            f1 = stage / "c03" / "immutable.bin"
-            f1.parent.mkdir(parents=True, exist_ok=True)
-            f1.write_bytes(b"v1")
-            rc("copy", "--immutable", str(f1), f"rustfs:{bucket}/c03")
-            f1.write_bytes(b"v2-mutated")
-            bad = rc("copy", "--immutable", str(f1), f"rustfs:{bucket}/c03", check=False)
-            if bad.returncode == 0:
-                return "FAIL", "rclone --immutable overwrite unexpectedly succeeded"
-            return "PASS", "rclone conditional immutable guard verified"
+            return check_immutable_copy(rc, stage / "c03", f"rustfs:{bucket}/c03")
 
         def c04():
             full = make_bytes("c04", 2048)
@@ -2888,7 +2900,13 @@ def detect_toolchain(
             has_boto = boto3_checker()
         else:
             probe = subprocess.run(
-                [py, "-B", "-c", "import boto3, botocore"],
+                [
+                    py, "-B", "-c",
+                    "import boto3, sys\n"
+                    "from botocore.session import get_session\n"
+                    "members = get_session().get_service_model('s3').operation_model('PutObject').input_shape.members\n"
+                    "sys.exit(not {'IfMatch', 'IfNoneMatch'} <= members.keys())",
+                ],
                 capture_output=True,
                 check=False,
                 close_fds=True,
@@ -2899,7 +2917,7 @@ def detect_toolchain(
                 "python-boto3",
                 False,
                 {"python3": py, "boto3": None},
-                "python3 module 'boto3' is not installed",
+                "boto3 and a botocore S3 model supporting PutObject IfMatch and IfNoneMatch are required",
             )
         return ToolchainStatus("python-boto3", True, {"python3": py, "boto3": "installed"})
 

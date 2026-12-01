@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import py_compile
+import runpy
 import shutil
 import stat
 import subprocess
@@ -568,6 +569,35 @@ class LocalS3CompatMockServer:
 
 
 class TemplateGenerationTests(unittest.TestCase):
+    def test_rclone_immutable_requires_a_directory_conflict_and_unchanged_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = msr.generate_rclone_project(root / "client")
+            probe = runpy.run_path(str(project["driver_py"]))["check_immutable_copy"]
+            for name, exit_code, error, retained, expected in [
+                ("conflict", 6, b"immutable file modified", b"v1", "PASS"),
+                ("silent-success", 0, b"", b"v1", "FAIL"),
+                ("network-error", 1, b"connection refused", b"v1", "FAIL"),
+                ("changed-object", 6, b"immutable file modified", b"v2-mutated", "FAIL"),
+            ]:
+                with self.subTest(name=name):
+                    copies = []
+
+                    def rc(*args, check=True):
+                        if args[0] == "cat":
+                            self.assertEqual(args[1], "bucket/prefix/immutable.bin")
+                            data = retained if len(copies) == 2 else b"v1"
+                            return subprocess.CompletedProcess(args, 0, stdout=data)
+                        self.assertEqual(args[:-2], ("copy", "--immutable", "--checksum", "--retries", "1"))
+                        self.assertEqual(args[-1], "bucket/prefix")
+                        copies.append((Path(args[-2]) / "immutable.bin").read_bytes())
+                        if check:
+                            return subprocess.CompletedProcess(args, 0)
+                        return subprocess.CompletedProcess(args, exit_code, stderr=error)
+
+                    self.assertEqual(probe(rc, root / name, "bucket/prefix")[0], expected)
+                    self.assertEqual(copies, [b"v1", b"v2-mutated"])
+
     def test_all_five_ecosystem_templates_materialize_and_validate_syntax(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
