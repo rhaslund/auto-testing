@@ -71,14 +71,17 @@ def main() -> int:
         if not args.candidate_manifest or not args.rc_bin or not args.testing_commit:
             parser.error("terminal results require candidate manifest, rc binary, and testing commit")
         candidate = json.loads(args.candidate_manifest.read_text(encoding="utf-8"))
-        binary_sha256 = (None if args.predeployment_blocked else
-                         args.binary_sha256 or candidate.get("binary_sha256"))
+        binary_sha256 = args.binary_sha256
+        if args.predeployment_blocked:
+            binary_sha256 = None
+        elif binary_sha256 is None and args.verdict != "INFRA_ERROR":
+            binary_sha256 = candidate.get("binary_sha256")
         bootstrap_error = args.verdict == "INFRA_ERROR" and binary_sha256 is None
         if not bootstrap_error and not args.predeployment_blocked and (not isinstance(binary_sha256, str) or len(binary_sha256) != 64 or any(
             character not in "0123456789abcdef" for character in binary_sha256
         )):
             parser.error("terminal results require a valid installed binary SHA-256")
-        if not args.predeployment_blocked and candidate.get("binary_sha256") and candidate["binary_sha256"] != binary_sha256:
+        if binary_sha256 is not None and candidate.get("binary_sha256") and candidate["binary_sha256"] != binary_sha256:
             parser.error("installed binary SHA-256 differs from candidate manifest")
         rc_path = args.rc_bin.resolve(strict=True)
         result["provenance"] = {

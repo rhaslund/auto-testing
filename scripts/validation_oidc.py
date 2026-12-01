@@ -58,6 +58,7 @@ def setup(directory: Path) -> None:
              "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
              "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
              "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
+    state["network"] = state["container"] + "-net"
     state_path = directory / "oidc-state.json"
     save(state_path, state)
     state_path.chmod(0o600)
@@ -74,7 +75,10 @@ def setup(directory: Path) -> None:
     fixture_path = directory / "oidc-realm.json"
     save(fixture_path, fixture)
     fixture_path.chmod(0o644)
+    owner_label = "rustfs.validation.oidc.owner=" + state["container"]
+    docker("network", "create", "--driver", "bridge", "--label", owner_label, state["network"])
     docker("run", "--detach", "--rm", "--name", state["container"], "--memory", "1g",
+           "--network", state["network"], "--label", owner_label,
            "--publish", f"0.0.0.0:{port}:8080", "--env", f"KC_HOSTNAME={origin}",
            "--volume", f"{fixture_path}:/opt/keycloak/data/import/realm.json:ro",
            KEYCLOAK_IMAGE, "start-dev", "--import-realm")
@@ -249,11 +253,18 @@ def teardown(directory: Path) -> None:
     if not state_path.exists():
         return
     state = json.loads(state_path.read_text())
-    containers = docker("ps", "--all", "--format", "{{.Names}}").splitlines()
+    owner = ["--filter", "label=rustfs.validation.oidc.owner=" + state["container"]] if "network" in state else []
+    containers = docker("ps", "--all", *owner, "--format", "{{.Names}}").splitlines()
     if state["container"] in containers:
         docker("rm", "--force", state["container"])
-    if state["container"] in docker("ps", "--all", "--format", "{{.Names}}").splitlines():
+    if state["container"] in docker("ps", "--all", *owner, "--format", "{{.Names}}").splitlines():
         raise RuntimeError("run-owned Keycloak container remains after cleanup")
+    if "network" in state:
+        networks = docker("network", "ls", *owner, "--format", "{{.Name}}").splitlines()
+        if state["network"] in networks:
+            docker("network", "rm", state["network"])
+        if state["network"] in docker("network", "ls", *owner, "--format", "{{.Name}}").splitlines():
+            raise RuntimeError("run-owned Keycloak network remains after cleanup")
 
 
 def main() -> None:

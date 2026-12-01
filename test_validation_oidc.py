@@ -1,8 +1,11 @@
 """Reject false OIDC validation success at authentication boundaries."""
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +13,57 @@ from scripts.validation_oidc import aws, sts
 
 
 class OidcBoundaryTest(unittest.TestCase):
+    def test_failed_container_start_removes_owned_network_and_finalizes_receipt(self):
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("aws", "rc"):
+                command = directory / name
+                command.write_text("#!/bin/sh\nexit 1\n")
+                command.chmod(0o755)
+            docker = directory / "docker"
+            docker.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+marker = Path(os.environ["OIDC_TEST_NETWORK"])
+if args[:2] == ["network", "create"]:
+    assert args[2:5] == ["--driver", "bridge", "--label"]
+    marker.write_text(args[-1])
+elif args[0] == "run":
+    assert args[args.index("--network") + 1] == marker.read_text()
+    sys.exit(12)
+elif args[0] == "ps" or args[:2] == ["network", "ls"]:
+    assert args[args.index("--filter") + 1].startswith("label=rustfs.validation.oidc.owner=")
+    if args[0] == "network" and marker.exists(): print(marker.read_text())
+elif args[:2] == ["network", "rm"]:
+    assert args[-1] == marker.read_text()
+    marker.unlink()
+else:
+    sys.exit(4)
+""")
+            docker.chmod(0o755)
+            manifest = directory / "candidate.json"
+            manifest.write_text(json.dumps({"package_url": "https://example.test/rustfs.deb",
+                                            "package_sha256": "c" * 64, "source_sha": "a" * 40, "binary_sha256": "b" * 64}))
+            artifacts = directory / "result"
+            marker = directory / "network"
+            commit = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+            env = {**os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"],
+                   "OIDC_TEST_NETWORK": str(marker), "TMPDIR": tmp}
+            name = "oidc.login-and-session"
+            run = subprocess.run(["bash", str(root / "scripts/validation_oidc/run_case.sh"), "--validation-case", name,
+                                  "--candidate-manifest", str(manifest), "--testing-commit", commit,
+                                  "--validation-artifacts-dir", str(artifacts)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(run.returncode, 0)
+            receipt = json.loads((artifacts / "cases" / (name + ".json")).read_text())
+            self.assertEqual((receipt["verdict"], receipt["cleanup_status"]), ("INFRA_ERROR", "PASS"))
+            self.assertIsNone(receipt["provenance"]["binary_sha256"])
+            self.assertEqual(receipt["provenance"]["candidate_sha256"], "c" * 64)
+            self.assertTrue(receipt["evidence"])
+            self.assertTrue(all((artifacts / path).is_file() for path in receipt["evidence"]))
+            self.assertFalse(marker.exists())
+
     def test_sts_requires_subject_and_bounded_expiration(self):
         def response(subject, seconds):
             expiration = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
