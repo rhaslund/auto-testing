@@ -1527,12 +1527,6 @@ seed_golden() {
 
 run_test() {
   local id="$1" name="$2" fn="$3" case_failed=0
-  if [ -n "${SELECTED_CASES:-}" ]; then
-    case ",${SELECTED_CASES:-}," in
-      *",${id},"*) ;;
-      *) return 0 ;;
-    esac
-  fi
   if [ "${DRY_RUN}" -eq 1 ]; then
     printf '  [DRY-RUN] %s %s\n' "${id}" "${name}"
     return 0
@@ -1892,7 +1886,7 @@ ACTIVE_UPGRADE_NAMES=()
 ACTIVE_UPGRADE_FUNCTIONS=()
 
 populate_topo_cases() {
-  local topo="${1:-}" eff_mode
+  local topo="${1:-}" eff_mode i
   eff_mode="$(effective_topo_mode "${topo}")"
   ACTIVE_UPGRADE_IDS=("${UPGRADE_IDS[@]}")
   ACTIVE_UPGRADE_NAMES=("${UPGRADE_NAMES[@]}")
@@ -1905,6 +1899,14 @@ populate_topo_cases() {
     ACTIVE_UPGRADE_IDS+=("${ROLLING_HA_IDS[@]}" "${ROLLING_ROLLBACK_IDS[@]}")
     ACTIVE_UPGRADE_NAMES+=("${ROLLING_HA_NAMES[@]}" "${ROLLING_ROLLBACK_NAMES[@]}")
     ACTIVE_UPGRADE_FUNCTIONS+=("${ROLLING_HA_FUNCTIONS[@]}" "${ROLLING_ROLLBACK_FUNCTIONS[@]}")
+  fi
+  if [ -n "${SELECTED_CASES:-}" ]; then
+    for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
+      if [[ ",${SELECTED_CASES}," != *",${ACTIVE_UPGRADE_IDS[i]},"* ]]; then
+        unset 'ACTIVE_UPGRADE_IDS[i]' 'ACTIVE_UPGRADE_NAMES[i]' 'ACTIVE_UPGRADE_FUNCTIONS[i]'
+      fi
+    done
+    [ "${#ACTIVE_UPGRADE_IDS[@]}" -gt 0 ] || die "no selected upgrade case applies to ${topo}"
   fi
 }
 

@@ -344,6 +344,14 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
         self.assertEqual(trace, "")
         self.assertEqual((self.directory / "artifacts/results.json").read_text(), old_report)
 
+    def test_selected_cases_match_the_persisted_plan_and_exit_status(self):
+        result, data, _ = self.lifecycle(extra=("--cases", "UPG-101,UPG-109"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(data["plan"])
+        for group in data["plan"]:
+            self.assertEqual(group["cases"], ["UPG-101", "UPG-109"])
+        self.assertEqual(data["counts"]["PASS"], 2 * len(data["plan"]))
+
     def test_preflight_records_the_plan_without_touching_environment(self):
         for mode in ("preflight", "preflight-python"):
             with self.subTest(mode=mode):

@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import unittest
 
+from scripts.validation_topology import profile_for
+
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "rustfs-s3-compat-test.sh"
@@ -41,6 +43,7 @@ class S3CompatibilityCatalogTests(unittest.TestCase):
         })
         for case_id, case in cases.items():
             source_id = case_id.rsplit(".", 1)[-1].upper()
+            self.assertEqual(profile_for(case_id), case["probes"]["topology"])
             self.assertEqual([source_id], case["reuse_candidates"]["case_ids"])
             self.assertEqual("configured-endpoint", case["probes"]["executionMode"])
             self.assertEqual("rustfs-s3-compat-test.sh", case["probes"]["runner"])

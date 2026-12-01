@@ -205,14 +205,24 @@ class ResultWriterTest(unittest.TestCase):
             invalid_pass = subprocess.run(command + identity + ["--verdict", "PASS", "--cleanup-status", "PASS",
                                                                 "--evidence", "evidence.json"], capture_output=True)
             self.assertNotEqual(invalid_pass.returncode, 0)
-            subprocess.run(command + [
-                "--verdict", "PASS", "--cleanup-status", "PASS",
-                "--candidate-manifest", str(candidate),
-                "--rc-bin", str(rc),
-                "--testing-commit", "d" * 40,
-                "--binary-sha256", "b" * 64,
-                "--evidence", "evidence.json",
-            ], check=True, capture_output=True)
+            passed = command + identity + ["--verdict", "PASS", "--cleanup-status", "PASS",
+                                            "--binary-sha256", "b" * 64, "--evidence", "evidence.json"]
+            without_topology = subprocess.run(passed, capture_output=True, text=True)
+            self.assertNotEqual(without_topology.returncode, 0)
+            self.assertIn("topology", without_topology.stderr)
+            case_id = "s3.basic-object-round-trip"
+            proof = root / "evidence" / case_id / "topology.json"
+            proof.parent.mkdir(parents=True)
+            observation = {"case_id": case_id, "profile": "single-1disk", "binary_sha256": "b" * 64, "status": "PASS",
+                           "http_status": 200, "observed_at": "2026-12-01T16:00:00Z", "endpoint": "http://vm000:9000",
+                           "servers": [{"endpoint": "vm000:9000", "drives": ["/d1", "/d2"]}]}
+            proof.write_text(json.dumps(observation))
+            wrong_topology = subprocess.run(passed, capture_output=True, text=True)
+            self.assertNotEqual(wrong_topology.returncode, 0)
+            self.assertIn("drives per server", wrong_topology.stderr)
+            observation["servers"][0]["drives"] = ["/d1"]
+            proof.write_text(json.dumps(observation))
+            subprocess.run(passed, check=True, capture_output=True)
             catalog = json.loads((ROOT / "validation-cases.json").read_text(encoding="utf-8"))
             _, errors = validate_results(catalog, results, gate_statuses=set())
             self.assertEqual([], errors)

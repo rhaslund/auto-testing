@@ -505,6 +505,20 @@ run_test() {
   fi
 }
 
+validation_observe_topology() {
+  VALIDATION_BINARY_SHA256="$(run_remote "${NODES[0]}" <<'REMOTE' | awk '{print $1}'
+set -eu
+pid=$(systemctl show -p MainPID --value rustfs)
+[ "$pid" -gt 1 ]
+if [ "$(id -u)" -eq 0 ]; then sha256sum "/proc/$pid/exe"; else sudo -n sha256sum "/proc/$pid/exe"; fi
+REMOTE
+  )" || { VALIDATION_BINARY_SHA256=""; return 1; }
+  [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { VALIDATION_BINARY_SHA256=""; return 1; }
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+    --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+    --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json"
+}
+
 validation_write_evidence() {
   local evidence_dir="${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}"
   local item
@@ -536,8 +550,8 @@ validation_write_result() {
       --candidate-manifest "${VALIDATION_CANDIDATE_MANIFEST}"
       --rc-bin "$(command -v rc)"
       --testing-commit "${VALIDATION_TESTING_COMMIT}"
-      --binary-sha256 "${VALIDATION_BINARY_SHA256}"
     )
+    if [ -n "${VALIDATION_BINARY_SHA256}" ]; then args+=(--binary-sha256 "${VALIDATION_BINARY_SHA256}"); fi
     args+=(--evidence "evidence/${VALIDATION_CASE}/test.log")
   fi
   if [ "${verdict}" = PASS ]; then
@@ -3800,9 +3814,9 @@ main() {
       SELECTED_CASES="${VALIDATION_SELECTED_CASE}"
     fi
     env_setup "${topo}"
+    local topology_verified=1
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
-      [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      validation_observe_topology || topology_verified=0
     fi
     PASS=0; FAIL=0; UNSUPPORTED=0; SCHEDULED=0; FAILED_TESTS=()
     if [ "${VALIDATION_CASE}" = "s3.basic-object-round-trip" ]; then
@@ -3824,7 +3838,10 @@ main() {
     if [ "${VALIDATION_OBJECT_CLEANUP_STATUS}" != PASS ]; then cleanup_status=FAIL; fi
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
       validation_write_evidence
-      if [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
+      if [ "${topology_verified}" -eq 0 ]; then
+        validation_write_result INFRA_ERROR "could not verify the running RustFS executable and topology" "${cleanup_status}"
+        overall_fail=1
+      elif [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
         validation_write_result PASS "" PASS
       elif [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ]; then
         validation_write_result INFRA_ERROR "environment teardown failed" FAIL
