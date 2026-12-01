@@ -9,6 +9,8 @@ on:
       - test_rustfs_s3_signing.py
       - test_rustfs_s3_regressions.py
       - test_rustfs_s3c305.py
+      - scripts/multi_sdk_compat_runner.py
+      - test_multi_sdk_compat_runner.py
       - scripts/s3_bulk_delete_regressions.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
@@ -42,6 +44,8 @@ on:
       - test_rustfs_s3_signing.py
       - test_rustfs_s3_regressions.py
       - test_rustfs_s3c305.py
+      - scripts/multi_sdk_compat_runner.py
+      - test_multi_sdk_compat_runner.py
       - scripts/s3_bulk_delete_regressions.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
@@ -82,6 +86,16 @@ jobs:
         run: bash -n rustfs-s3-compat-test.sh scripts/campaign/run-worm-object-lock.sh
       - name: Install independent SigV4 verifier
         run: python3 -m pip install botocore==1.43.19 'boto3>=1.43.19,<1.43.20'
+      - name: Test the multi-SDK runner against loopback
+        run: |
+          python3 -B - <<'PY'
+          from scripts.multi_sdk_compat_runner import detect_toolchain
+
+          sdk = detect_toolchain("python-boto3")
+          if not sdk.available:
+              raise SystemExit(sdk.reason)
+          PY
+          python3 -B -m unittest -v test_multi_sdk_compat_runner
       - name: Test S3 cases and signatures without a cluster
         run: python3 -B -m unittest test_rustfs_s3_usage.py test_rustfs_s3_signing.py test_rustfs_s3_regressions.py test_rustfs_s3c305.py test_rustfs_worm_object_lock.py test_s3_bulk_delete_regressions.py test_s3_bulk_delete_keys.py test_s3_bulk_delete_observations.py test_sse_contract_cases.py
       - name: Test standalone S3 probe oracles
