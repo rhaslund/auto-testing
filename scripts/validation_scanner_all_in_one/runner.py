@@ -684,18 +684,18 @@ class LiveAllInOneDriver:
                     orphans.append(f"{node}:{cleaned}")
         return orphans
 
-    def _wait_site_a_ready(self, site_a: Any, timeout: float = 60.0) -> None:
+    def _wait_site_a_ready(self, site_a: Any, endpoint_index: int, timeout: float = 60.0) -> None:
         deadline = self._clock_fn() + timeout
         last_err: Exception | None = None
         while True:
             try:
-                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=endpoint_index)
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 if self._clock_fn() >= deadline:
                     raise ProbeError(
-                        f"Site A did not recover readiness after restart within {timeout}s: {last_err}",
+                        f"Site A endpoint {endpoint_index} did not recover after restart within {timeout}s: {last_err}",
                         "INFRA_ERROR",
                         cleanup_status="FAIL",
                     )
@@ -1225,7 +1225,7 @@ class LiveAllInOneDriver:
                             "INFRA_ERROR",
                             cleanup_status="FAIL",
                         )
-                    self._wait_site_a_ready(site_a)
+                    self._wait_site_a_ready(site_a, index)
                     if isinstance(last.get("metrics"), Mapping):
                         self._retired_source_work.append(normalize_scanner_source_counters(last))
                     snap_mid = self._fleet_scanner_status(site_a)

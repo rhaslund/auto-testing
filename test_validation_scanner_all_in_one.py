@@ -408,6 +408,19 @@ class TopologyAndLeaseTests(unittest.TestCase):
             self.assertEqual((parsed["heal"]["checked"], parsed["heal"]["executed"]), (6, 1))
             self.assertEqual(parsed["bitrot"]["present"], 0)
 
+    def test_restart_waits_for_the_specific_peer_to_serve_signed_admin_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="restart"), Evidence(Path(tmp)), sleep_fn=lambda _: None)
+            peers = []
+            def admin(_client, _method, _path, endpoint_index=0):
+                peers.append(endpoint_index)
+                if endpoint_index == 1 and peers.count(1) == 1:
+                    raise ProbeError("Admin returned HTTP 500")
+                return {"enabled": True}
+            driver._admin_request = admin
+            driver._wait_site_a_ready(object(), 1)
+            self.assertEqual(peers, [1, 1])
+
     def test_teardown_cleans_both_mirrors_before_releasing_the_tier(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="teardown"), Evidence(Path(tmp)))
