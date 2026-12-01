@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -102,7 +103,10 @@ def _run_native_test(case, spec, evidence, timeout):
 
 def _execute_native_test(case, binary, name, declared, evidence, remaining, inventory_path):
     """Cleanup stays unverified until both execution and its milestones settle."""
-    result = run_command([str(binary), name, "--exact", "--show-output", "--test-threads=1"], remaining)
+    env = os.environ.copy()
+    # The distributed scanner fixtures exceed libtest's default 2 MiB thread stack.
+    env.setdefault("RUST_MIN_STACK", "4194304")
+    result = run_command([str(binary), name, "--exact", "--show-output", "--test-threads=1"], remaining, env)
     execution_path = evidence.save("native-execution", result)
     if result["timed_out"]:
         raise ProbeError("Native regression exceeded its deadline", cleanup_status="FAIL")

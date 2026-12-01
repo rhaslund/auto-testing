@@ -717,6 +717,18 @@ class NativeTests(unittest.TestCase):
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
 
+    def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
+        for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
+            with self.subTest(inherited=inherited), patch.dict(os.environ):
+                os.environ.pop("RUST_MIN_STACK", None)
+                if inherited is not None:
+                    os.environ["RUST_MIN_STACK"] = inherited
+                with patch("scripts.validation_scanner_usage.native.run_command", wraps=run_command) as run:
+                    self.run_native(self.manifest())
+                command = run.call_args
+                self.assertEqual(command.args[2]["RUST_MIN_STACK"], expected)
+                self.assertEqual(os.environ.get("RUST_MIN_STACK"), inherited)
+
     def test_native_identity_and_capability_fail_closed(self):
         with self.assertRaises(ProbeError) as error:
             self.run_native(None)
