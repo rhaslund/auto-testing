@@ -392,6 +392,21 @@ class TopologyAndLeaseTests(unittest.TestCase):
             part.write_bytes(payload)
             self.assertTrue(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
 
+    def test_existing_bucket_sample_requires_completed_site_copy_and_empty_operator_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="existing"), Evidence(Path(tmp)), convergence_timeout=0)
+            sample = {"key": "repl/before-rule.bin", "version_id": "v1", "sha256": _sha("existing")}
+            driver._put_payload = Mock(return_value=sample)
+            driver._get_payload_sha256 = Mock(return_value=sample["sha256"])
+            driver._s3_call = Mock(return_value={"ReplicationStatus": "PENDING"})
+            with self.assertRaisesRegex(ProbeError, "Site replication did not finish"):
+                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+            driver._get_payload_sha256.assert_not_called()
+            driver._s3_call.side_effect = [{"ReplicationStatus": "COMPLETED"}, {"Versions": [{"Key": sample["key"]}]}]
+            with self.assertRaisesRegex(ProbeError, "already exists"):
+                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+            driver._get_payload_sha256.assert_called_once_with("b", "src", sample["key"], "v1")
+
     def test_fleet_metrics_include_work_done_on_a_follower_and_keep_missing_sources_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
@@ -1013,6 +1028,10 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         self.cluster.wide_max_keys_seen = max(
                             self.cluster.wide_max_keys_seen, len(self.buckets[bkt])
                         )
+                    if bkt == topo.buckets.bucket_repl_source and self.cluster.site_repl_enabled:
+                        peer = self.cluster.sites[topo.site_b.endpoints[0]]
+                        peer.buckets.setdefault(bkt, {})[new_vid] = copy.deepcopy(self.buckets[bkt][new_vid])
+                        self.buckets[bkt][new_vid]["replication_status"] = "COMPLETED"
                     return {"VersionId": new_vid}
                 if op == "head-object":
                     entries = [
@@ -1026,6 +1045,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         "VersionId": entries[-1]["VersionId"],
                         "ContentLength": entries[-1]["Size"],
                         "StorageClass": entries[-1]["storage_class"],
+                        "ReplicationStatus": entries[-1].get("replication_status"),
                     }
                 if op == "get-object":
                     out_file = Path(tokens[-1])
@@ -1290,6 +1310,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.assertIn(("PUT", "/rustfs/admin/v3/tier"), cluster.admin_ops)
                 self.assertIn(("PUT", "/rustfs/admin/v3/set-remote-target"), cluster.admin_ops)
                 self.assertIn(("PUT", "/rustfs/admin/v3/site-replication/add"), cluster.admin_ops)
+                self.assertLess(cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/site-replication/add")),
+                                cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/set-remote-target")))
                 self.assertEqual(obs["cleanup"]["status"], "PASS")
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])

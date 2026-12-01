@@ -408,6 +408,37 @@ class LiveAllInOneDriver:
         )
         self._configured_tier_name = tier_name
 
+    def _seed_existing_bucket_replica(self, site_a: Any, site_b: Any, src_bucket: str, dst_bucket: str) -> dict[str, Any]:
+        sample = self._put_payload(site_a, src_bucket, "repl/before-rule.bin", 4096)
+        version = sample["version_id"]
+        if version == "null":
+            raise ProbeError("Bucket replication sample has no source version", "FAIL")
+        deadline = self._clock_fn() + self.convergence_timeout
+        while True:
+            origin = self._s3_call(
+                site_a, "head-object", "--bucket", src_bucket, "--key", sample["key"], "--version-id", version
+            )
+            if origin.get("ReplicationStatus") == "COMPLETED":
+                mirror_sha = self._get_payload_sha256(site_b, src_bucket, sample["key"], version)
+                if mirror_sha == sample["sha256"]:
+                    break
+            if self._clock_fn() >= deadline:
+                raise ProbeError("Site replication did not finish the sample version before bucket rule installation", "FAIL")
+            self._sleep_fn(self.poll_interval)
+        destination = self._s3_call(site_b, "list-object-versions", "--bucket", dst_bucket, "--prefix", sample["key"])
+        if any(
+            row.get("Key") == sample["key"]
+            for group in ("Versions", "DeleteMarkers")
+            for row in destination.get(group) or []
+        ):
+            raise ProbeError("Bucket replication sample already exists on the operator target before rule installation", "FAIL")
+        self.evidence.save("preexisting-bucket-source", {
+            "bucket": src_bucket, "key": sample["key"], "version_id": version, "site_mirror_sha256": mirror_sha,
+            "source_replication_status": origin["ReplicationStatus"], "operator_target_bucket": dst_bucket,
+            "operator_target_versions_before_rule": 0,
+        })
+        return sample
+
     def _configure_bucket_replication(self, site_a: Any, src_bucket: str, dst_bucket: str) -> str:
         ak, sk = self._credentials_for(site_a)
         parsed_b = parse.urlsplit(self.topology.site_b.endpoints[0])
@@ -1022,11 +1053,14 @@ class LiveAllInOneDriver:
                 bitrot_ilm_cfg,
             )
 
-            # The foreground writer cannot enqueue this version before the replication rule exists.
-            existing_replica = self._put_payload(site_a, bplan.bucket_repl_source, "repl/before-rule.bin", 4096)
-            self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
             self._mirror_candidates = self.owned_site_a | self.owned_site_b
             self._configure_site_replication(site_a)
+            # Finish the site copy before enabling the independent bucket target. The foreground write and
+            # initial site enrollment must not satisfy the existing-object bucket repair assertion.
+            existing_replica = self._seed_existing_bucket_replica(
+                site_a, site_b, bplan.bucket_repl_source, bplan.bucket_repl_target
+            )
+            self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
 
             # 4. Seed foreground traffic AND wide-bucket (>= 65 keys) to exercise wide-bucket quantum.
             fg_count = max(4, min(self.topology.seed_objects, 32))
@@ -1258,7 +1292,10 @@ class LiveAllInOneDriver:
                             r.get("Key") == repl_dm_key for r in (b_brepl.get("DeleteMarkers") or [])
                         )
                         srepl_ready = len(b_srepl.get("Versions") or []) >= site_repl_writes
-                        existing_ready = any(row.get("Key") == existing_replica["key"] for row in b_brepl.get("Versions", []))
+                        existing_ready = any(
+                            row.get("Key") == existing_replica["key"] and row.get("VersionId") == existing_replica["version_id"]
+                            for row in b_brepl.get("Versions", [])
+                        )
                         if dm_ready and srepl_ready and existing_ready:
                             work_now = normalize_scanner_source_counters(self._fleet_scanner_status(site_a))
                             if all(
@@ -1272,9 +1309,12 @@ class LiveAllInOneDriver:
                         pass
                 self._sleep_fn(self.poll_interval)
 
-            destination_sha = self._get_payload_sha256(site_b, bplan.bucket_repl_target, existing_replica["key"], None)
+            destination_sha = self._get_payload_sha256(
+                site_b, bplan.bucket_repl_target, existing_replica["key"], existing_replica["version_id"]
+            )
             self.evidence.save("preexisting-bucket-replica", {
-                "key": existing_replica["key"], "source_sha256": existing_replica["sha256"], "destination_sha256": destination_sha,
+                "key": existing_replica["key"], "version_id": existing_replica["version_id"],
+                "source_sha256": existing_replica["sha256"], "destination_sha256": destination_sha,
             })
             if destination_sha != existing_replica["sha256"]:
                 raise ProbeError("Bucket replication did not copy the version written before its rule was enabled", "FAIL")
