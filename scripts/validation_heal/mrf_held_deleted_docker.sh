@@ -8,7 +8,7 @@ if [[ $# != 1 ]]; then
 fi
 
 image=$1
-evidence=$(mktemp -d)
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/mrf-held.XXXXXXXX")
 network="mrf-held-${evidence##*.}"
 bucket=mrf-held-deletion
 key=churn/held-then-deleted
@@ -100,7 +100,7 @@ wait_for 'all three nodes to become ready' 180 all_ready
 expect_status 200 -X PUT "$coordinator/$bucket"
 dd if=/dev/zero of="$evidence/payload" bs=1048576 count=2 2>/dev/null
 
-docker stop --timeout 1 "${containers[2]}" >/dev/null
+docker stop -t 1 "${containers[2]}" >/dev/null
 expect_status 200 -T "$evidence/payload" "$coordinator/$bucket/$key"
 wait_for 'a committed active responsibility' 30 summary_matches \
   'any(.nodes[]; .reply.summary.activeResponsibilityCount == 1 and .reply.summary.checkpointSequence > 0)'
@@ -140,7 +140,7 @@ discharged='.pageComplete and (.nodes|length) == 3 and all(.nodes[];
 wait_for 'the exact responsibility to drain automatically' 120 summary_matches "$discharged"
 cp "$evidence/summary.json" "$evidence/after-automatic-discharge.json"
 
-docker restart --timeout 3 "${containers[0]}" >/dev/null
+docker restart -t 3 "${containers[0]}" >/dev/null
 endpoints[0]=$(endpoint_for "${containers[0]}")
 coordinator=${endpoints[0]}
 wait_for 'the restarted coordinator to become ready' 120 all_ready
