@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -696,6 +697,89 @@ class TemplateGenerationTests(unittest.TestCase):
 
 
 class WireProtocolAndReleaseGateTests(unittest.TestCase):
+    def test_release_gate_requires_the_requested_sdk_and_all_ten_case_results(self) -> None:
+        sdk = "rust-aws-sdk"
+        complete = [{"case_id": cid, "status": "PASS", "duration_ms": 1} for cid, _ in msr.CONTRACT_CASES]
+        skipped_kms = [*complete[:-1], {**complete[-1], "status": "SKIPPED_KMS_DISABLED"}]
+        skipped_sse_s3 = [*complete[:-2], {**complete[-2], "status": "SKIPPED_KMS_DISABLED"}, complete[-1]]
+        unknown_case = [*complete[:-1], {**complete[-1], "case_id": "SDK-11"}]
+        examples = [
+            ("complete reordered", sdk, complete[::-1], True, 0, True),
+            ("KMS disabled", sdk, skipped_kms, False, 0, True),
+            ("truncated", sdk, complete[:1], True, 0, False),
+            ("duplicate replaces missing case", sdk, [*complete[:-1], complete[0]], True, 0, False),
+            ("unknown case", sdk, unknown_case, True, 0, False),
+            ("wrong SDK", "rclone", complete, True, 0, False),
+            ("malformed row", sdk, [*complete, None], True, 0, False),
+            ("missing duration", sdk, [{"case_id": "SDK-01", "status": "PASS"}, *complete[1:]], True, 0, False),
+            ("KMS enabled but skipped", sdk, skipped_kms, True, 0, False),
+            ("SSE-S3 skipped", sdk, skipped_sse_s3, False, 0, False),
+            ("nonzero process exit", sdk, complete, True, 1, False),
+        ]
+        for bad_duration in ("invalid", -1, float("nan"), True):
+            rows = [{**complete[0], "duration_ms": bad_duration}, *complete[1:]]
+            examples.append((f"invalid duration {bad_duration!r}", sdk, rows, True, 0, False))
+        with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            for label, reported_sdk, rows, kms, rc, expected in examples:
+                result = subprocess.CompletedProcess([], rc, json.dumps({"sdk": reported_sdk, "cases": rows}), "")
+                with self.subTest(label=label), patch.object(msr.subprocess, "run", return_value=result):
+                    summary = msr.run_multi_sdk_matrix(
+                        ecosystems=[sdk],
+                        endpoint=srv.endpoint,
+                        access_key=srv.access_key,
+                        secret_key=srv.secret_key,
+                        enable_kms=kms,
+                        release_gate=True,
+                        work_dir=Path(tmp) / "work",
+                        output_dir=Path(tmp) / "out",
+                        which_fn=lambda _: sys.executable,
+                    )
+                    self.assertEqual(summary["overall_passed"], expected)
+                    self.assertEqual(summary["ecosystems"][0]["status"], "PASS" if expected else "FAIL")
+
+    def test_timeout_records_failure_continues_matrix_and_removes_only_private_config(self) -> None:
+        with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            out = Path(tmp) / "out"
+            originals = [work / sdk / "rclone.conf" for sdk in ("rclone", "python-wire")]
+            for path in originals:
+                path.parent.mkdir(parents=True)
+                path.write_text("existing config", encoding="utf-8")
+            configs = []
+
+            def timeout(cmd, **kwargs):
+                self.assertEqual(Path(cmd[-1]).name, "rclone_probe.py")
+                config = Path(kwargs["env"]["RCLONE_CONFIG"])
+                self.assertTrue(config.is_absolute())
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                configs.append(config)
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+            with patch.object(msr.subprocess, "run", side_effect=timeout):
+                summary = msr.run_multi_sdk_matrix(
+                    ecosystems=["rclone", "python-wire"],
+                    endpoint=srv.endpoint,
+                    access_key=srv.access_key,
+                    secret_key=srv.secret_key,
+                    release_gate=True,
+                    work_dir=work,
+                    output_dir=out,
+                    which_fn=lambda _: sys.executable,
+                    mp_part1_bytes=512 * msr.KIB,
+                )
+
+            self.assertEqual(summary["exit_code"], msr.EXIT_FAIL)
+            self.assertEqual(json.loads((out / "multi-sdk-verdict.json").read_text()), summary)
+            failed, following = summary["ecosystems"]
+            self.assertEqual(failed["status"], "FAIL")
+            self.assertIn("timed out", failed["detail"])
+            self.assertEqual([case["status"] for case in failed["cases"]], ["FAIL"] * 10)
+            self.assertEqual(following["status"], "PASS")
+            self.assertEqual(len(configs), 1)
+            self.assertFalse(configs[0].exists())
+            for path in originals:
+                self.assertEqual(path.read_text(encoding="utf-8"), "existing config")
+
     def test_pure_python_wire_verifier_all_10_cases_with_kms_enabled(self) -> None:
         with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp) / "work"

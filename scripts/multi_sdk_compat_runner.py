@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import hmac
 from http.client import HTTPConnection, HTTPSConnection
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -1988,7 +1989,12 @@ def generate_rclone_project(
     """Materialize an ephemeral 0600 rclone.conf and 10-case rclone CLI driver."""
     project_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(project_dir, 0o700)
-    conf_path = project_dir / "rclone.conf"
+    conf = _write_rclone_config(project_dir, endpoint, access_key, secret_key, region)
+    return {"rclone_conf": conf, "driver_py": _generate_rclone_driver(project_dir)}
+
+
+def _write_rclone_config(directory: Path, endpoint: str, access_key: str, secret_key: str, region: str) -> Path:
+    conf_path = directory / "rclone.conf"
     conf_path.write_text(
         f"""[rustfs]
 type = s3
@@ -2005,7 +2011,10 @@ chunk_size = 5M
         encoding="utf-8",
     )
     os.chmod(conf_path, 0o600)
+    return conf_path
 
+
+def _generate_rclone_driver(project_dir: Path) -> Path:
     driver_py = project_dir / "rclone_probe.py"
     driver_py.write_text(
         r'''#!/usr/bin/env python3
@@ -2230,7 +2239,7 @@ if __name__ == "__main__":
         encoding="utf-8",
     )
     driver_py.chmod(0o755)
-    return {"rclone_conf": conf_path, "driver_py": driver_py}
+    return driver_py
 
 
 def materialize_all_projects(
@@ -2971,6 +2980,18 @@ def _build_placeholder_cases(status: str, reason: str) -> list[SdkCaseVerdict]:
     ]
 
 
+def _case_report_error(cases: Sequence[SdkCaseVerdict], enable_kms: bool) -> str:
+    expected = {cid for cid, _ in CONTRACT_CASES}
+    if len(cases) != len(expected) or {case.case_id for case in cases} != expected:
+        return "expected exactly one result for every case from SDK-01 through SDK-10"
+    for case in cases:
+        if case.status == "SKIPPED_KMS_DISABLED" and case.case_id == "SDK-10" and not enable_kms:
+            continue
+        if case.status != "PASS":
+            return f"{case.case_id} reported {case.status}"
+    return ""
+
+
 def execute_ecosystem(
     ecosystem: str,
     work_root: Path,
@@ -3002,13 +3023,7 @@ def execute_ecosystem(
     elif ecosystem == "java-aws-sdk-v2":
         generate_java_aws_sdk_v2_project(proj_dir)
     elif ecosystem == "rclone":
-        generate_rclone_project(
-            proj_dir,
-            endpoint=endpoint,
-            access_key=access_key,
-            secret_key=secret_key,
-            region=region,
-        )
+        _generate_rclone_driver(proj_dir)
 
     tc = detect_toolchain(ecosystem, which_fn=which_fn, boto3_checker=boto3_checker)
     if not tc.available:
@@ -3044,15 +3059,15 @@ def execute_ecosystem(
             mp_part1_bytes=mp_part1_bytes,
         )
         wire_cases = probe.run_all_cases()
-        ok = all(c.status in ("PASS", "SKIPPED_KMS_DISABLED") for c in wire_cases)
+        problem = _case_report_error(wire_cases, enable_kms)
         return EcosystemRunReport(
             ecosystem="python-wire",
-            status="PASS" if ok else "FAIL",
+            status="FAIL" if problem else "PASS",
             toolchain=tc,
             project_dir=str(proj_dir),
             duration_ms=(time.monotonic() - t0) * 1000.0,
             cases=wire_cases,
-            detail="pure-Python SigV4 + streaming trailer probe completed",
+            detail=problem or "pure-Python SigV4 + streaming trailer probe completed",
         )
 
     env = {
@@ -3072,40 +3087,41 @@ def execute_ecosystem(
         env["SSL_CERT_FILE"] = ca_str
 
     if ecosystem == "python-boto3":
-        cmd = [tc.binaries["python3"] or sys.executable, "-B", str(proj_dir / "boto3_probe.py")]
+        cmd = [tc.binaries["python3"] or sys.executable, "-B", "boto3_probe.py"]
     elif ecosystem == "rust-aws-sdk":
         cmd = [tc.binaries["cargo"] or "cargo", "run", "--quiet"]
     elif ecosystem == "go-aws-sdk-v2":
         go_exe = tc.binaries["go"] or "go"
-        subprocess.run(
-            [go_exe, "mod", "tidy"],
-            cwd=str(proj_dir),
-            env=env,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-            close_fds=True,
-        )
         cmd = [go_exe, "run", "."]
     elif ecosystem == "java-aws-sdk-v2":
         mvn_exe = tc.binaries["mvn"] or "mvn"
         cmd = [mvn_exe, "-q", "compile", "exec:java"]
     elif ecosystem == "rclone":
-        env["RCLONE_CONFIG"] = str(proj_dir / "rclone.conf")
-        cmd = [sys.executable, "-B", str(proj_dir / "rclone_probe.py")]
+        cmd = [sys.executable, "-B", "rclone_probe.py"]
     else:
         raise ValueError(f"unhandled ecosystem: {ecosystem}")
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(proj_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-        close_fds=True,
-    )
+    try:
+        with ExitStack() as stack:
+            if ecosystem == "rclone":
+                private = stack.enter_context(tempfile.TemporaryDirectory(prefix=".rclone-", dir=proj_dir))
+                config = _write_rclone_config(Path(private), endpoint, access_key, secret_key, region)
+                env["RCLONE_CONFIG"] = str(config.resolve())
+            commands = [[cmd[0], "mod", "tidy"], cmd] if ecosystem == "go-aws-sdk-v2" else [cmd]
+            for command in commands:
+                proc = subprocess.run(
+                    command, cwd=str(proj_dir), env=env, capture_output=True,
+                    text=True, timeout=timeout_sec, check=False, close_fds=True,
+                )
+                if proc.returncode:
+                    break
+    except subprocess.TimeoutExpired:
+        reason = f"harness timed out after {timeout_sec:g} seconds"
+        return EcosystemRunReport(
+            ecosystem=ecosystem, status="FAIL", toolchain=tc, project_dir=str(proj_dir),
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            cases=_build_placeholder_cases("FAIL", reason), detail=reason,
+        )
     secrets_list = [secret_key, access_key]
     stdout_clean = redact_secrets(proc.stdout or "", secrets_list)
     stderr_clean = redact_secrets(proc.stderr or "", secrets_list)
@@ -3132,29 +3148,40 @@ def execute_ecosystem(
             detail=f"harness execution failed (rc={proc.returncode}): {err_msg}",
         )
 
+    problem = "" if parsed_json.get("sdk") == ecosystem else "harness reported a different or missing SDK identity"
     verdicts: list[SdkCaseVerdict] = []
     for raw_c in parsed_json["cases"]:
-        if isinstance(raw_c, dict):
-            verdicts.append(
-                SdkCaseVerdict(
-                    case_id=str(raw_c.get("case_id") or ""),
-                    title=str(raw_c.get("title") or ""),
-                    status=str(raw_c.get("status") or "FAIL"),
-                    duration_ms=float(raw_c.get("duration_ms") or 0.0),
-                    detail=redact_secrets(str(raw_c.get("detail") or ""), secrets_list),
-                )
+        if not isinstance(raw_c, dict):
+            problem = "harness returned a malformed case result"
+            continue
+        raw_duration = raw_c.get("duration_ms")
+        try:
+            duration_ms = float(raw_duration)
+        except (TypeError, ValueError, OverflowError):
+            duration_ms = math.nan
+        if isinstance(raw_duration, bool) or not math.isfinite(duration_ms) or duration_ms < 0:
+            problem = "harness returned a missing or invalid case duration"
+            continue
+        verdicts.append(
+            SdkCaseVerdict(
+                case_id=str(raw_c.get("case_id") or ""),
+                title=str(raw_c.get("title") or ""),
+                status=str(raw_c.get("status") or "FAIL"),
+                duration_ms=duration_ms,
+                detail=redact_secrets(str(raw_c.get("detail") or ""), secrets_list),
             )
-    eco_ok = proc.returncode == 0 and bool(verdicts) and all(
-        v.status in ("PASS", "SKIPPED_KMS_DISABLED") for v in verdicts
-    )
+        )
+    problem = problem or _case_report_error(verdicts, enable_kms)
+    if proc.returncode and not problem:
+        problem = f"harness exited with status {proc.returncode}"
     return EcosystemRunReport(
         ecosystem=ecosystem,
-        status="PASS" if eco_ok else "FAIL",
+        status="FAIL" if problem else "PASS",
         toolchain=tc,
         project_dir=str(proj_dir),
         duration_ms=(time.monotonic() - t0) * 1000.0,
         cases=verdicts,
-        detail="completed cleanly" if eco_ok else f"one or more cases failed (rc={proc.returncode})",
+        detail=problem or "completed cleanly",
     )
 
 
@@ -3199,13 +3226,6 @@ def run_multi_sdk_matrix(
             which_fn=which_fn,
             boto3_checker=boto3_checker,
         )
-        # Purge sensitive credentials from ephemeral rclone.conf once execution finishes.
-        rclone_conf = work_dir / eco / "rclone.conf"
-        if rclone_conf.exists():
-            try:
-                rclone_conf.unlink()
-            except OSError:
-                pass
         reports.append(rep)
 
     any_failed = any(r.status in ("FAIL", "BLOCKED_TOOLCHAIN") for r in reports)
