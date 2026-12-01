@@ -6836,7 +6836,7 @@
             "s3-api"
           ],
           "assertions": [
-            "ListingEtagNotPlaintextMd5: ListObjectsV2, ListObjects and ListObjectVersions never report the MD5 of the plaintext as the ETag of an SSE-S3 or SSE-C object, with a plaintext object as the control.",
+            "ListingEtagByEncryptionScheme: ListObjectsV2, ListObjects and ListObjectVersions return the content MD5 of new single-part SSE-S3 and plaintext objects. SSE-C ETags are present and opaque.",
             "The helper scripts/sse_contract_cases.py reports every expectation that does not hold; exact SSE header sets, exact error codes and residue checks fail the case."
           ],
           "probes": {
@@ -11048,7 +11048,7 @@
             "admin-api"
           ],
           "assertions": [
-            "ContextAndEtagNotEchoed: PUT, GET and HEAD of an object written with an encryption context do not repeat the context, and no listing reports the plaintext MD5 as the ETag of an encrypted object.",
+            "ContextAndEtagNotEchoed: PUT, GET and HEAD keep the KMS encryption context private. Listings expose the content MD5 for new single-part SSE-S3 and plaintext objects, and opaque ETags for SSE-KMS and SSE-C.",
             "The helper scripts/sse_contract_cases.py reports every expectation that does not hold; exact SSE header sets, exact error codes and residue checks fail the case."
           ],
           "probes": {

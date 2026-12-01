@@ -1038,7 +1038,7 @@ run_all_tests() {
   run_test ENC-207 "SseCMultipartExact"      test_enc207
   run_test ENC-208 "SseCPartKeyMismatch"     test_enc208
   run_test ENC-209 "SseReadHeaderMismatch"   test_enc209
-  run_test ENC-210 "ListingEtagNotPlaintextMd5" test_enc210
+  run_test ENC-210 "ListingEtagByEncryptionScheme" test_enc210
   run_test S3C-1001 "SigV4Basics"            test_s3c1001
   run_test S3C-1002 "SigV2Compatibility"     test_s3c1002
   run_test S3C-1003 "PresignedUrl"           test_s3c1003
