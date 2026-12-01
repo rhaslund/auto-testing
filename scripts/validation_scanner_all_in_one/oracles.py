@@ -124,12 +124,26 @@ def normalize_scanner_source_counters(status_snapshot: Mapping[str, Any]) -> dic
     """Extract normalized checked/queued/executed/failed/skipped/missed counts for all 6 sources."""
 
     source_container: Mapping[str, Any] = {}
+    fleet = status_snapshot.get("fleet_source_work")
+    metrics = status_snapshot.get("metrics")
+    if isinstance(fleet, Mapping):
+        source_container = fleet
+    elif isinstance(metrics, Mapping) and isinstance(metrics.get("source_work"), list):
+        # Deltas span cycles. The lifetime counters are distinct from the current and last cycle arrays.
+        rows = metrics["source_work"]
+        source_container = {
+            row["source"]: row for row in rows
+            if isinstance(row, Mapping) and isinstance(row.get("source"), str)
+            and all(_is_nonneg_int(row.get(field)) for field in ("checked", "queued", "executed", "failed", "skipped", "missed"))
+        }
     for candidate_key in ("work_sources", "workSources", "sources", "scanner_work_sources"):
+        if source_container or isinstance(fleet, Mapping):
+            break
         candidate = status_snapshot.get(candidate_key)
         if isinstance(candidate, Mapping):
             source_container = candidate
             break
-    if not source_container:
+    if not source_container and not isinstance(fleet, Mapping):
         cycle_work = status_snapshot.get("cycle_work") or status_snapshot.get("cycleWork")
         if isinstance(cycle_work, Mapping):
             for candidate_key in ("work_sources", "workSources", "sources"):

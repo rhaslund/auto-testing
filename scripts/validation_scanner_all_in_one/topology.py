@@ -34,6 +34,7 @@ DEFAULT_ALL_IN_ONE_ENV: dict[str, str] = {
     "RUSTFS_SCANNER_BITROT_CYCLE_SECS": "0",
     "RUSTFS_ILM_DEBUG_DAY_SECS": "10",
     "RUSTFS_SCANNER_SPEED": "default",
+    "RUSTFS_OBS_LOG_STDOUT_ENABLED": "true",
 }
 
 REQUIRED_TRUE_FLAGS: tuple[str, ...] = (

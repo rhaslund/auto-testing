@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ from scripts.validation_scanner_all_in_one.oracles import (
     SCANNER_WORK_SOURCES,
     correlate_scanner_deep_heal_journal,
     evaluate_case_oracles,
+    normalize_scanner_source_counters,
     verify_inv1_heal_before_propagate,
     verify_inv2_no_resurrection,
     verify_inv3_worm_supremacy,
@@ -359,6 +361,76 @@ class TopologyAndLeaseTests(unittest.TestCase):
                     self.assertEqual(bool(errors), outcome not in {"committed", "already-active", "remove-lost-reply"})
                     if outcome == "committed":
                         self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
+
+    def test_reads_lifetime_source_work_from_admin_metrics(self):
+        row = {"source": "usage", "checked": 19, "queued": 5, "executed": 4, "failed": 1, "skipped": 2, "missed": 3}
+        metrics = {"source_work": [row], "current_cycle_source_work": [dict(row, checked=0)]}
+        parsed = normalize_scanner_source_counters({"metrics": metrics})
+        self.assertEqual(parsed["usage"]["checked"], 19)
+        self.assertEqual(parsed["usage"]["failed"], 1)
+        self.assertEqual(parsed["heal"]["present"], 0)
+        metrics["source_work"] = [dict(row, failed=False)]
+        self.assertEqual(normalize_scanner_source_counters({"metrics": metrics})["usage"]["present"], 0)
+
+    def test_corrupt_shard_must_regain_its_original_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part = root / "bucket/cold/object/version/part.1"
+            part.parent.mkdir(parents=True)
+            payload = bytes(range(128))
+            part.write_bytes(payload)
+            def ssh(_node, command):
+                command = command.replace("/data/rustfs1 /data/disk1 /tmp/rustfs-smoke/site-a/disk1", str(root))
+                result = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+                return {"exit_code": result.returncode, "stdout": result.stdout}
+            driver = LiveAllInOneDriver(build_topology(run_prefix="shard"), Evidence(root / "evidence"),
+                                        ssh_runner=ssh, convergence_timeout=0.02)
+            digest = driver._inject_shard_bitrot("vm000", 1, "bucket", "cold/object")
+            self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+            self.assertNotEqual(part.read_bytes(), payload)
+            self.assertFalse(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
+            part.write_bytes(payload)
+            self.assertTrue(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
+
+    def test_fleet_metrics_include_work_done_on_a_follower_and_keep_missing_sources_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
+            def admin(_client, _method, path, endpoint_index=0):
+                if path.endswith("datausageinfo"):
+                    return {"scanner_epoch": 9, "scanner_cycle": 12}
+                row = dict(source="heal", checked=endpoint_index, queued=1, executed=int(endpoint_index == 3),
+                           failed=0, skipped=0, missed=0)
+                return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1, "source_work": [row]}}
+            driver._admin_request = admin
+            status = driver._fleet_scanner_status(object())
+            self.assertEqual((status["leader_epoch"], status["scanner_cycle"]), (9, 12))
+            parsed = normalize_scanner_source_counters(status)
+            self.assertEqual((parsed["heal"]["checked"], parsed["heal"]["executed"]), (6, 1))
+            self.assertEqual(parsed["bitrot"]["present"], 0)
+
+    def test_teardown_cleans_both_mirrors_before_releasing_the_tier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="teardown"), Evidence(Path(tmp)))
+            driver._configured_tier_name = "WARM_FIXTURE"
+            driver.owned_site_a = {"src"}
+            driver.owned_site_b = {"dst"}
+            driver.owned_tier = {"warm-bucket"}
+            driver._mirror_candidates = {"src", "dst"}
+            calls = []
+            driver._s3_call = lambda *_args: {}
+            driver._listed_bucket_names = lambda _client: {"src", "dst", "unrelated"}
+            def cleanup(client, buckets, **_kwargs):
+                calls.append((client, sorted(buckets)))
+                buckets.clear()
+                return []
+            driver._cleanup_buckets = cleanup
+            driver._admin_request = lambda _client, method, path, **_kw: calls.append((method, path))
+            driver._scan_orphan_files_on_nodes = lambda _prefix: []
+            lease = Mock(entered=False)
+            lease.finish.return_value = {"state": "clean"}
+            self.assertEqual(driver._finish_case("a", "b", "tier", lease, 0)["status"], "PASS")
+            self.assertEqual(calls, [("a", ["dst", "src"]), ("b", ["dst", "src"]),
+                                     ("DELETE", "/rustfs/admin/v3/tier/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
 
     def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
         run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
@@ -1080,10 +1152,9 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 buckets_usage = {}
                 for bkt, vers in self.buckets.items():
                     dms = self.markers.get(bkt, [])
-                    dm_latest = {m["Key"] for m in dms if m.get("IsLatest")}
                     buckets_usage[bkt] = {
                         "size": sum(v["Size"] for v in vers.values()),
-                        "objects_count": len({v["Key"] for v in vers.values() if v["Key"] not in dm_latest}),
+                        "objects_count": len({v["Key"] for v in vers.values()}),
                         "versions_count": len(vers),
                         "delete_markers_count": len(dms),
                         "usage_value_state": "certified",
@@ -1178,7 +1249,9 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     if "SHARDS=" in cmd:
                         return {"exit_code": 0, "timed_out": False, "stdout": "SHARDS=4 CORRUPT=0\n"}
                     if "FLIPPED" in cmd:
-                        return {"exit_code": 0, "timed_out": False, "stdout": "FLIPPED\n"}
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"FLIPPED {_sha('shard')}\n"}
+                    if "sha256sum" in cmd:
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"{_sha('shard')}  part.1\n"}
                     return {"exit_code": 0, "timed_out": False, "stdout": ""}
 
                 class TrackingLease(FleetLease):
@@ -1220,7 +1293,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
             client_factory=lambda eps, _adm: cluster_fail.sites.setdefault(
                 eps[0], FakeS3AdminClient(eps[0], cluster_fail)
             ),
-            ssh_runner=lambda _node, _cmd: {"exit_code": 1, "timed_out": False, "stdout": ""},
+            ssh_runner=lambda _node, cmd: ({"exit_code": 0, "stdout": "SHARDS=4 CORRUPT=0"}
+                                            if "SHARDS=" in cmd else {"exit_code": 1, "stdout": ""}),
         )
         with self.assertRaisesRegex(ProbeError, "Failed to inject single-shard silent bitrot"):
             fail_driver.run_case("scanner.all-in-one.steady-convergence")

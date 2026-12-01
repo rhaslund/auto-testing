@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -39,6 +40,7 @@ from scripts.validation_scanner_usage.client import (
 from scripts.validation_scanner_all_in_one.oracles import (
     ALL_IN_ONE_CASES,
     CASE_ASSERTIONS,
+    SCANNER_WORK_SOURCES,
     evaluate_case_oracles,
     normalize_scanner_source_counters,
 )
@@ -166,6 +168,8 @@ class LiveAllInOneDriver:
         self._lease_factory = lease_factory
         self.owned_site_a: set[str] = set()
         self.owned_site_b: set[str] = set()
+        self._mirror_candidates: set[str] = set()
+        self._retired_source_work = []
         self.owned_tier: set[str] = set()
         self.lock_timeout_503_count = 0
         self._configured_tier_name: str | None = None
@@ -370,12 +374,7 @@ class LiveAllInOneDriver:
         create_args = ["create-bucket", "--bucket", bucket]
         if object_lock:
             create_args.append("--object-lock-enabled-for-bucket")
-        try:
-            self._s3_call(client, *create_args)
-        except ProbeError as exc:
-            msg = str(exc)
-            if "BucketAlreadyOwnedByYou" not in msg and "BucketAlreadyExists" not in msg:
-                raise
+        self._s3_call(client, *create_args)
         owned_set.add(bucket)
         if versioned:
             self._s3_call(
@@ -551,22 +550,11 @@ class LiveAllInOneDriver:
             self._configured_remote_targets.remove((src_bucket, arn))
 
         if self._configured_tier_name:
-            tier_name = self._configured_tier_name
             for bkt in list(self.owned_site_a):
                 try:
                     self._s3_call(site_a, "delete-bucket-lifecycle", "--bucket", bkt)
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self._admin_request(
-                    site_a,
-                    "DELETE",
-                    f"/rustfs/admin/v3/tier/{tier_name}",
-                    query="force=true",
-                )
-                self._configured_tier_name = None
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"tier remove ({tier_name}) failed: {exc}")
+                except ProbeError as exc:
+                    errors.append(f"delete lifecycle ({bkt}) failed: {exc}")
         return errors
 
     def _exec_ssh(self, node: str, remote_cmd: str, timeout: float = 30.0) -> dict[str, Any]:
@@ -599,38 +587,52 @@ class LiveAllInOneDriver:
                 events.append(parsed)
         return events
 
-    def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key_prefix: str) -> bool:
-        script = (
+    @staticmethod
+    def _shard_command(drive_idx: int, bucket: str, key: str, action: str) -> str:
+        relative = shlex.quote(f"{bucket}/{key}")
+        return (
             f"for root in /data/rustfs{drive_idx} /data/disk{drive_idx} /tmp/rustfs-smoke/site-a/disk{drive_idx}; do "
-            f"  [ -d \"$root/{bucket}\" ] || continue; "
-            f"  f=$(find \"$root/{bucket}/{key_prefix}\" -type f -name 'part.*' 2>/dev/null | head -n1); "
-            f"  if [ -n \"$f\" ]; then "
-            f"    python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); "
-            f"idx=min(64, max(0, len(b)//2)); b[idx]^=0xff; p.write_bytes(bytes(b))' \"$f\" && echo FLIPPED && exit 0; "
-            f"  fi; "
-            f"done; exit 1"
+            f"f=$(find \"$root\"/{relative} -type f -name 'part.*' -size +0c -print -quit 2>/dev/null); "
+            f"[ -n \"$f\" ] || continue; {action}; exit $?; done; exit 1"
+        )
+
+    def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key: str) -> str | None:
+        action = (
+            "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); data=bytearray(p.read_bytes()); "
+            "before=hashlib.sha256(data).hexdigest(); data[min(64,len(data)//2)]^=255; p.write_bytes(data); "
+            "assert hashlib.sha256(p.read_bytes()).hexdigest()!=before; print('FLIPPED',before)"
         )
         try:
-            out = self._exec_ssh(node, script)
-            if out.get("timed_out") or int(out.get("exit_code", 0)) != 0:
-                return False
-            return "FLIPPED" in str(out.get("stdout", ""))
+            out = self._exec_ssh(node, self._shard_command(drive_idx, bucket, key, f'python3 -c {shlex.quote(action)} "$f"'))
+            match = re.fullmatch(r"FLIPPED ([0-9a-f]{64})", str(out.get("stdout", "")).strip())
+            return match[1] if match and out.get("exit_code") == 0 and not out.get("timed_out") else None
         except ProbeError:
-            return False
+            return None
+
+    def _observe_shard_repair(self, node: str, drive_idx: int, bucket: str, key: str,
+                              expected: str, stop: threading.Event) -> bool:
+        command = self._shard_command(drive_idx, bucket, key, 'sha256sum -- "$f"')
+        deadline = time.monotonic() + self.convergence_timeout
+        while not stop.is_set() and time.monotonic() < deadline:
+            out = self._exec_ssh(node, command)
+            if out.get("exit_code") == 0 and not out.get("timed_out") and out.get("stdout", "").split()[:1] == [expected]:
+                return True
+            stop.wait(max(0, min(0.5, deadline - time.monotonic())))
+        return False
 
     def _verify_physical_shards_on_nodes(self, bucket: str, key: str) -> bool:
         total_drives = len(self.topology.site_a.nodes) * self.topology.site_a.disks_per_node
-        min_data_shards = max(1, total_drives - self.topology.parity_shards)
         observed_shards = 0
         corrupt_markers = 0
         script = (
             f"count=0; corrupt=0; "
-            f"for root in /data/rustfs* /data/disk* /tmp/rustfs-smoke/site-a/disk*; do "
+            f"for i in $(seq 1 {self.topology.site_a.disks_per_node}); do "
+            f"for root in /data/rustfs$i /data/disk$i /tmp/rustfs-smoke/site-a/disk$i; do "
             f"  [ -d \"$root/{bucket}/{key}\" ] || continue; "
             f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.*' -size +0c 2>/dev/null | wc -l); "
             f"  bad=$(find \"$root/{bucket}/{key}\" -type f -name '*.corrupt*' 2>/dev/null | wc -l); "
-            f"  if [ \"$c\" -gt 0 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); "
-            f"done; "
+            f"  if [ \"$c\" -gt 0 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); break; "
+            f"done; done; "
             f"printf 'SHARDS=%d CORRUPT=%d\\n' \"$count\" \"$corrupt\""
         )
         for node in self.topology.site_a.nodes:
@@ -648,7 +650,7 @@ class LiveAllInOneDriver:
             observed_shards += int(m_shards.group(1))
             if m_corrupt:
                 corrupt_markers += int(m_corrupt.group(1))
-        return corrupt_markers == 0 and observed_shards >= min_data_shards
+        return corrupt_markers == 0 and observed_shards == total_drives
 
     def _scan_orphan_files_on_nodes(self, bucket_prefix: str) -> list[str]:
         orphans: list[str] = []
@@ -809,12 +811,24 @@ class LiveAllInOneDriver:
     def _finish_case(self, site_a, site_b, tier, lease, retain_until):
         errors = self._teardown_control_plane(site_a)
         remaining = []
-        for client, owned in ((site_a, self.owned_site_a), (site_b, self.owned_site_b), (tier, self.owned_tier)):
+        for client, owned in ((site_a, self.owned_site_a), (site_b, self.owned_site_b)):
             try:
+                if self._mirror_candidates:
+                    owned.update(self._listed_bucket_names(client) & self._mirror_candidates)
                 remaining.extend(self._cleanup_buckets(client, owned, compliance_wait_until_mono=retain_until))
             except (OSError, ProbeError) as exc:
                 errors.append(f"bucket cleanup: {type(exc).__name__}")
                 remaining.extend(sorted(owned))
+        if self._configured_tier_name and not remaining and not errors:
+            try:
+                self._admin_request(site_a, "DELETE", f"/rustfs/admin/v3/tier/{self._configured_tier_name}", query="force=true")
+                self._configured_tier_name = None
+            except ProbeError as exc:
+                errors.append(f"tier remove ({self._configured_tier_name}) failed: {exc}")
+        if self._configured_tier_name:
+            remaining.extend(sorted(self.owned_tier))
+        else:
+            remaining.extend(self._cleanup_buckets(tier, self.owned_tier))
         orphans = self._scan_orphan_files_on_nodes(self.topology.buckets.prefix)
         clean = not (errors or remaining or orphans)
         released = False
@@ -825,6 +839,43 @@ class LiveAllInOneDriver:
             errors.append(f"lease finalization: {type(exc).__name__}")
         return {"status": "PASS" if clean and released else "FAIL", "lease_released": released,
                 "remaining_owned_buckets": remaining, "control_plane_errors": errors, "orphan_files": orphans}
+
+    def _listed_bucket_names(self, client: Any) -> set[str]:
+        buckets = self._s3_call(client, "list-buckets").get("Buckets")
+        if not isinstance(buckets, list) or any(not isinstance(b, Mapping) or not isinstance(b.get("Name"), str) for b in buckets):
+            raise ProbeError("Incomplete S3 bucket inventory", "INFRA_ERROR")
+        return {b["Name"] for b in buckets}
+
+    def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
+        path = "/rustfs/admin/v3/scanner/status"
+        first = self._admin_request(site_a, "GET", path)
+        if not isinstance(first.get("metrics"), Mapping):
+            return first
+        nodes = [first] + [
+            self._admin_request(site_a, "GET", path, endpoint_index=i)
+            for i in range(1, len(self.topology.site_a.admin_endpoints))
+        ]
+        sources = [normalize_scanner_source_counters(node) for node in nodes] + self._retired_source_work
+        totals = {}
+        for source in SCANNER_WORK_SOURCES:
+            if all(sample[source]["present"] for sample in sources):
+                totals[source] = {
+                    field: sum(sample[source][field] for sample in sources)
+                    for field in ("checked", "queued", "executed", "failed", "skipped", "missed")
+                }
+        # All peers expose the last durably published usage epoch and cycle, including followers.
+        deadline = self._clock_fn() + self.convergence_timeout
+        while True:
+            usage = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            epoch, cycle = usage.get("scanner_epoch"), usage.get("scanner_cycle")
+            if all(type(value) is int and value > 0 for value in (epoch, cycle)):
+                break
+            if self._clock_fn() >= deadline:
+                raise ProbeError("No published Scanner epoch and cycle in Admin data usage", "FAIL")
+            self._sleep_fn(self.poll_interval)
+        leader = next((node for node in nodes if node.get("metrics", {}).get("leader_lock_held_by_this_process")), first)
+        return {**leader, "leader_epoch": epoch, "scanner_cycle": cycle, "fleet_source_work": totals,
+                "source_work_endpoints": list(self.topology.site_a.admin_endpoints)}
 
     def run_case(self, case_id: str) -> dict[str, Any]:
         """Run one all-in-one case against live endpoints and return structured observations."""
@@ -863,16 +914,22 @@ class LiveAllInOneDriver:
         self.last_cleanup = None
         comp_retain_until_mono = 0.0
         admitted = False
+        monitor = ThreadPoolExecutor(max_workers=1)
+        stop_monitor = threading.Event()
 
         try:
             lease.check()
             lease.enter()
             admitted = True
 
-            status_before = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+            status_before = self._fleet_scanner_status(site_a)
             epoch_trace: list[dict[str, int]] = [self._extract_epoch_cycle(status_before)]
 
             # 1. Create buckets across Site A, Site B, and Warm Tier, and register Warm Tier.
+            planned = set(bplan.owned_site_a_buckets()) | set(bplan.owned_site_b_buckets())
+            for client, names in ((site_a, planned), (site_b, planned), (warm_tier, set(bplan.owned_tier_buckets()))):
+                if self._listed_bucket_names(client) & names:
+                    raise ProbeError("A bucket for this Scanner run already exists", "BLOCKED")
             for bkt in bplan.owned_site_a_buckets():
                 self._ensure_bucket(
                     site_a,
@@ -897,15 +954,20 @@ class LiveAllInOneDriver:
                 self.topology.non_inline_bytes,
                 seed_key="cold/bitrot-target.bin",
             )
-            single_bitrot_injected = False
+            if not self._verify_physical_shards_on_nodes(cold_obj["bucket"], cold_obj["key"]):
+                raise ProbeError("Cold object has insufficient physical shards before injection", "FAIL")
+            repair = None
             for node in self.topology.site_a.nodes:
                 for d_idx in range(1, self.topology.site_a.disks_per_node + 1):
-                    if self._inject_shard_bitrot(node, d_idx, bplan.bitrot_heal_bucket, "cold"):
-                        single_bitrot_injected = True
+                    original = self._inject_shard_bitrot(node, d_idx, cold_obj["bucket"], cold_obj["key"])
+                    if original:
+                        # A successful tier transition retires the local parts. Observe the actual damaged drive while the workload runs.
+                        repair = monitor.submit(self._observe_shard_repair, node, d_idx, cold_obj["bucket"], cold_obj["key"], original, stop_monitor)
+                        repair_evidence = {"node": node, "drive": d_idx, "bucket": cold_obj["bucket"], "key": cold_obj["key"], "original_sha256": original}
                         break
-                if single_bitrot_injected:
+                if repair is not None:
                     break
-            if not single_bitrot_injected:
+            if repair is None:
                 raise ProbeError(
                     f"Failed to inject single-shard silent bitrot into {bplan.bitrot_heal_bucket}/cold",
                     "FAIL",
@@ -961,8 +1023,8 @@ class LiveAllInOneDriver:
             )
 
             self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
+            self._mirror_candidates = self.owned_site_a | self.owned_site_b
             self._configure_site_replication(site_a)
-            self.owned_site_b.add(bplan.bitrot_heal_bucket)
 
             # 4. Seed foreground traffic AND wide-bucket (>= 65 keys) to exercise wide-bucket quantum.
             fg_count = max(4, min(self.topology.seed_objects, 32))
@@ -1130,7 +1192,7 @@ class LiveAllInOneDriver:
                         if corrupted >= corrupt_goal:
                             break
                         if self._inject_shard_bitrot(
-                            node, d_idx, bplan.bitrot_heal_bucket, "unrecoverable"
+                            node, d_idx, bplan.bitrot_heal_bucket, "unrecoverable/corrupt.bin"
                         ):
                             corrupted += 1
                 if corrupted < corrupt_goal:
@@ -1149,7 +1211,8 @@ class LiveAllInOneDriver:
 
             mid_statuses: list[Mapping[str, Any]] = []
             if case_id == "scanner.all-in-one.restart-and-recovery":
-                for node in self.topology.site_a.nodes[:2]:
+                for index, node in enumerate(self.topology.site_a.nodes[:2]):
+                    last = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=index)
                     restart_out = self._exec_ssh(
                         node,
                         "set -euo pipefail; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; $SUDO systemctl restart rustfs",
@@ -1161,7 +1224,9 @@ class LiveAllInOneDriver:
                             cleanup_status="FAIL",
                         )
                     self._wait_site_a_ready(site_a)
-                    snap_mid = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+                    if isinstance(last.get("metrics"), Mapping):
+                        self._retired_source_work.append(normalize_scanner_source_counters(last))
+                    snap_mid = self._fleet_scanner_status(site_a)
                     mid_statuses.append(snap_mid)
                     epoch_trace.append(self._extract_epoch_cycle(snap_mid))
 
@@ -1196,7 +1261,7 @@ class LiveAllInOneDriver:
                         pass
                 self._sleep_fn(self.poll_interval)
 
-            status_after = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+            status_after = self._fleet_scanner_status(site_a)
             epoch_trace.append(self._extract_epoch_cycle(status_after))
 
             site_repl_status: Mapping[str, Any] = {}
@@ -1222,15 +1287,7 @@ class LiveAllInOneDriver:
                     if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
                         self.lock_timeout_503_count += 1
 
-            # Discover any buckets site-replicated to Site B matching our run prefix so inventory & cleanup include them.
-            try:
-                b_bucket_list = self._s3_call(site_b, "list-buckets")
-                for item in b_bucket_list.get("Buckets", []) or []:
-                    bname = item.get("Name")
-                    if isinstance(bname, str) and bname.startswith(f"{bplan.prefix}-"):
-                        self.owned_site_b.add(bname)
-            except ProbeError:
-                pass
+            self.owned_site_b.update(self._listed_bucket_names(site_b) & self._mirror_candidates)
 
             # 9. Collect post-recovery S3 ground-truth & real invariant verification data.
             site_a_inventories: dict[str, Any] = {}
@@ -1240,10 +1297,8 @@ class LiveAllInOneDriver:
                 site_a_inventories[bkt] = listing
                 versions = listing.get("Versions", []) or []
                 markers = listing.get("DeleteMarkers", []) or []
-                marker_latest_keys = {row["Key"] for row in markers if row.get("IsLatest")}
-                live_keys = {row["Key"] for row in versions if row.get("Key") not in marker_latest_keys}
                 ground_truth[bkt] = {
-                    "count": len(live_keys),
+                    "count": len({row["Key"] for row in versions}),
                     "size": sum(int(row["Size"]) for row in versions),
                     "versions": len(versions),
                     "markers": len(markers),
@@ -1259,7 +1314,8 @@ class LiveAllInOneDriver:
             repaired_sha = self._get_payload_sha256(
                 site_a, cold_obj["bucket"], cold_obj["key"], cold_obj["version_id"]
             )
-            physical_shards_intact = self._verify_physical_shards_on_nodes(cold_obj["bucket"], cold_obj["key"])
+            physical_shards_intact = repair.result()
+            self.evidence.save("physical-shard-repair", {**repair_evidence, "original_digest_observed_after_injection": physical_shards_intact})
 
             transitioned_to_tier = False
             warm_tier_sha: str | None = None
@@ -1522,6 +1578,8 @@ class LiveAllInOneDriver:
                 },
             }
         finally:
+            stop_monitor.set()
+            monitor.shutdown(wait=True)
             for sig, prev in prev_handlers.items():
                 try:
                     signal.signal(sig, prev)
