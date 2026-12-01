@@ -41,6 +41,7 @@ ALL_CATEGORIES = (
 
 SUITE_CEPH = "ceph-s3-tests"
 SUITE_MINT = "minio-mint"
+CEPH_PACKAGES = ("s3tests", "s3tests_boto3")
 
 DEFAULT_PROFILE_PATH = (
     Path(__file__).resolve().parent.parent / "configs" / "s3-conformance-rustfs-profile.json"
@@ -367,12 +368,21 @@ def _match_vendor_exclusion(case: RawCaseResult, profile: LoadedProfile) -> str 
     return None
 
 
+def _ceph_package_names(value: str, separator: str) -> tuple[str, ...]:
+    package, delim, tail = value.partition(separator)
+    if delim and package in CEPH_PACKAGES:
+        other = CEPH_PACKAGES[1] if package == CEPH_PACKAGES[0] else CEPH_PACKAGES[0]
+        return value, other + delim + tail
+    return (value,)
+
+
 def _match_known_unsupported(case: RawCaseResult, profile: LoadedProfile) -> str | None:
+    names = _ceph_package_names(case.case_id, ".") if case.suite == SUITE_CEPH else (case.case_id,)
     for entry in profile.known_unsupported:
         suite = entry["suite"]
         if suite and suite != case.suite:
             continue
-        if entry["id"] and (case.case_id == entry["id"] or case.case_id.endswith(f"::{entry['id']}")):
+        if entry["id"] and (entry["id"] in names or case.case_id.endswith(f"::{entry['id']}")):
             return str(entry["reason"])
         compiled = entry["compiled_pattern"]
         if compiled is not None and compiled.search(case.case_id):
@@ -383,10 +393,8 @@ def _match_known_unsupported(case: RawCaseResult, profile: LoadedProfile) -> str
 def _is_in_passing_baseline(case: RawCaseResult, profile: LoadedProfile) -> bool:
     if not profile.zero_regression_policy:
         return False
-    candidates = {
-        case.case_id,
-        f"{case.suite}::{case.case_id}",
-    }
+    names = _ceph_package_names(case.case_id, ".") if case.suite == SUITE_CEPH else (case.case_id,)
+    candidates = set(names) | {f"{case.suite}::{name}" for name in names}
     if case.target and not case.case_id.startswith(f"{case.target}::"):
         candidates.add(f"{case.target}::{case.case_id}")
     return bool(candidates & profile.passing_baseline_cases)
@@ -646,13 +654,15 @@ def execute_ceph_s3_tests(
     pytest_bin = shutil.which("pytest")
     cmd_prefix = [pytest_bin] if pytest_bin else [sys.executable, "-m", "pytest"]
 
-    selected_paths = [
-        str(s3_tests_dir / mod)
-        for mod in profile.selected_modules
-        if (s3_tests_dir / mod).exists()
-    ]
-    if not selected_paths:
-        selected_paths = [str(s3_tests_dir)]
+    if not profile.selected_modules:
+        raise ConformanceConfigError("Ceph execution requires at least one selected module")
+    selected_paths = []
+    for module in profile.selected_modules:
+        candidates = (s3_tests_dir / name for name in _ceph_package_names(module, "/"))
+        path = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if path is None:
+            raise ConformanceConfigError(f"Selected Ceph module is missing: {module}")
+        selected_paths.append(str(path))
 
     with temporary_s3tests_conf(
         endpoint=endpoint,

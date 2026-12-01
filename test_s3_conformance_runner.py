@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.s3_conformance_runner import (
     CATEGORY_EXCLUDED,
@@ -21,6 +23,7 @@ from scripts.s3_conformance_runner import (
     ConformanceConfigError,
     RawCaseResult,
     classify_case,
+    execute_ceph_s3_tests,
     load_profile,
     main as runner_main,
     parse_junit_xml,
@@ -34,6 +37,37 @@ from scripts.s3_conformance_runner import (
 class S3ConformanceRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.profile = load_profile(DEFAULT_PROFILE_PATH)
+
+    def test_current_ceph_package_runs_only_the_selected_modules_and_retains_the_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            suite = root / "s3tests" / "functional"
+            suite.mkdir(parents=True)
+            selected = [suite / name for name in ("test_s3.py", "test_headers.py")]
+            for file in [*selected, suite / "test_unselected.py"]:
+                file.touch()
+            arguments = dict(s3_tests_dir=root, profile=self.profile, endpoint="http://127.0.0.1:9000",
+                             access_key="fixture", secret_key="fixture", region="us-east-1", tls_ca_bundle=None,
+                             output_dir=root, secrets=())
+            case_id = "s3tests.functional.test_s3::test_bucket_list_empty"
+
+            def pytest_result(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(cmd[-2:], [str(file) for file in selected])
+                self.assertNotIn(str(root), cmd)
+                (root / "ceph-s3-tests-junit.xml").write_text(
+                    '<testsuite><testcase classname="s3tests.functional.test_s3" name="test_bucket_list_empty">'
+                    '<failure message="fixture regression"/></testcase></testsuite>'
+                )
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=pytest_result) as pytest:
+                cases = execute_ceph_s3_tests(**arguments)
+                self.assertEqual([case.case_id for case in cases], [case_id])
+                self.assertEqual(classify_case(cases[0], self.profile).category, CATEGORY_REGRESSION)
+                selected[1].unlink()
+                with self.assertRaisesRegex(ConformanceConfigError, "test_headers.py"):
+                    execute_ceph_s3_tests(**arguments)
+                pytest.assert_called_once()
 
     def test_profile_excludes_ceph_rgw_proprietary_markers_and_patterns(self) -> None:
         vendor_cases = [
