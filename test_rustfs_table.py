@@ -128,8 +128,8 @@ test_tbl102
         self.assertNotEqual(tbl102_500.returncode, 0)
 
         # TBL-105: sends valid commit first (200), then rejects 500 on bogus token, accepts 409
-        for conflict_code, expect_ok in (("500", False), ("409", True)):
-            with self.subTest(conflict_code=conflict_code), tempfile.TemporaryDirectory() as td:
+        for conflict_code, loaded, expect_ok in (("500", "m2", False), ("400", "m2", False), ("409", "m", False), ("409", "m2", True)):
+            with self.subTest(conflict_code=conflict_code, loaded=loaded), tempfile.TemporaryDirectory() as td:
                 calls = Path(td) / "calls"
                 res = subprocess.run(
                     ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
@@ -138,8 +138,9 @@ signed_rest() {{
   if [[ "$2" == */namespaces ]]; then printf '200\\n{{}}'
   elif [[ "$2" == */tables ]]; then printf '200\\n{{"metadata-location":"s3://b/m.json","version-token":"tok1","metadata":{{"table-uuid":"u-1"}}}}'
   elif [[ "$1" == POST && "$2" == */tables/cas ]]; then
-    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":"CommitFailedException conflict"}}'
+    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":{{"type":"CommitFailedException"}}}}'
     else printf '200\\n{{"metadata-location":"s3://b/m2.json"}}'; fi
+  elif [[ "$1" == GET && "$2" == */tables/cas ]]; then printf '200\\n{{"metadata-location":"s3://b/{loaded}.json"}}'
   else printf '204\\n'; fi
 }}
 test_tbl105
@@ -150,8 +151,14 @@ test_tbl105
                     self.assertNotEqual(res.returncode, 0)
                 post_commits = [line for line in calls.read_text().splitlines() if line.startswith("POST ") and "/tables/cas " in line]
                 self.assertEqual(len(post_commits), 2)
-                self.assertIn("tok1", post_commits[0])
-                self.assertIn("bogus-token-000", post_commits[1])
+                valid = json.loads(post_commits[0].split(" ", 2)[2])
+                wrong = json.loads(post_commits[1].split(" ", 2)[2])
+                self.assertEqual(valid["requirements"], [{"type": "assert-table-uuid", "uuid": "u-1"}])
+                self.assertEqual(valid["expected-version-token"], "tok1")
+                self.assertEqual(wrong["identifier"], valid["identifier"])
+                self.assertEqual(wrong["expected-version-token"], "bogus-token-000")
+                self.assertEqual(wrong["expected-metadata-location"], "s3://b/m2.json")
+                self.assertEqual(wrong["new-metadata-location"], "s3://b/m.json")
 
         # TBL-106: 500 on unauthenticated config must fail
         tbl106_500 = subprocess.run(

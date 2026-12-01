@@ -449,22 +449,30 @@ test_tbl105() {
   REST_OUT="$(signed_rest POST "${tbl_path}" '{"name":"cas","schema":{"type":"struct","fields":[{"id":1,"name":"id","required":true,"type":"long"}]}}')"
   [ "$(rest_code)" = "200" ] || { echo "table create failed: $(rest_body)"; return 1; }
   echo "tbl105: table created, parsing metadata"
-  local meta_loc token payload
-  meta_loc="$(printf '%s' "$(rest_body)" | jq -r '.["metadata-location"]')"
-  token="$(printf '%s' "$(rest_body)" | jq -r '.["version-token"] // .["config"]["version-token"] // empty')"
-  # first commit with the correct token succeeds
-  payload="$(jq -nc --arg ml "${meta_loc}" --arg tok "${token}" '{
-    identifier: {namespace: [], name: "cas"},
-    requirements: [{type: "assert-table-uuid"}],
-    updates: []
-  }')"
-  # commit with a WRONG version token must conflict (4xx + CommitFailedException/Conflict family)
-  local conflict='{"identifier":{"namespace":[],"name":"cas"},"requirements":[],"updates":[],"version-token":"bogus-token-000"}'
-  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "$conflict")"
-  case "$(rest_code)" in
-    4*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
-    *) echo "commit with bogus token returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;;
-  esac
+  local initial_location committed_location payload conflict
+  initial_location="$(rest_body | jq -er '.["metadata-location"] | strings | select(length > 0)')" || return 1
+  payload="$(rest_body | jq -ce --arg ns "${ns2}" '
+    (.metadata["table-uuid"] | strings | select(length > 0)) as $uuid |
+    (.["version-token"] // .config["version-token"]) as $token |
+    {identifier: {namespace: [$ns], name: "cas"}, requirements: [{type: "assert-table-uuid", uuid: $uuid}], updates: []}
+    + (if $token then {"expected-version-token": $token} else {} end)
+  ')" || return 1
+  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${payload}")"
+  [ "$(rest_code)" = 200 ] || { echo "valid commit returned $(rest_code): $(rest_body)"; return 1; }
+  committed_location="$(rest_body | jq -er '.["metadata-location"] | strings | select(length > 0)')" || return 1
+  [ "${committed_location}" != "${initial_location}" ] || { echo "commit did not advance the metadata location"; return 1; }
+
+  # Both files exist. Only the incorrect token should prevent restoring the previous metadata.
+  conflict="$(jq -nc --arg ns "${ns2}" --arg current "${committed_location}" --arg previous "${initial_location}" '{
+    identifier: {namespace: [$ns], name: "cas"}, "expected-version-token": "bogus-token-000",
+    "expected-metadata-location": $current, "new-metadata-location": $previous
+  }')" || return 1
+  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${conflict}")"
+  [ "$(rest_code)" = 409 ] && rest_body | jq -e '.error.type == "CommitFailedException"' >/dev/null \
+    || { echo "wrong token returned $(rest_code): $(rest_body)"; return 1; }
+  REST_OUT="$(signed_rest GET "${tbl_path}/cas")"
+  [ "$(rest_code)" = 200 ] && rest_body | jq -e --arg loc "${committed_location}" '.["metadata-location"] == $loc' >/dev/null \
+    || { echo "rejected commit changed the table or prevented it from being reloaded"; return 1; }
   REST_OUT="$(signed_rest DELETE "${tbl_path}/cas")"; REST_OUT="$(signed_rest DELETE "${ns_path}/${ns2}")"
   return 0
 }
@@ -479,7 +487,7 @@ test_tbl106() {
   # unauthenticated request must be rejected
   local code
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "${API_ENDPOINT}${REST_PATH}/v1/config")"
-  case "${code}" in 4*|5*) : ;; *) echo "unauthenticated config returned ${code} (want 4xx)"; return 1 ;; esac
+  case "${code}" in 401|403) : ;; *) echo "unauthenticated config returned ${code} (want 401 or 403)"; return 1 ;; esac
   return 0
 }
 
