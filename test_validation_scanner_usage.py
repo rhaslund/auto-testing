@@ -20,7 +20,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from uuid import NAMESPACE_DNS, uuid5
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.validation_catalog import catalog_modules, validate_snapshot
 from scripts.validation_report import check_result
@@ -30,7 +30,7 @@ from scripts.validation_scanner_usage.contracts import CASES, assertion_id, cata
 from scripts.validation_scanner_usage.cycle import CycleTracker
 from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
 from scripts.validation_scanner_usage.native import run_native
-from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, render_report
+from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, PublicProbe, render_report
 
 ROOT = Path(__file__).resolve().parent
 
@@ -293,6 +293,31 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(check_result(catalog_module()["cases"][0], result, gate=True,
                                      artifacts_root=self.directory, target_environments=["configured-endpoint"]))
         self.assertIn("USAGE-01-A03", render_report([result]))
+
+    def test_freshness_samples_new_publications_and_checks_carried_counters(self):
+        for carried_size in (48, 47):
+            with self.subTest(carried_size=carried_size):
+                fixture, evidence = Mock(), Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"size": 48}, "listed")
+                probe = PublicProbe(Mock(), fixture, evidence, options(
+                    endpoints=["node0", "node1"], convergence_timeout=10, poll_interval=0, freshness_samples=2))
+                frames = iter([(8, "certified", 32, 1)] * 4 + [(9, "certified", 48, 2), (10, "carried", carried_size, 2)])
+
+                def sample(_bucket):
+                    cycle, state, size, certificate = next(frames)
+                    probe.observed.append({"scanner_cycle": cycle})
+                    return {"state": state, "size": size, "count": 1, "certificate": certificate, "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle, patch.object(probe, "sample", sample):
+                    if carried_size != 48:
+                        with self.assertRaisesRegex(ProbeError, "Carried counters changed"):
+                            probe.freshness()
+                        continue
+                    probe.freshness()
+                self.assertEqual(evidence.save.call_args.args[1]["published_cycles"], [9, 10])
+                self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
+                self.assertEqual(settle.call_count, 2)
 
     def test_versioned_scenario_preserves_historical_payloads_and_marker_counts(self):
         result = self.run_case(CASES[19])
