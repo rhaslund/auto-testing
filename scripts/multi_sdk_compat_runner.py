@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -35,6 +35,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -2992,6 +2993,32 @@ def _case_report_error(cases: Sequence[SdkCaseVerdict], enable_kms: bool) -> str
     return ""
 
 
+def _run_native_command(
+    command: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a client command and stop its POSIX process group on interruption."""
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=os.name == "posix",
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            if os.name == "posix":
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def execute_ecosystem(
     ecosystem: str,
     work_root: Path,
@@ -3109,10 +3136,7 @@ def execute_ecosystem(
                 env["RCLONE_CONFIG"] = str(config.resolve())
             commands = [[cmd[0], "mod", "tidy"], cmd] if ecosystem == "go-aws-sdk-v2" else [cmd]
             for command in commands:
-                proc = subprocess.run(
-                    command, cwd=str(proj_dir), env=env, capture_output=True,
-                    text=True, timeout=timeout_sec, check=False, close_fds=True,
-                )
+                proc = _run_native_command(command, cwd=proj_dir, env=env, timeout=timeout_sec)
                 if proc.returncode:
                     break
     except subprocess.TimeoutExpired:

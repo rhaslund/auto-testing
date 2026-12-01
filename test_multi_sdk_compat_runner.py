@@ -16,6 +16,7 @@ from pathlib import Path
 import py_compile
 import runpy
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -722,7 +723,7 @@ class WireProtocolAndReleaseGateTests(unittest.TestCase):
         with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
             for label, reported_sdk, rows, kms, rc, expected in examples:
                 result = subprocess.CompletedProcess([], rc, json.dumps({"sdk": reported_sdk, "cases": rows}), "")
-                with self.subTest(label=label), patch.object(msr.subprocess, "run", return_value=result):
+                with self.subTest(label=label), patch.object(msr, "_run_native_command", return_value=result):
                     summary = msr.run_multi_sdk_matrix(
                         ecosystems=[sdk],
                         endpoint=srv.endpoint,
@@ -755,7 +756,7 @@ class WireProtocolAndReleaseGateTests(unittest.TestCase):
                 configs.append(config)
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
 
-            with patch.object(msr.subprocess, "run", side_effect=timeout):
+            with patch.object(msr, "_run_native_command", side_effect=timeout):
                 summary = msr.run_multi_sdk_matrix(
                     ecosystems=["rclone", "python-wire"],
                     endpoint=srv.endpoint,
@@ -779,6 +780,42 @@ class WireProtocolAndReleaseGateTests(unittest.TestCase):
             self.assertFalse(configs[0].exists())
             for path in originals:
                 self.assertEqual(path.read_text(encoding="utf-8"), "existing config")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_rclone_timeout_stops_the_client_launched_by_the_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            root = Path(tmp)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            client = root / "rclone"
+            client.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, socket\n"
+                "from urllib.parse import urlsplit\n"
+                "url = urlsplit(os.environ['RUSTFS_ENDPOINT'])\n"
+                "with socket.create_connection((url.hostname, url.port), timeout=10) as conn:\n"
+                "    conn.sendall(b'R')\n"
+                "    conn.recv(1)\n",
+                encoding="utf-8",
+            )
+            client.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ.get("PATH", os.defpath)}):
+                report = msr.execute_ecosystem(
+                    "rclone",
+                    root / "work",
+                    endpoint=f"http://127.0.0.1:{listener.getsockname()[1]}",
+                    access_key="test-access",
+                    secret_key="test-secret",
+                    timeout_sec=3,
+                )
+            self.assertEqual(report.status, "FAIL")
+            self.assertIn("timed out", report.detail)
+            # The child holds this connection until the runner stops it or the test closes its end.
+            with listener.accept()[0] as peer:
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"R")
+                self.assertEqual(peer.recv(1), b"", "rclone still running after its driver timed out")
 
     def test_pure_python_wire_verifier_all_10_cases_with_kms_enabled(self) -> None:
         with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
