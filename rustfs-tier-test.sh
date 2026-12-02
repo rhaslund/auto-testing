@@ -2510,14 +2510,14 @@ test_tier102() {
 test_tier103() {
   # Rotate to a genuinely distinct service account on the target cluster, verify
   # the rotated credentials work for a real transition, then restore root creds.
-  local sa_body sa_code sa_ak sa_sk tier_body tier_code status=0
+  local sa_body sa_code sa_ak sa_sk tier_body tier_code health_code status=0
   sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
   sa_code="$(admin_api_code)"
-  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code}): ${sa_body}"; return 1; }
+  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code})"; return 1; }
   sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
   sa_sk="$(printf '%s' "${sa_body}" | jq -r '.credentials.secretKey // empty')"
   if [ -z "${sa_ak}" ] || [ -z "${sa_sk}" ] || [ "${sa_ak}" = "${ACCESS_KEY}" ] || [ "${sa_sk}" = "${SECRET_KEY}" ]; then
-    echo "target service account did not return distinct credentials: ${sa_body}"
+    echo "target service account did not return distinct credentials"
     return 1
   fi
 
@@ -2526,9 +2526,14 @@ test_tier103() {
     API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1
   fi
-  tier_body="$(admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "")"; tier_code="$(admin_api_code)"
-  if [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | grep -qF "${sa_ak}"; then
-    echo "tier detail did not reflect rotated access key ${sa_ak} (HTTP ${tier_code}): ${tier_body}"
+  admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "" >/dev/null; health_code="$(admin_api_code)"
+  tier_body="$(admin_api GET /rustfs/admin/v3/tier "")"; tier_code="$(admin_api_code)"
+  if [ "${health_code}" != "200" ] || [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | jq -e \
+      --arg name "${TIER_NAME}" --arg key "${sa_ak}" '
+        map(select(.type == "rustfs" and .rustfs.name == $name))
+        | length == 1 and (.[0].rustfs | .accessKey == $key and .secretKey == "REDACTED")
+      ' >/dev/null 2>&1; then
+    echo "rotated tier failed verification (health HTTP ${health_code}, configuration HTTP ${tier_code})"
     rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
     API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1

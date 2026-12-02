@@ -317,6 +317,52 @@ test_tier102
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid credentials unexpectedly succeeded", result.stdout)
 
+    def run_tier103(self, tiers, health=200):
+        return self.run_shell("""
+admin_api() {
+  printf '200' > "$ADMIN_API_CODE_FILE"
+  case "$1 $2" in
+    "PUT /rustfs/admin/v3/add-service-accounts")
+      printf '%s' '{"credentials":{"accessKey":"rotated-id","secretKey":"fixture-secret"}}' ;;
+    "GET /rustfs/admin/v3/tier/WARM") printf '%s' "$HEALTH_CODE" > "$ADMIN_API_CODE_FILE" ;;
+    "GET /rustfs/admin/v3/tier") printf '%s' "$TIER_LIST" ;;
+    "DELETE /rustfs/admin/v3/delete-service-account") echo 'deleted test account' ;;
+    *) return 1 ;;
+  esac
+}
+rc_run() { RC_CODE=0; RC_OUT=''; }
+new_bucket() { :; }
+make_test_file() { :; }
+aws_run() { AWS_CODE=0; AWS_OUT='{"StorageClass":"WARM"}'; }
+run_transition() { echo '{"job_id":"transition-103"}'; }
+wait_transition_job() { printf '%s' "$1" > "$MQTT_FIXTURE/completed-job"; }
+rm_bucket() { :; }
+test_tier103
+""", TIER_LIST=json.dumps(tiers), HEALTH_CODE=str(health))
+
+    def test_tier103_checks_rotation_and_runs_transition_after_an_empty_health_response(self):
+        tier = {"type": "rustfs", "rustfs": {"name": "WARM", "accessKey": "rotated-id", "secretKey": "REDACTED"}}
+        result = self.run_tier103([tier])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.path / "completed-job").read_text(), "transition-103")
+
+    def test_tier103_rejects_unverified_credentials_before_transition(self):
+        good = {"name": "WARM", "accessKey": "rotated-id", "secretKey": "REDACTED"}
+        for health, entries in (
+            (503, [good]),
+            (200, []),
+            (200, [dict(good, name="COLD")]),
+            (200, [dict(good, accessKey="previous-id")]),
+            (200, [dict(good, secretKey="fixture-secret")]),
+            (200, [good, good]),
+        ):
+            with self.subTest(health=health, entries=len(entries)):
+                result = self.run_tier103([{"type": "rustfs", "rustfs": item} for item in entries], health)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.path / "completed-job").exists())
+                self.assertNotIn("rotated-id", result.stdout)
+                self.assertNotIn("fixture-secret", result.stdout)
+
     def test_evt103_verifies_mqtt_delivery_in_full_suite(self):
         result = self.run_shell("""
 VALIDATION_CASE=""
