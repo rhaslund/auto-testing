@@ -9,7 +9,7 @@
   "reviewed_files": {
     "docs/source-test-migration-inventory.md": "ac434d583c69f9c2a1128e4a84eb52d9bf46395f3fe22383b2a2d5ce9a0bddd5",
     "docs/validation-migration-map.md": "b8dd536df1f1e14324f27bbe61cb3ea796aeb3f7220876c36a828e9d80a9dffc",
-    "rustfs-kms-test.sh": "9c4b532813fc35d4f059caadaf8d33d7f37360b443b830caa84448a8f22a7772",
+    "rustfs-kms-test.sh": "bcfe1e334dab439b9ac093751bff99222b7876e44a655a11e096f8dfe871ee26",
     "rustfs-s3-compat-test.sh": "1e220fedceb43ca2c45fd44bb84f3c9c6ede924c5cab8bac457f3b8a2f8f56c0",
     "rustfs-security-test.sh": "f01f0b75be9a05c4ede8f49f0a4e5ccb019957363e08ab69c15b806338185019",
     "rustfs-storage-test.sh": "46892d389f54ed89cf70e1fff50a219a99f2381bafad3417bdfbe29a5ca07872",
