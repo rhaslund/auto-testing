@@ -41,8 +41,10 @@ from scripts.validation_scanner_all_in_one.oracles import (
     ALL_IN_ONE_CASES,
     CASE_ASSERTIONS,
     SCANNER_WORK_SOURCES,
+    correlate_scanner_deep_heal_journal,
     evaluate_case_oracles,
     normalize_scanner_source_counters,
+    scanner_containment_failure,
     verify_inv5_certified_usage_ground_truth,
 )
 from scripts.validation_scanner_all_in_one.topology import (
@@ -627,6 +629,26 @@ class LiveAllInOneDriver:
                 events.append(parsed)
         return events
 
+    def _read_fleet_journal(self, started_at):
+        nodes = self.topology.site_a.nodes
+        with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+            return dict(zip(nodes, pool.map(lambda node: self._ssh_json_journal(node, started_at), nodes)))
+
+    def _wait_for_heal_journal(self, started_at, journal, repairable, damaged, deadline):
+        while self._clock_fn() < deadline:
+            sample = self._read_fleet_journal(started_at)
+            remaining = deadline - self._clock_fn()
+            if remaining < 0:
+                break
+            journal = sample
+            if (not damaged or scanner_containment_failure(journal, damaged)) and correlate_scanner_deep_heal_journal(
+                journal, [repairable]
+            ).passed:
+                break
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        return journal
+
     @staticmethod
     def _shard_command(drive_idx: int, bucket: str, key: str, action: str) -> str:
         relative = shlex.quote(f"{bucket}/{key}")
@@ -656,7 +678,7 @@ class LiveAllInOneDriver:
             return fields[0]
         return None
 
-    def _inject_unrecoverable_shards(self, bucket: str, key: str) -> int:
+    def _inject_unrecoverable_shards(self, bucket: str, key: str) -> tuple[int, str]:
         required = self.topology.parity_shards + 1
         site = self.topology.site_a
         drives = [(node, drive) for drive in range(1, site.disks_per_node + 1) for node in site.nodes]
@@ -685,7 +707,7 @@ class LiveAllInOneDriver:
         if any(s["before_flip"] != s["original"] or s["first_read"] in (None, s["original"])
                or s["second_read"] != s["first_read"] for s in shards):
             raise ProbeError(f"Could not observe {required} damaged shards across the same readback boundary", "INFRA_ERROR")
-        return len(shards)
+        return len(shards), boundary
 
     def _observe_shard_repair(self, node: str, drive_idx: int, bucket: str, key: str,
                               expected: str, stop: threading.Event) -> bool:
@@ -1352,11 +1374,12 @@ class LiveAllInOneDriver:
                     "unrecoverable/corrupt.bin",
                     self.topology.non_inline_bytes,
                 )
-                corrupted = self._inject_unrecoverable_shards(unrec_obj["bucket"], unrec_obj["key"])
+                corrupted, boundary = self._inject_unrecoverable_shards(unrec_obj["bucket"], unrec_obj["key"])
                 unrec_obs = {
                     "bucket": unrec_obj["bucket"],
                     "key": unrec_obj["key"],
                     "corrupted_shards": corrupted,
+                    "corruption_boundary": boundary,
                     "parity_shards": self.topology.parity_shards,
                     "unrecoverable_object_count": 1,
                 }
@@ -1465,15 +1488,7 @@ class LiveAllInOneDriver:
             except ProbeError:
                 site_repl_status = {}
 
-            journal_events = {
-                node: self._ssh_json_journal(node, started_at)
-                for node in self.topology.site_a.nodes
-            }
-            for events in journal_events.values():
-                for ev in events:
-                    ev_str = json.dumps(ev).lower()
-                    if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
-                        self.lock_timeout_503_count += 1
+            journal_events = self._read_fleet_journal(started_at)
 
             self.owned_site_b.update(self._listed_bucket_names(site_b) & self._mirror_candidates)
 
@@ -1598,6 +1613,7 @@ class LiveAllInOneDriver:
                 int(queues_after.get("replication_failed", 0)) + repl_failed_delta + max(0, sr_failed)
             )
 
+            journal_events = self._wait_for_heal_journal(started_at, journal_events, cold_obj, unrec_obs, deadline)
             bidirectional_loop_events = max(
                 0,
                 len(a_site_vers) - site_repl_writes,
@@ -1605,28 +1621,19 @@ class LiveAllInOneDriver:
             )
             for events in journal_events.values():
                 for ev in events:
+                    ev_str = json.dumps(ev).lower()
+                    if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
+                        self.lock_timeout_503_count += 1
                     if ev.get("event") == "replication_loop_detected" or "replication_loop" in str(ev.get("message", "")).lower():
                         bidirectional_loop_events += 1
 
             last_usage_cycle = usage_snapshots[-1]["snapshot"].get("scanner_cycle") if usage_snapshots else 0
             final_cycle_num = last_usage_cycle if isinstance(last_usage_cycle, int) and not isinstance(last_usage_cycle, bool) else 0
             if unrec_obs:
-                bitrot_fail_delta = after_sources["bitrot"]["failed"] - before_sources["bitrot"]["failed"]
-                heal_fail_delta = after_sources["heal"]["failed"] - before_sources["heal"]["failed"]
-                journal_isolated = any(
-                    (
-                        ev.get("object") == unrec_obs["key"]
-                        and (
-                            ev.get("state") in {"unrecoverable", "isolated", "skipped", "failed"}
-                            or ev.get("result") in {"unrecoverable", "failed"}
-                        )
-                    )
-                    for events in journal_events.values()
-                    for ev in events
-                )
+                unrec_obs["observed_until"] = utc_now()
                 unrec_obs.update(
                     {
-                        "isolated_error_recorded": (bitrot_fail_delta > 0 or heal_fail_delta > 0 or journal_isolated),
+                        "isolated_error_recorded": scanner_containment_failure(journal_events, unrec_obs),
                         "subsequent_cycles_completed": max(0, final_cycle_num - fence_cycle),
                         "mrf_retry_count": int(queues_after.get("mrf_depth", 0)),
                         "max_allowed_mrf_retries": 5,

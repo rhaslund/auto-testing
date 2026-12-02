@@ -844,6 +844,41 @@ def verify_inv6_all_sources_anti_starvation(
     )
 
 
+def scanner_containment_failure(events_by_node: Mapping[str, Sequence[Mapping[str, Any]]],
+                                fault: Mapping[str, Any]) -> bool:
+    """Find a scanner task that failed on the injected object's data after verifying the damage."""
+    boundary = _parse_iso_timestamp(fault.get("corruption_boundary"))
+    until = _parse_iso_timestamp(fault.get("observed_until"))
+    if (boundary is None or not isinstance(fault.get("bucket"), str) or not fault.get("bucket")
+            or not isinstance(fault.get("key"), str) or not fault.get("key")
+            or ("observed_until" in fault and (until is None or until < boundary))):
+        return False
+    for events in events_by_node.values():
+        accepted = {}
+        for event in events:
+            timestamp = _parse_iso_timestamp(event.get("timestamp"))
+            if timestamp is None:
+                continue
+            if (event.get("target"), event.get("event"), event.get("source"), event.get("result")) == (
+                "rustfs::heal::manager", "heal_queue_admission", "scanner", "accepted"
+            ):
+                task = event.get("request_id") or event.get("task_id")
+                if isinstance(task, str) and task:
+                    accepted[task] = timestamp
+                continue
+            if (event.get("target"), event.get("event"), event.get("result"), event.get("bucket"), event.get("object")) != (
+                "rustfs::heal::task", "heal_object_result", "failed", fault["bucket"], fault["key"]
+            ) or timestamp < boundary or (until is not None and timestamp > until):
+                continue
+            task = event.get("task_id")
+            if not isinstance(task, str) or task not in accepted or accepted[task] > timestamp:
+                continue
+            error = str(event.get("error", "")).lower().replace(fault["key"].lower(), "").replace(fault["bucket"].lower(), "")
+            if any(reason in error for reason in ("read quorum", "readquorum", "checksum mismatch", "hash mismatch", "corrupt", "bitrot")):
+                return True
+    return False
+
+
 def verify_inv7_unrecoverable_bitrot_containment(
     observations: Mapping[str, Any],
 ) -> OracleCheckResult:
@@ -867,7 +902,9 @@ def verify_inv7_unrecoverable_bitrot_containment(
             f"invalid INV-7 fixture: corrupted_shards ({corrupted_shards}) must exceed parity_shards ({parity_shards})"
         )
 
-    if containment.get("isolated_error_recorded") is not True:
+    if not containment.get("observed_until") or not scanner_containment_failure(
+        (observations.get("journal") or {}).get("events_by_node", {}), containment
+    ):
         violations.append("unrecoverable object was not explicitly recorded/isolated by scanner")
 
     cycles_after = containment.get("subsequent_cycles_completed", 0)

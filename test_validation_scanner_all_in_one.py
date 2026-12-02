@@ -46,7 +46,7 @@ from scripts.validation_scanner_all_in_one.topology import (
     render_systemd_env,
     validate_topology_spec,
 )
-from scripts.validation_scanner_usage.client import Evidence, ProbeError
+from scripts.validation_scanner_usage.client import Evidence, ProbeError, utc_now
 from unittest.mock import Mock
 
 
@@ -188,6 +188,15 @@ def _checkpoint_events(bucket, pids, epochs):
                  previous_cycle=11, previous_leader_epoch=epochs[0])]
 
 
+def _failed_shard_heal(bucket, key, timestamp):
+    return [
+        dict(target="rustfs::heal::manager", event="heal_queue_admission", message="Heal queue request accepted",
+             request_id="bad-shard-task", source="scanner", result="accepted", timestamp=timestamp),
+        dict(target="rustfs::heal::task", event="heal_object_result", result="failed", error="Insufficient read quorum",
+             task_id="bad-shard-task", bucket=bucket, object=key, timestamp=timestamp),
+    ]
+
+
 def _healthy_observations() -> dict:
     payload_sha = _sha("cold-bitrot-payload")
     worm_sha = _sha("worm-payload")
@@ -197,6 +206,7 @@ def _healthy_observations() -> dict:
     }
     events = _make_journal_events("aio-test-bitrot-heal", "cold/object-01.bin")
     events["vm000"].extend(_checkpoint_events("aio-test-usage-ilm", (101, 203), (1, 2)))
+    events["vm000"].extend(_failed_shard_heal("aio-test-bitrot-heal", "bad.bin", "2026-11-30T01:00:07Z"))
     return {
         "scanner_status_before": _make_scanner_status(base=10, checked=0, queued=0, executed=0),
         "scanner_status_after": _make_scanner_status(base=10, checked=40, queued=12, executed=12),
@@ -299,6 +309,8 @@ def _healthy_observations() -> dict:
             "ground_truth_buckets": ground_truth,
         },
         "unrecoverable_bitrot": {
+            "bucket": "aio-test-bitrot-heal", "key": "bad.bin", "corruption_boundary": "2026-11-30T01:00:06Z",
+            "observed_until": "2026-11-30T01:00:08Z",
             "corrupted_shards": 5,
             "parity_shards": 4,
             "unrecoverable_object_count": 1,
@@ -466,7 +478,9 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 driver._inject_shard_bitrot = inject
                 driver._shard_digest = observe
                 if scenario == "stable":
-                    self.assertEqual(driver._inject_unrecoverable_shards("bucket", "key"), goal)
+                    count, boundary = driver._inject_unrecoverable_shards("bucket", "key")
+                    self.assertEqual(count, goal)
+                    self.assertTrue(boundary)
                     self.assertEqual(len(mutated), goal)
                 else:
                     with self.assertRaises(ProbeError):
@@ -727,6 +741,44 @@ class TopologyAndLeaseTests(unittest.TestCase):
 
 
 class InvariantOracleTests(unittest.TestCase):
+    def test_containment_requires_a_scanner_failure_for_the_injected_object(self):
+        from scripts.validation_scanner_all_in_one.oracles import scanner_containment_failure
+
+        fault = {"bucket": "damaged", "key": "corrupt.bin", "corruption_boundary": "2026-12-02T00:00:01Z"}
+        admitted, failed = _failed_shard_heal("damaged", "corrupt.bin", "2026-12-02T00:00:02Z")
+        def check(adm, result):
+            return scanner_containment_failure({"vm0": [adm, result]}, fault)
+        self.assertTrue(check(admitted, failed))
+        for changes in ({"bucket": "different"}, {"object": "wrong"}, {"task_id": "another"},
+                        {"error": "Object damaged/corrupt.bin not found"}, {"result": "ok"}, {"timestamp": "2026-12-02T00:00:00Z"}):
+            with self.subTest(changes=changes):
+                self.assertFalse(check(admitted, dict(failed, **changes)))
+        self.assertFalse(check(dict(admitted, source="manual"), failed))
+        self.assertFalse(scanner_containment_failure({"vm0": [admitted, failed]}, dict(fault, observed_until="2026-12-02T00:00:01Z")))
+        self.assertFalse(scanner_containment_failure({"vm0": [admitted], "vm1": [failed]}, fault))
+        obs = _healthy_observations()
+        obs["journal"]["events_by_node"].clear()
+        self.assertFalse(verify_inv7_unrecoverable_bitrot_containment(obs).passed)
+
+    def test_late_journal_work_is_read_before_teardown_within_the_case_deadline(self):
+        from unittest.mock import Mock
+        target = dict(bucket="bucket", key="cold")
+        fault = dict(bucket="bucket", key="damaged", corruption_boundary="2026-11-30T01:00:00Z")
+        early = _make_journal_events("bucket", "cold")
+        del early["vm000"][-1]
+        late = _make_journal_events("bucket", "cold")
+        late["vm000"].extend(_failed_shard_heal("bucket", "damaged", "2026-11-30T01:00:07Z"))
+        driver = object.__new__(LiveAllInOneDriver)
+        for until, expected in ((2, late), (0, early)):
+            now = [0]
+            driver.poll_interval = 1
+            driver._clock_fn = lambda: now[0]
+            driver._sleep_fn = lambda n: now.__setitem__(0, now[0] + n)
+            driver._read_fleet_journal = Mock(side_effect=[early, late])
+            result = driver._wait_for_heal_journal("start", early, target, fault, until)
+            self.assertEqual(result, expected)
+            self.assertEqual(driver._read_fleet_journal.call_count, 2 if until else 0)
+
     def test_resumed_cursor_requires_the_same_checkpoint_across_real_processes(self):
         from scripts.validation_scanner_all_in_one.oracles import resumed_bucket_checkpoint
 
@@ -1456,6 +1508,9 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         positions = _checkpoint_events(topo.buckets.usage_ilm_bucket, restarted_pids[_node],
                                                        (site_a.epoch - 1, site_a.epoch)) if _node in restarted_pids else []
                         extra = [json.dumps({"_PID": str(ev["journal_pid"]), "MESSAGE": json.dumps(ev)}) for ev in positions]
+                        if case_id == "scanner.all-in-one.cross-feature-races":
+                            failures = _failed_shard_heal(topo.buckets.bitrot_heal_bucket, "unrecoverable/corrupt.bin", utc_now())
+                            extra.extend(json.dumps({"_PID": "100", "MESSAGE": json.dumps(ev)}) for ev in failures)
                         return {"exit_code": 0, "timed_out": False, "stdout": "\n".join([journal_lines, *extra])}
                     if "systemctl restart rustfs" in cmd:
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
