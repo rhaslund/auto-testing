@@ -694,6 +694,9 @@ class TemplateGenerationTests(unittest.TestCase):
             cp.read(rclone_conf, encoding="utf-8")
             self.assertEqual(cp["rustfs"]["endpoint"], "https://127.0.0.1:9443")
             self.assertEqual(cp["rustfs"]["force_path_style"], "true")
+            self.assertNotIn("upload_cutoff", cp["rustfs"])
+            self.assertNotIn("chunk_size", cp["rustfs"])
+            self.assertNotIn("disable_checksum", cp["rustfs"])
             py_compile.compile(str(generated["rclone"]["driver_py"]), doraise=True)
 
 

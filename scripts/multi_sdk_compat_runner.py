@@ -2006,8 +2006,6 @@ secret_access_key = {secret_key}
 region = {region}
 endpoint = {endpoint}
 force_path_style = true
-upload_cutoff = 5M
-chunk_size = 5M
 """,
         encoding="utf-8",
     )
@@ -2143,7 +2141,8 @@ def main() -> int:
             big = make_bytes("c05", part1_size + 131072)
             f5 = stage / "c05.bin"
             f5.write_bytes(big)
-            rc("copyto", str(f5), f"rustfs:{bucket}/c05/mpu.bin")
+            rc("copyto", "--s3-upload-cutoff", "5Mi", "--s3-chunk-size", "5Mi",
+               str(f5), f"rustfs:{bucket}/c05/mpu.bin")
             dl = stage / "c05.dl"
             rc("copyto", f"rustfs:{bucket}/c05/mpu.bin", str(dl))
             if sha256_hex(dl.read_bytes()) != sha256_hex(big):
