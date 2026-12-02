@@ -47,6 +47,7 @@ from scripts.validation_scanner_all_in_one.oracles import (
 )
 from scripts.validation_scanner_all_in_one.topology import (
     FleetLease,
+    RESTART_CHECKPOINT_ENV,
     TopologySpec,
     build_topology,
     normalize_profile,
@@ -607,15 +608,22 @@ class LiveAllInOneDriver:
 
     def _ssh_json_journal(self, node: str, since_iso: str) -> list[dict[str, Any]]:
         completed = self._exec_ssh(
-            node, f"journalctl -u rustfs --since '{since_iso}' --no-pager -o cat"
+            node, f"journalctl -u rustfs --since {shlex.quote(since_iso)} --no-pager -o json --output-fields=MESSAGE,_PID"
         )
+        if completed.get("timed_out") or completed.get("exit_code") != 0:
+            raise ProbeError(f"Could not read the RustFS journal on {node}", "INFRA_ERROR")
         events: list[dict[str, Any]] = []
         for line in completed.get("stdout", "").splitlines():
             try:
-                parsed = json.loads(line)
+                record = json.loads(line)
+                if not isinstance(record, dict) or not isinstance(record.get("MESSAGE"), str):
+                    continue
+                parsed = json.loads(record["MESSAGE"])
             except json.JSONDecodeError:
                 continue
             if isinstance(parsed, dict):
+                pid = record.get("_PID")
+                parsed["journal_pid"] = int(pid) if isinstance(pid, str) and re.fullmatch(r"[1-9][0-9]{0,9}", pid) else None
                 events.append(parsed)
         return events
 
@@ -1353,7 +1361,7 @@ class LiveAllInOneDriver:
                     "unrecoverable_object_count": 1,
                 }
 
-            mid_statuses: list[Mapping[str, Any]] = []
+            restart_pids: dict[str, tuple[int, int]] = {}
             pre_restart_usage = None
             if case_id == "scanner.all-in-one.restart-and-recovery":
                 restarted: set[int] = set()
@@ -1380,12 +1388,12 @@ class LiveAllInOneDriver:
                         raise ProbeError(f"Rolling restart did not report distinct service PIDs on {node}", "INFRA_ERROR")
                     self._wait_site_a_ready(site_a, index)
                     restarted.add(index)
+                    restart_pids[node] = (int(pids[0]), int(pids[1]))
                     self.evidence.save("rolling-restart-target", {"node": node, "leader": self.topology.site_a.nodes[owner],
                                       "cycle": active_cycle, "old_pid": int(pids[0]), "new_pid": int(pids[1])})
                     if isinstance(last.get("metrics"), Mapping):
                         self._retired_source_work.append(normalize_scanner_source_counters(last))
                     snap_mid = self._fleet_scanner_status(site_a)
-                    mid_statuses.append(snap_mid)
                     epoch_trace.append(self._extract_epoch_cycle(snap_mid))
 
             # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
@@ -1600,28 +1608,6 @@ class LiveAllInOneDriver:
                     if ev.get("event") == "replication_loop_detected" or "replication_loop" in str(ev.get("message", "")).lower():
                         bidirectional_loop_events += 1
 
-            checkpoint_resumed = False
-            if case_id == "scanner.all-in-one.restart-and-recovery":
-                for st_snap in (*mid_statuses, status_after):
-                    recovery_info = st_snap.get("cycle_recovery") or st_snap.get("checkpoint") or {}
-                    if (
-                        st_snap.get("checkpoint_resumed") is True
-                        or st_snap.get("resumed_from_checkpoint") is True
-                        or (isinstance(recovery_info, Mapping) and (
-                            recovery_info.get("resumed") is True
-                            or bool(recovery_info.get("cursor") or recovery_info.get("last_key"))
-                        ))
-                    ):
-                        checkpoint_resumed = True
-                for events in journal_events.values():
-                    for ev in events:
-                        if (
-                            ev.get("event") in {"scanner_checkpoint_resumed", "checkpoint_resumed"}
-                            or ev.get("resumed_from_checkpoint") is True
-                            or (ev.get("target") == "rustfs::scanner" and ev.get("state") == "resumed")
-                        ):
-                            checkpoint_resumed = True
-
             last_usage_cycle = usage_snapshots[-1]["snapshot"].get("scanner_cycle") if usage_snapshots else 0
             final_cycle_num = last_usage_cycle if isinstance(last_usage_cycle, int) and not isinstance(last_usage_cycle, bool) else 0
             if unrec_obs:
@@ -1672,7 +1658,8 @@ class LiveAllInOneDriver:
                 "scanner_status_after": status_after,
                 "leader_epoch_trace": epoch_trace,
                 "require_checkpoint_resume": case_id == "scanner.all-in-one.restart-and-recovery",
-                "checkpoint_resumed": checkpoint_resumed,
+                "rolling_restart": {"pids": restart_pids, "before_epoch": (pre_restart_usage or {}).get("scanner_epoch"),
+                                    "after_epoch": fence_epoch},
                 "lock_timeout_503_count": self.lock_timeout_503_count,
                 "usage_convergence": {
                     "fence_cycle": fence_cycle,
@@ -1954,6 +1941,7 @@ def main(argv: list[str] | None = None) -> int:
         site_a_admin = args.admin_endpoint or None
         topology = build_topology(
             normalize_profile(args.profile),
+            extra_env=RESTART_CHECKPOINT_ENV if "scanner.all-in-one.restart-and-recovery" in selected else None,
             nodes=node_list,
             site_a_endpoints=site_a_eps,
             site_a_admin_endpoints=site_a_admin,

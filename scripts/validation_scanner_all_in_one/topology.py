@@ -50,6 +50,12 @@ REQUIRED_TRUE_FLAGS: tuple[str, ...] = (
     "RUSTFS_HEAL_MRF_ENABLE",
 )
 
+# A wide bucket must checkpoint mid-sweep before a rolling restart can exercise resumption.
+RESTART_CHECKPOINT_ENV = {
+    "RUSTFS_SCANNER_BUCKET_QUANTUM_OBJECTS": "8",
+    "RUSTFS_OBS_LOGGER_LEVEL": DEFAULT_ALL_IN_ONE_ENV["RUSTFS_OBS_LOGGER_LEVEL"] + ",rustfs::scanner::data_usage=debug",
+}
+
 PROFILE_ALIASES: dict[str, str] = {
     "full": "all-in-one-4x4-rep2-tier",
     "4x4": "all-in-one-4x4-rep2-tier",

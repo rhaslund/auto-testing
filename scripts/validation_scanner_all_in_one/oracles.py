@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from scripts.validation_replication.oracles import version_inventory
 from scripts.validation_scanner_usage.client import ProbeError, bucket_view
@@ -118,6 +118,47 @@ def _parse_iso_timestamp(raw: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def resumed_bucket_checkpoint(events_by_node: Mapping[str, Sequence[Mapping[str, Any]]],
+                             restarted_pids: Mapping[str, Sequence[int]], owned_buckets: Collection[str],
+                             before_epoch: Any, after_epoch: Any) -> dict[str, Any] | None:
+    """Match an owned bucket's saved scan position across service processes and leader epochs."""
+    if not (_is_nonneg_int(before_epoch) and _is_nonneg_int(after_epoch) and 0 < before_epoch < after_epoch):
+        return None
+    for node, pids in restarted_pids.items():
+        if not isinstance(pids, (tuple, list)) or len(pids) != 2:
+            continue
+        old_pid, new_pid = pids
+        if not all(_is_nonneg_int(pid) and pid > 0 for pid in pids) or old_pid == new_pid:
+            continue
+        saved = {}
+        for event in events_by_node.get(node, ()):
+            if (event.get("target"), event.get("event"), event.get("state")) != (
+                "rustfs::scanner::data_usage", "scanner_cache_load_state", "bucket_checkpoint_prepared"
+            ) or event.get("resume_position") is not True:
+                continue
+            bucket = event.get("bucket")
+            pool, erasure_set = event.get("pool"), event.get("set")
+            epoch, cycle = event.get("leader_epoch"), event.get("cycle")
+            time = _parse_iso_timestamp(event.get("timestamp"))
+            if (not isinstance(bucket, str) or bucket not in owned_buckets or time is None or type(event.get("journal_pid")) is not int
+                    or not all(_is_nonneg_int(v) for v in (pool, erasure_set, epoch, cycle)) or min(epoch, cycle) == 0):
+                continue
+            scope = (bucket, pool, erasure_set)
+            if event.get("journal_pid") == old_pid and epoch <= before_epoch:
+                saved.setdefault((*scope, epoch, cycle), time)
+            elif event.get("journal_pid") == new_pid and before_epoch < epoch <= after_epoch:
+                old_epoch, old_cycle = event.get("previous_leader_epoch"), event.get("previous_cycle")
+                if not (_is_nonneg_int(old_epoch) and _is_nonneg_int(old_cycle) and old_cycle <= cycle):
+                    continue
+                prior = saved.get((*scope, old_epoch, old_cycle))
+                if prior is not None and prior < time:
+                    return {"node": node, "bucket": bucket, "pool": pool, "set": erasure_set,
+                            "old_pid": old_pid, "new_pid": new_pid, "previous_epoch": old_epoch,
+                            "epoch": epoch, "previous_cycle": old_cycle, "cycle": cycle,
+                            "before": prior.isoformat(), "after": time.isoformat()}
+    return None
 
 
 def normalize_scanner_source_counters(status_snapshot: Mapping[str, Any]) -> dict[str, dict[str, int]]:
@@ -704,6 +745,7 @@ def verify_inv5_certified_usage_ground_truth(
 def verify_inv6_all_sources_anti_starvation(
     observations: Mapping[str, Any],
     *,
+    require_checkpoint: bool = False,
     allow_unrecoverable_bitrot_failures: int = 0,
 ) -> OracleCheckResult:
     """INV-6: All 6 ScannerWorkSource counters advance (Anti-Vacuity) with zero starvation."""
@@ -778,8 +820,16 @@ def verify_inv6_all_sources_anti_starvation(
         violations.append(
             f"lock timeout deadlocks observed ({observations['lock_timeout_503_count']} HTTP 503 responses)"
         )
-    if observations.get("require_checkpoint_resume") and not observations.get("checkpoint_resumed"):
-        violations.append("scanner did not resume from durable checkpoint after rolling leader restart")
+    checkpoint = None
+    if require_checkpoint or observations.get("require_checkpoint_resume"):
+        restart = observations.get("rolling_restart") or {}
+        checkpoint = resumed_bucket_checkpoint(
+            (observations.get("journal") or {}).get("events_by_node", {}), restart.get("pids", {}),
+            (observations.get("post_recovery_inventories") or {}).get("site_a", {}),
+            restart.get("before_epoch"), restart.get("after_epoch"),
+        )
+        if checkpoint is None:
+            violations.append("scanner did not resume from durable checkpoint after rolling leader restart")
 
     return OracleCheckResult(
         invariant="INV-6",
@@ -790,7 +840,7 @@ def verify_inv6_all_sources_anti_starvation(
             else f"INV-6 failed with {len(violations)} violation(s)"
         ),
         violations=tuple(violations),
-        details={"source_deltas": deltas, "leader_epoch_samples": len(epoch_trace)},
+        details={"source_deltas": deltas, "leader_epoch_samples": len(epoch_trace), "resumed_checkpoint": checkpoint},
     )
 
 
@@ -913,7 +963,8 @@ def evaluate_case_oracles(
         results["INV-5"] = verify_inv5_certified_usage_ground_truth(observations)
     if "INV-6" in needed_keys:
         results["INV-6"] = verify_inv6_all_sources_anti_starvation(
-            observations, allow_unrecoverable_bitrot_failures=allow_unrec
+            observations, allow_unrecoverable_bitrot_failures=allow_unrec,
+            require_checkpoint=case_id == "scanner.all-in-one.restart-and-recovery",
         )
     if "INV-7" in needed_keys:
         results["INV-7"] = verify_inv7_unrecoverable_bitrot_containment(observations)

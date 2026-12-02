@@ -179,6 +179,15 @@ def _make_journal_events(bucket: str, key: str, *, scan_mode: str = "Deep", sour
     }
 
 
+def _checkpoint_events(bucket, pids, epochs):
+    position = dict(event="scanner_cache_load_state", target="rustfs::scanner::data_usage",
+                    state="bucket_checkpoint_prepared", bucket=bucket, pool=0, set=0,
+                    cycle=11, resume_position=True)
+    return [dict(position, timestamp="2026-11-30T01:00:00Z", journal_pid=pids[0], leader_epoch=epochs[0]),
+            dict(position, timestamp="2026-11-30T01:00:05Z", journal_pid=pids[1], leader_epoch=epochs[1],
+                 previous_cycle=11, previous_leader_epoch=epochs[0])]
+
+
 def _healthy_observations() -> dict:
     payload_sha = _sha("cold-bitrot-payload")
     worm_sha = _sha("worm-payload")
@@ -186,6 +195,8 @@ def _healthy_observations() -> dict:
         "aio-test-usage-ilm": {"count": 10, "size": 40960, "versions": 14, "markers": 2},
         "aio-test-site-repl": {"count": 6, "size": 24576, "versions": 6, "markers": 0},
     }
+    events = _make_journal_events("aio-test-bitrot-heal", "cold/object-01.bin")
+    events["vm000"].extend(_checkpoint_events("aio-test-usage-ilm", (101, 203), (1, 2)))
     return {
         "scanner_status_before": _make_scanner_status(base=10, checked=0, queued=0, executed=0),
         "scanner_status_after": _make_scanner_status(base=10, checked=40, queued=12, executed=12),
@@ -195,7 +206,7 @@ def _healthy_observations() -> dict:
             {"leader_epoch": 2, "scanner_cycle": 12},
         ],
         "require_checkpoint_resume": True,
-        "checkpoint_resumed": True,
+        "rolling_restart": {"pids": {"vm000": [101, 203]}, "before_epoch": 1, "after_epoch": 2},
         "lock_timeout_503_count": 0,
         "bitrot_propagated_objects": [
             {
@@ -298,7 +309,7 @@ def _healthy_observations() -> dict:
             "healthy_duties_unblocked": True,
         },
         "journal": {
-            "events_by_node": _make_journal_events("aio-test-bitrot-heal", "cold/object-01.bin"),
+            "events_by_node": events,
             "targets": [{"bucket": "aio-test-bitrot-heal", "key": "cold/object-01.bin"}],
         },
         "cleanup": {
@@ -716,6 +727,47 @@ class TopologyAndLeaseTests(unittest.TestCase):
 
 
 class InvariantOracleTests(unittest.TestCase):
+    def test_resumed_cursor_requires_the_same_checkpoint_across_real_processes(self):
+        from scripts.validation_scanner_all_in_one.oracles import resumed_bucket_checkpoint
+
+        old = dict(event="scanner_cache_load_state", target="rustfs::scanner::data_usage",
+                   state="bucket_checkpoint_prepared", bucket="wide", pool=0, set=0,
+                   cycle=11, leader_epoch=2, resume_position=True, journal_pid=101,
+                   timestamp="2026-12-01T10:00:00Z")
+        new = dict(old, journal_pid=203, leader_epoch=3, previous_cycle=11,
+                   previous_leader_epoch=2, timestamp="2026-12-01T10:00:05Z")
+        def resume(before, after, **kw):
+            return resumed_bucket_checkpoint({"vm1": [before, after]}, {"vm1": (101, 203)},
+                                             {"wide"}, kw.get("before_epoch", 2), kw.get("after_epoch", 3))
+
+        self.assertEqual(resume(old, new)["bucket"], "wide")
+        for field, value in {"bucket": "other", "set": 1, "pool": 1, "journal_pid": 101,
+                             "previous_cycle": 0, "previous_leader_epoch": 3, "resume_position": False,
+                             "timestamp": old["timestamp"], "target": "other"}.items():
+            with self.subTest(field=field):
+                self.assertIsNone(resume(old, dict(new, **{field: value})))
+        self.assertIsNone(resume(dict(old, journal_pid=202), new))
+        self.assertIsNone(resume(dict(old, resume_position=False), new))
+        self.assertIsNone(resume(old, new, after_epoch=2))
+        obs = _healthy_observations()
+        del obs["rolling_restart"], obs["require_checkpoint_resume"]
+        obs["checkpoint_resumed"] = True
+        self.assertFalse(evaluate_case_oracles("scanner.all-in-one.restart-and-recovery", obs)["passed"])
+
+    def test_journal_requires_success_and_reads_pid_from_journald(self):
+        import unittest.mock as mock
+
+        driver = object.__new__(LiveAllInOneDriver)
+        service = json.dumps({"event": "scanner_cache_load_state", "journal_pid": 999})
+        wrapped = json.dumps({"MESSAGE": service, "_PID": "118"})
+        row = dict(exit_code=0, timed_out=False, stdout=wrapped)
+        driver._exec_ssh = mock.Mock(return_value=row)
+        self.assertEqual(driver._ssh_json_journal("vm1", "date")[0]["journal_pid"], 118)
+        for failed in (dict(row, exit_code=1), dict(row, timed_out=True)):
+            driver._exec_ssh.return_value = failed
+            with self.assertRaises(ProbeError):
+                driver._ssh_json_journal("vm1", "date")
+
     def test_all_eight_invariants_and_journal_pass_on_healthy_fixture(self) -> None:
         obs = _healthy_observations()
         self.assertTrue(verify_inv1_heal_before_propagate(obs).passed)
@@ -1331,7 +1383,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 }
 
         journal_lines = "\n".join(
-            json.dumps(ev)
+            json.dumps({"MESSAGE": json.dumps(ev), "_PID": "100"})
             for ev in [
                 {
                     "timestamp": "2026-11-30T01:00:00Z",
@@ -1387,6 +1439,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 cluster.current_case = case_id  # type: ignore[attr-defined]
                 lease_outcomes: list[str] = []
                 damaged_drives = set()
+                restarted_pids = {}
 
                 def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
                     if eps[0] not in cluster.sites:
@@ -1400,10 +1453,14 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         markers = site_a.markers[topo.buckets.usage_ilm_bucket]
                         if not any(m["VersionId"] == "late-ilm" for m in markers):
                             markers.append({"Key": "exp/worm-comp.bin", "VersionId": "late-ilm", "IsLatest": True})
-                        return {"exit_code": 0, "timed_out": False, "stdout": journal_lines}
+                        positions = _checkpoint_events(topo.buckets.usage_ilm_bucket, restarted_pids[_node],
+                                                       (site_a.epoch - 1, site_a.epoch)) if _node in restarted_pids else []
+                        extra = [json.dumps({"_PID": str(ev["journal_pid"]), "MESSAGE": json.dumps(ev)}) for ev in positions]
+                        return {"exit_code": 0, "timed_out": False, "stdout": "\n".join([journal_lines, *extra])}
                     if "systemctl restart rustfs" in cmd:
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
                         site_a.epoch += 1
+                        restarted_pids[_node] = (100, 100 + site_a.epoch)
                         site_a.cycle += 1
                         return {"exit_code": 0, "timed_out": False, "stdout": f"100 {100 + site_a.epoch}"}
                     if "SHARDS=" in cmd:
