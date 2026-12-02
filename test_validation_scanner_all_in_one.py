@@ -1233,6 +1233,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.admin_ops: list[tuple[str, str]] = []
                 self.wide_max_keys_seen = 0
                 self.clock = 100.0
+                self.journal_reads = 0
+                self.late_miss = False
 
             def propagate_background_duties(self) -> None:
                 site_a = self.sites[topo.site_a.endpoints[0]]
@@ -1498,6 +1500,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         executed=10,
                         failed=(1 if self.cluster.current_case == "scanner.all-in-one.cross-feature-races" else 0),
                     )
+                    if self.cluster.late_miss and self.cluster.journal_reads >= 2:
+                        st["work_sources"]["bitrot"]["missed"] += 1
                     st.update(
                         {
                             "leader_epoch": self.epoch,
@@ -1592,10 +1596,11 @@ class EndToEndReceiptGateTests(unittest.TestCase):
             ]
         )
 
-        # Exercise all 3 canonical cases through LiveAllInOneDriver!
-        for case_id in ALL_IN_ONE_CASES:
-            with self.subTest(case_id=case_id):
+        scenarios = [(case, False) for case in ALL_IN_ONE_CASES] + [("scanner.all-in-one.cross-feature-races", True)]
+        for case_id, late_miss in scenarios:
+            with self.subTest(case_id=case_id, late_miss=late_miss):
                 cluster = FakeClusterState()
+                cluster.late_miss = late_miss
                 cluster.current_case = case_id  # type: ignore[attr-defined]
                 lease_outcomes: list[str] = []
                 damaged_drives = set()
@@ -1608,6 +1613,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
 
                 def fake_ssh(_node: str, cmd: str) -> dict:
                     if "journalctl" in cmd:
+                        if _node == topo.site_a.nodes[0]:
+                            cluster.journal_reads += 1
                         # ILM may expire the current key after the peer-convergence poll.
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
                         markers = site_a.markers[topo.buckets.usage_ilm_bucket]
@@ -1644,7 +1651,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         lease_outcomes.append(cleanup_outcome)
                         return super().finish(cleanup_outcome)
 
-                ev = Evidence(self.root / f"live-driver-{case_id}")
+                ev = Evidence(self.root / f"live-driver-{case_id}-{late_miss}")
                 driver = LiveAllInOneDriver(
                     topo,
                     ev,
@@ -1671,7 +1678,12 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.assertEqual([s["snapshot"]["buckets_usage"][topo.buckets.usage_ilm_bucket]["delete_markers_count"]
                                   for s in paired], [0, 1])
                 evaluated = evaluate_case_oracles(case_id, obs)
-                self.assertTrue(evaluated["passed"], evaluated["violations"])
+                if late_miss:
+                    self.assertGreaterEqual(cluster.journal_reads, 2)
+                    self.assertFalse(evaluated["passed"], "The last journal poll reported a missed bitrot job")
+                    self.assertTrue(any("'bitrot' recorded missed=1" in reason for reason in evaluated["violations"]))
+                else:
+                    self.assertTrue(evaluated["passed"], evaluated["violations"])
 
         # Verify failed bitrot injection raises ProbeError instead of being masked!
         cluster_fail = FakeClusterState()

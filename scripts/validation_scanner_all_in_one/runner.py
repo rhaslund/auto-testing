@@ -1493,8 +1493,6 @@ class LiveAllInOneDriver:
             })
             if destination_sha != existing_replica["sha256"]:
                 raise ProbeError("Bucket replication did not copy the version written before its rule was enabled", "FAIL")
-            status_after = self._fleet_scanner_status(site_a)
-            epoch_trace.append(self._extract_epoch_cycle(status_after))
 
             site_repl_status: Mapping[str, Any] = {}
             try:
@@ -1619,6 +1617,11 @@ class LiveAllInOneDriver:
                 for r in (site_b_inventories.get(bplan.site_repl_bucket, {}).get("Versions") or [])
             ]
 
+            journal_events = self._wait_for_heal_journal(started_at, journal_events, cold_obj, unrec_obs, deadline)
+            # Include work observed by the last fault-journal poll in the final counters.
+            status_after = self._fleet_scanner_status(site_a)
+            epoch_trace.append(self._extract_epoch_cycle(status_after))
+
             before_sources = normalize_scanner_source_counters(status_before)
             after_sources = normalize_scanner_source_counters(status_after)
             queues_after = status_after.get("queues") or {}
@@ -1634,7 +1637,6 @@ class LiveAllInOneDriver:
                 int(queues_after.get("replication_failed", 0)) + repl_failed_delta + max(0, sr_failed)
             )
 
-            journal_events = self._wait_for_heal_journal(started_at, journal_events, cold_obj, unrec_obs, deadline)
             bidirectional_loop_events = max(
                 0,
                 len(a_site_vers) - site_repl_writes,
