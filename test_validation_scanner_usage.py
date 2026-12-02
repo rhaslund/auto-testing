@@ -319,6 +319,57 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
                 self.assertEqual(settle.call_count, 2)
 
+    def test_freshness_distinguishes_an_unsampled_certificate_from_a_replacement(self):
+        original = certificate(94)
+        changed_time = {**original, "certified_at": {**original["certified_at"], "nanos_since_epoch": 1}}
+        cases = [
+            (certificate(95), "BLOCKED"),
+            (changed_time, "FAIL"),
+            (certificate(93), "FAIL"),
+            (certificate(101), "FAIL"),
+            (certificate(102), "FAIL"),
+            ({**certificate(95), "epoch": 2}, "FAIL"),
+            (None, "FAIL"),
+        ]
+        for carried, verdict in cases:
+            with self.subTest(carried=carried):
+                fixture = Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"count": 64, "size": 67552}, "listed")
+                probe = PublicProbe(Mock(), fixture, Mock(), options(poll_interval=0, freshness_samples=1))
+                frames = iter([(94, "certified", original), (101, "carried", carried)])
+
+                def sample(_bucket):
+                    cycle, state, cert = next(frames)
+                    probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+                    return {"state": state, "certificate": cert, "count": 64, "size": 67552,
+                            "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+                    with self.assertRaises(ProbeError) as error:
+                        probe.freshness()
+                self.assertEqual(error.exception.verdict, verdict)
+                self.assertFalse(probe.passed)
+
+    def test_freshness_requires_the_requested_number_of_distinct_publications(self):
+        fixture = Mock()
+        fixture.create.return_value = "bucket"
+        fixture.oracle.return_value = ({"count": 1, "size": 8}, "listed")
+        probe = PublicProbe(Mock(), fixture, Mock(), options(convergence_timeout=10, freshness_samples=2))
+        frames = iter([(94, "certified", certificate(94)), (95, "observed", None)])
+
+        def sample(_bucket):
+            cycle, state, cert = next(frames)
+            probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+            return {"state": state, "certificate": cert, "count": 1, "size": 8, "metadata_available": True}
+
+        with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+            with patch("scripts.validation_scanner_usage.runner.time.monotonic", side_effect=[0, 0, 0, 20]):
+                with self.assertRaisesRegex(ProbeError, "1 of 2") as error:
+                    probe.freshness()
+        self.assertEqual(error.exception.verdict, "BLOCKED")
+        self.assertFalse(probe.passed)
+
     def test_versioned_scenario_preserves_historical_payloads_and_marker_counts(self):
         result = self.run_case(CASES[19])
         self.assertEqual(result["verdict"], "PASS", result)

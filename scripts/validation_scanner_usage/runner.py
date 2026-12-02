@@ -337,6 +337,7 @@ class PublicProbe:
                 "Could not establish the initial per-bucket certificate", "BLOCKED")
         initial_cycle = self.observed[-1]["scanner_cycle"]
         reference = baseline
+        reference_cycle = initial_cycle
         sampled_cycles = set()
         carried_or_observed = []
         deadline = time.monotonic() + self.options.convergence_timeout
@@ -353,8 +354,18 @@ class PublicProbe:
                 sampled_cycles.add(cycle)
             if view["state"] == "certified":
                 reference = view
+                reference_cycle = cycle
             if view["state"] == "carried":
-                require(view["certificate"] == reference["certificate"], "Carried value replaced its original certificate")
+                certificate = view["certificate"]
+                if certificate != reference["certificate"]:
+                    # A cached Admin read can jump over the publication that certified this value.
+                    if (certificate is not None and certificate["epoch"] == self.observed[-1]["scanner_epoch"]
+                            and reference_cycle is not None and cycle is not None
+                            and reference_cycle < certificate["cycle"] < cycle
+                            and certificate["cycle"] not in sampled_cycles):
+                        raise ProbeError(f"Carried certificate cycle {certificate['cycle']} was not sampled "
+                                         f"between publications {reference_cycle} and {cycle}", "BLOCKED")
+                    raise ProbeError("Carried value replaced its original certificate", "FAIL")
                 require((view["count"], view["size"]) == (reference["count"], reference["size"]),
                         "Carried counters changed without a new certificate")
                 carried_or_observed.append(view)
@@ -363,6 +374,8 @@ class PublicProbe:
                 carried_or_observed.append(view)
             time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
         require(carried_or_observed, "No carried or observed value was exposed during this public sampling window", "BLOCKED")
+        require(len(sampled_cycles) == self.options.freshness_samples,
+                f"Observed {len(sampled_cycles)} of {self.options.freshness_samples} distinct post-mutation publications", "BLOCKED")
         values, oracle = self.fixture.oracle(bucket)
         settled = self.wait_usage(bucket, values)
         self.check(0, {"baseline": baseline, "writes": writes, "published_cycles": sorted(sampled_cycles),
