@@ -9743,6 +9743,34 @@
           }
         },
         {
+          "id": "source-procedure.storage.stor-141",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "admin-api"
+          ],
+          "assertions": [
+            "Run the same 48 MiB multipart workload with four concurrent file workers and a 20-second lock budget, first with v1 hard quota and then after clearing it on the same bucket.",
+            "Record CreateMultipartUpload, UploadPart, and CompleteMultipartUpload separately with attempted request counts, HTTP 503 and embedded S3 availability errors, and p95/p99 latency.",
+            "Each phase of the comparison completes at least one upload and fails on unexpected HTTP, S3, or transport errors."
+          ],
+          "probes": {
+            "sourceCase": "STOR-141",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-storage-test.sh",
+            "topology": "multi-4x4"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-storage-test.sh"
+            ],
+            "case_ids": [
+              "STOR-141"
+            ]
+          }
+        },
+        {
           "id": "source-procedure.kms.kms-101",
           "source_status": "procedure-ready",
           "priority": "P1",

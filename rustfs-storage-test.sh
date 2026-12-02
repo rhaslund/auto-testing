@@ -199,6 +199,9 @@ EOF
     printf '%s\n' 'RUSTFS_OBJECT_LOCK_DIAG_ENABLE=true' 'RUSTFS_OBS_LOG_STDOUT_ENABLED=true' \
       'RUST_LOG=info,rustfs_ecstore::object_lock_diag=trace'
   fi
+  if [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-141 ]; then
+    printf '%s\n' 'RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT=20'
+  fi
   if [ "${VALIDATION_CASE}" = "scanner.usage-convergence" ] || [ "${VALIDATION_CASE}" = "scanner.status-readiness" ]; then
     printf 'RUSTFS_SCANNER_ENABLED=true\nRUSTFS_SCANNER_CYCLE=5\nRUSTFS_SCANNER_START_DELAY_SECS=0\n'
   elif [[ "${VALIDATION_CASE}" == ilm.* ]]; then
@@ -502,9 +505,9 @@ $(sha256_hex "${canonical_request}")"
 
   url="http://${host_port}${path}${query:+?${query}}"
   tmp="$(mktemp)"
-  local curl_body=()
+  local curl_args=(-X "${method}")
   if [ -n "${body}" ]; then
-    curl_body=(-d "${body}" -H "Content-Type: application/json")
+    curl_args+=(-d "${body}" -H "Content-Type: application/json")
   fi
   local out_file="${tmp}"
   [ "${discard}" = "discard" ] && out_file="/dev/null"
@@ -513,7 +516,7 @@ $(sha256_hex "${canonical_request}")"
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_body[@]}" -X "${method}" "${url}")" || code="000"
+    "${curl_args[@]}" "${url}")" || code="000"
   printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
   if [ "${discard}" != "discard" ]; then
     cat "${tmp}"
@@ -577,6 +580,8 @@ validation_evidence_items() {
       printf '%s\n' validation-scanner-node1.json validation-scanner-node2.json validation-scanner-contract.json ;;
     source-procedure.storage.stor-137)
       printf '%s\n' quota-v1-ledger.json quota-v1-put-status.tsv ;;
+    source-procedure.storage.stor-141)
+      printf '%s\n' quota-v1-mpu.tsv quota-v1-mpu.json ;;
   esac
 }
 
@@ -778,13 +783,24 @@ run_all_tests() {
   run_test STOR-136 "BoundedCompressedRangeGet"    test_stor136
 }
 
-quota_v1_put() {
-  local bucket="$1" key="$2" body="$3" sha="$4" output="$5"
+quota_v1_request() {
+  local method="$1" uri="$2" output="$3" body="${4:-}" sha="${5:-}"
+  local args=(--request "${method}")
+  if [ -n "${body}" ]; then
+    args+=(--header "x-amz-content-sha256: ${sha}" --upload-file "${body}")
+    if [ "${method}" = POST ]; then args+=(--header 'Content-Type: application/xml'); fi
+  fi
   curl --silent --show-error --noproxy '*' --max-time "${API_REQUEST_TIMEOUT}" \
     --aws-sigv4 "aws:amz:${REGION}:s3" --user "${ACCESS_KEY}:${SECRET_KEY}" \
-    --header "x-amz-content-sha256: ${sha}" --upload-file "${body}" \
-    --dump-header "${output}.headers" --output "${output}.xml" --write-out '%{http_code}' \
-    "${ENDPOINT}/${bucket}/${key}" > "${output}.status"
+    "${args[@]}" --dump-header "${output}.headers" --output "${output}.xml" \
+    --write-out '%{http_code}\t%{time_total}\n' "${ENDPOINT}${uri}" > "${output}.response"
+}
+
+quota_v1_put() {
+  local bucket="$1" key="$2" body="$3" sha="$4" output="$5" status
+  quota_v1_request PUT "/${bucket}/${key}" "${output}" "${body}" "${sha}" || return 1
+  IFS=$'\t' read -r status _ < "${output}.response" || return 1
+  printf '%s' "${status}" > "${output}.status"
 }
 
 quota_v1_seed() {
@@ -884,6 +900,125 @@ test_stor137() {
   aws_run s3api list-objects-v2 --no-paginate --bucket "${hard_bucket}"
   assert_aws_ok && jq -e '.IsTruncated == false and .KeyCount == 1 and (.Contents | length) == 1 and
     .Contents[0].Key == "seed" and .Contents[0].Size == 1' <<<"${AWS_OUT}"
+}
+
+quota_v1_mpu_stage() {
+  local mode="$1" file="$2" stage="$3" report="$4" method="$5" uri="$6" out="$7" body="${8:-}" sha="${9:-}"
+  local status=000 elapsed=0 cause="" code="" result=unexpected
+  if quota_v1_request "${method}" "${uri}" "${out}" "${body}" "${sha}"; then
+    IFS=$'\t' read -r status elapsed < "${out}.response" || return 2
+    cause="$(awk 'tolower($1) == "x-rustfs-error-cause:" { sub(/\r$/, "", $2); print $2; exit }' "${out}.headers")"
+    code="$(sed -n 's/.*<Code>\([[:alnum:]]*\)<\/Code>.*/\1/p' "${out}.xml")"
+    if [ "${status}" = 503 ] || { [ "${status}" = 200 ] && [[ "${code}" = SlowDown || "${code}" = ServiceUnavailable ]]; }; then
+      result=unavailable
+    elif [ "${status}" = 200 ] && [ -z "${code}" ]; then
+      case "${stage}" in
+        create) if grep -Eq '<UploadId>[^<]+</UploadId>' "${out}.xml"; then result=ok; fi ;;
+        complete) if grep -q '<CompleteMultipartUploadResult' "${out}.xml"; then result=ok; fi ;;
+        *) result=ok ;;
+      esac
+    fi
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${mode}" "${file}" "${stage}" "${status}" "${result}" \
+    "${elapsed}" "${cause}" "${code}" >> "${report}" || return 2
+  case "${result}" in
+    ok) return 0 ;;
+    unavailable) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+quota_v1_mpu_file() {
+  local mode="$1" bucket="$2" file="$3" fixture="$4" report="$5" payload_sha="$6"
+  local uri="/${bucket}/${mode}-${file}" out="${fixture}/${mode}-${file}"
+  local id part etag manifest_sha abort_status rc=0
+  quota_v1_mpu_stage "${mode}" "${file}" create "${report}" POST "${uri}?uploads" "${out}" || return "$?"
+  id="$(sed -n 's/.*<UploadId>\([^<]*\)<\/UploadId>.*/\1/p' "${out}.xml")"
+  [ -n "${id}" ] || return 2
+  id="$(jq -nr --arg id "${id}" '$id|@uri')" || return 2
+  (
+    printf '<CompleteMultipartUpload>\n' > "${out}.manifest" || exit 2
+    for part in {1..6}; do
+      quota_v1_mpu_stage "${mode}" "${file}" upload_part "${report}" PUT \
+        "${uri}?partNumber=${part}&uploadId=${id}" "${out}" "${fixture}/payload" "${payload_sha}" || exit "$?"
+      etag="$(awk 'tolower($1) == "etag:" { sub(/\r$/, "", $2); print $2; exit }' "${out}.headers")"
+      [[ "${etag}" =~ ^\"[0-9a-fA-F]+\"$ ]] || exit 2
+      printf '<Part><PartNumber>%s</PartNumber><ETag>%s</ETag></Part>\n' "${part}" "${etag}" >> "${out}.manifest" || exit 2
+    done
+    printf '</CompleteMultipartUpload>\n' >> "${out}.manifest" || exit 2
+    manifest_sha="$(sha256sum "${out}.manifest" | awk '{print $1}')" || exit 2
+    quota_v1_mpu_stage "${mode}" "${file}" complete "${report}" POST "${uri}?uploadId=${id}" "${out}" \
+      "${out}.manifest" "${manifest_sha}" || exit "$?"
+  ) || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    # Abort only this fixture's upload. A lost completion response may mean
+    # that the upload already closed and an abort returns NoSuchUpload.
+    quota_v1_request DELETE "${uri}?uploadId=${id}" "${out}.abort" || return 2
+    IFS=$'\t' read -r abort_status _ < "${out}.abort.response" || return 2
+    case "${abort_status}" in
+      204) ;;
+      404) grep -q '<Code>NoSuchUpload</Code>' "${out}.abort.xml" || return 2 ;;
+      *) echo "failed to abort fixture upload for ${mode} file ${file} (HTTP ${abort_status})"; return 2 ;;
+    esac
+  fi
+  return "${rc}"
+}
+
+quota_v1_mpu_summary() {
+  jq -Rn '
+    def percentile($p): sort | .[([0, ((length * $p | ceil) - 1)] | max)];
+    [inputs | split("\t") | select(.[0] != "mode") | {mode:.[0], stage:.[2], status:.[3], result:.[4], seconds:(.[5] | tonumber), cause:.[6], error:.[7]}]
+    | group_by([.mode,.stage]) | map({
+        mode: .[0].mode, stage: .[0].stage, attempts: length,
+        ok: (map(select(.result == "ok")) | length),
+        http_503: (map(select(.status == "503")) | length),
+        unavailable: (map(select(.result == "unavailable")) | length),
+        namespace_lock_timeouts: (map(select(.cause == "namespace_lock_timeout")) | length),
+        p95_seconds: (map(.seconds) | percentile(0.95)),
+        p99_seconds: (map(.seconds) | percentile(0.99))
+    })' "$@"
+}
+
+test_stor141() {
+  local fixture="${TEST_TMP}/quota-v1-mpu" bucket=stor141-mpu payload_sha seed_sha mode worker pid file rc
+  local failed=0 workers=() detail="${TEST_TMP}/quota-v1-mpu.tsv" summary="${TEST_TMP}/quota-v1-mpu.json"
+  mkdir -p "${fixture}" || return 1
+  printf x > "${fixture}/seed" || return 1
+  make_test_file "${fixture}/payload" $((8 * 1024 * 1024)) || return 1
+  seed_sha="$(sha256sum "${fixture}/seed" | awk '{print $1}')" || return 1
+  payload_sha="$(sha256sum "${fixture}/payload" | awk '{print $1}')" || return 1
+  quota_v1_seed "${bucket}" 17179869184 "${fixture}/seed" "${seed_sha}" "${fixture}/warm" || return 1
+  for mode in hard unlimited; do
+    if [ "${mode}" = unlimited ]; then
+      API_ENDPOINT="${ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/quota/${bucket}" "" "" > /dev/null || return 1
+      case "$(admin_api_code)" in
+        200|204) ;;
+        *) echo "clearing the v1 hard quota failed"; return 1 ;;
+      esac
+    fi
+    workers=()
+    for worker in {1..4}; do
+      (
+        local_failed=0
+        for ((file=worker; file<=16; file+=4)); do
+          rc=0
+          quota_v1_mpu_file "${mode}" "${bucket}" "${file}" "${fixture}" "${fixture}/${mode}-worker-${worker}.tsv" \
+            "${payload_sha}" || rc=$?
+          if [ "${rc}" -eq 2 ]; then local_failed=1; fi
+        done
+        exit "${local_failed}"
+      ) &
+      workers+=("$!")
+    done
+    for pid in "${workers[@]}"; do wait "${pid}" || failed=1; done
+  done
+  printf 'mode\tfile\tstage\thttp_status\tresult\tseconds\tcause\ts3_error\n' > "${detail}" || return 1
+  cat "${fixture}/"*worker*.tsv >> "${detail}" || return 1
+  quota_v1_mpu_summary "${detail}" > "${summary}" || return 1
+  cat "${summary}"
+  [ "${failed}" -eq 0 ] &&
+    jq -e '. as $rows | all(["hard","unlimited"][]; . as $mode | any($rows[]; .mode == $mode and .stage == "complete" and .ok > 0))' \
+      "${summary}" >/dev/null
 }
 
 test_stor134() { # admin usage APIs must respond promptly and converge to actual object counts (#1858 #2232 #5116)
@@ -1741,9 +1876,9 @@ main() {
       fi
     elif [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-136 ]; then
       SELECTED_TOPOLOGIES=("${TOPO_SINGLE_SINGLE}")
-    elif [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-137 ]; then
+    elif [[ "${VALIDATION_SOURCE_CASE_ID}" = STOR-137 || "${VALIDATION_SOURCE_CASE_ID}" = STOR-141 ]]; then
       SELECTED_TOPOLOGIES=("${TOPO_MULTI_MULTI}")
-      [ "${#NODES[@]}" -eq 4 ] || die "STOR-137 requires four test nodes"
+      [ "${#NODES[@]}" -eq 4 ] || die "${VALIDATION_SOURCE_CASE_ID} requires four test nodes"
     else
       SELECTED_TOPOLOGIES=("${TOPO_SINGLE_MULTI}")
     fi
@@ -1799,6 +1934,8 @@ main() {
     PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
     if [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-137 ]; then
       run_test STOR-137 "ConcurrentQuotaV1Put" test_stor137
+    elif [ "${VALIDATION_SOURCE_CASE_ID}" = STOR-141 ]; then
+      run_test STOR-141 "QuotaV1MultipartStageComparison" test_stor141
     elif [[ "${VALIDATION_CASE}" == source-procedure.storage.* ]]; then
       run_all_tests
     elif [ -n "${VALIDATION_CASE}" ]; then
