@@ -2,8 +2,11 @@
 
 import unittest
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,6 +19,54 @@ from pool_status import rebalance_complete
 
 
 class PoolContractTest(unittest.TestCase):
+    def test_expansion_hook_seeds_checks_and_removes_its_own_probe(self) -> None:
+        script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
+        hook = script[script.index("check_marker() {"):script.index("\nhook_json() {")]
+        harness = r'''
+set -eu
+check_marker() { :; }
+cleanup_runtime() { :; }
+die() { echo "$*" >&2; exit 1; }
+seed_pool_probe_objects() {
+    printf '%s\n' "$PROBE_MANIFEST_FILE" > "$TRACE/manifest"
+    printf '%s\n' "$PROBE_BUCKET" > "$TRACE/bucket"
+    printf 'probe-01.bin\t7\tdigest\n' > "$PROBE_MANIFEST_FILE"
+}
+step5_expand_pool2() {
+    [ -s "$PROBE_MANIFEST_FILE" ] || exit 37
+    [ "$MODE" != corrupt ] || exit 38
+    touch "$TRACE/verified"
+}
+admin_api() {
+    [ "$1" = DELETE ] && [ -f "$TRACE/verified" ] || exit 39
+    printf '%s\n' "$2" >> "$TRACE/deleted"
+}
+admin_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204; fi; }
+'''
+        for mode in ("healthy", "corrupt", "cleanup-error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                result = subprocess.run(
+                    ["bash", "-c", hook + harness + "\npool_hook topology --layout expanded"],
+                    env={**os.environ, "TRACE": temp, "TMPDIR": temp, "MODE": mode,
+                         "POOL_VALIDATION_RUN_ID": "pool.status-unit", "PROBE_BUCKET": "preexisting",
+                         "PROBE_MANIFEST_FILE": str(root / "preexisting.tsv")},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, mode == "healthy", result.stderr)
+                self.assertTrue((root / "manifest").exists(), "the hook must seed before expanding")
+                manifest = Path((root / "manifest").read_text().strip())
+                self.assertNotEqual(manifest, root / "preexisting.tsv")
+                self.assertFalse(manifest.exists())
+                bucket = (root / "bucket").read_text().strip()
+                self.assertNotEqual(bucket, "preexisting")
+                if mode == "healthy":
+                    self.assertEqual((root / "deleted").read_text().splitlines(), [f"/{bucket}/probe-01.bin", f"/{bucket}"])
+                elif mode == "corrupt":
+                    self.assertFalse((root / "deleted").exists())
+                else:
+                    self.assertEqual((root / "deleted").read_text().splitlines(), [f"/{bucket}/probe-01.bin"])
+
     def test_environment_hooks_handle_missing_service_and_file_logs(self) -> None:
         script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
         self.assertIn("is not installed; stop skipped", script)

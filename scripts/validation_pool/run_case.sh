@@ -103,6 +103,24 @@ collect_decommission_logs() {
   "
 }
 
+expand_with_integrity_probe() (
+  local key ignored code
+  # This hook runs in a fresh process. Its integrity probe must exist before the topology changes.
+  PROBE_BUCKET="pool-probe-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+  PROBE_MANIFEST_FILE="$(mktemp "${TMPDIR:-/tmp}/rustfs-pool-validation-probes.XXXXXX")"
+  trap 'rm -f -- "${PROBE_MANIFEST_FILE}"; cleanup_runtime' EXIT
+  seed_pool_probe_objects
+  step5_expand_pool2
+  while IFS=$'\t' read -r key ignored; do
+    admin_api DELETE "/${PROBE_BUCKET}/${key}" "" >/dev/null
+    code="$(admin_api_code)"
+    [ "${code}" = 204 ] || die "probe object cleanup returned HTTP ${code}"
+  done < "${PROBE_MANIFEST_FILE}"
+  admin_api DELETE "/${PROBE_BUCKET}" "" >/dev/null
+  code="$(admin_api_code)"
+  [ "${code}" = 204 ] || die "probe bucket cleanup returned HTTP ${code}"
+)
+
 pool_hook() {
   local action="${1:-}" layout="" phase="" since="" node output0_file output1_file journal_since
   shift || true
@@ -120,7 +138,7 @@ pool_hook() {
     topology)
       case "${layout}" in
         initial) reset_initial ;;
-        expanded) step5_expand_pool2 ;;
+        expanded) expand_with_integrity_probe ;;
         retired) retire_pool_config ;;
         *) die "unknown pool layout: ${layout}" ;;
       esac ;;
