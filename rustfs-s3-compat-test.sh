@@ -3554,7 +3554,7 @@ test_snw110() {
     aws_run s3api put-object --bucket "snw110-b1" --key "a.tar" --body "${TEST_TMP}/snw110.tar" \
       --metadata '{"snowball-auto-extract":"true"}'
     [ "${AWS_CODE}" -eq 0 ] && break
-    printf '%s' "${AWS_OUT}" | grep -qiE 'ServiceUnavailable|quota check temporarily unavailable' || break
+    printf '%s' "${AWS_OUT}" | grep -qiE '[(]SlowDown[)] when calling the PutObject operation|ServiceUnavailable|quota check temporarily unavailable' || break
     sleep 1
   done
   assert_aws_ok || { echo "below-quota extract failed: ${AWS_OUT}"; return 1; }

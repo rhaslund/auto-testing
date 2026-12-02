@@ -263,6 +263,42 @@ if "test_s3c${CASE}"; then exit 0; else exit 1; fi
 
 
 class HistoricalS3RegressionTest(unittest.TestCase):
+    def test_snowball_quota_waits_only_for_retryable_uploads(self):
+        harness = r'''
+source "$1"
+new_bucket() { :; }
+rm_bucket() { :; }
+rc_run() { RC_CODE=0; }
+snw_build_basic_tar() { :; }
+sleep() { :; }
+attempts=0
+aws_run() {
+  AWS_CODE=254
+  case "$*" in
+    *"--key a.tar"*)
+      attempts=$((attempts + 1))
+      AWS_OUT="An error occurred ($FIRST_CODE) when calling the PutObject operation: retry hint (SlowDown)"
+      if [ "$SCENARIO" = recovery ] && [ "$attempts" -eq 2 ]; then AWS_CODE=0; fi ;;
+    *"--key b.tar"*) AWS_OUT="InvalidRequest: quota exceeded" ;;
+    *"--key big.txt"*) AWS_OUT="404" ;;
+    *) return 1 ;;
+  esac
+}
+if test_snw110; then result=0; else result=1; fi
+printf 'attempts=%s\n' "$attempts"
+exit "$result"
+'''
+        for code, scenario, expected_exit, attempts in (
+            ("SlowDown", "recovery", 0, 2), ("ServiceUnavailable", "recovery", 0, 2),
+            ("SlowDown", "persistent", 1, 60), ("InvalidArgument", "persistent", 1, 1),
+        ):
+            with self.subTest(code=code, scenario=scenario):
+                run = subprocess.run(["bash", "-c", harness, "_", str(SCRIPT)],
+                                     env={**os.environ, "FIRST_CODE": code, "SCENARIO": scenario},
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, expected_exit, run.stdout + run.stderr)
+                self.assertEqual(run.stdout.splitlines()[-1], f"attempts={attempts}")
+
     def run_case(self, case, scenario):
         with tempfile.TemporaryDirectory() as directory:
             call_log = Path(directory, "calls")
