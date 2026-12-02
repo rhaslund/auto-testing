@@ -14,7 +14,7 @@
     "rustfs-security-test.sh": "f01f0b75be9a05c4ede8f49f0a4e5ccb019957363e08ab69c15b806338185019",
     "rustfs-storage-test.sh": "cee2f523305bc4014c30035866e499b489e11612d783ddc55ff2cd536dcda880",
     "rustfs-table-test.sh": "6b242bf5e10dbd38b4f3ec599a31b144c8bf9816327aac57d596e75efdb6a0f5",
-    "rustfs-tier-test.sh": "08a9241880e120d498e6e7c9daa105a83e633f8734af72c6fbc6bc17ed33749f",
+    "rustfs-tier-test.sh": "7e002b1c74c5fa3c6827578becea96813eb2d102ac742c7def1ab9f3b89f5dfc",
     "rustfs-upgrade-test.sh": "fe55fae13fd64c46e6fa76ea768ea3726f71c2de0e20f284ff72ac1dbd035c58",
     "scripts/run_validation_case.sh": "6000ed05b50587a299ca5b7f5f7b349f59da39f37e75b5253c5d1c2e0fc6b932",
     "scripts/storage_capacity.py": "01fe5315c8e842fe5c53bf1d1fe530f0c866f25be6a98afd39a5c2d2b91910b7",

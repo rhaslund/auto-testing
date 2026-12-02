@@ -297,6 +297,8 @@ MQTT_MODE="${RUSTFS_TIER_MQTT_MODE:-auto}"
 MQTT_BROKER="tcp://${HEAL_IP}:${MQTT_PORT}"
 MQTT_TOPIC="rustfs/events"
 MQTT_SUB_PID=""
+MQTT_READER_PID=""
+MQTT_STREAM_DIR=""
 MQTT_BROKER_OWNED=0
 MQTT_DOCKER=(docker)
 MQTT_CIDFILE=""
@@ -1108,18 +1110,31 @@ mqtt_start() {
   local diagnostic="${RESULT_LOG_DIR}/mqtt-${CURRENT_TOPOLOGY:-preflight}.log"
   : > "${MQTT_EVENTS}"
   : > "${diagnostic}"
+  MQTT_STREAM_DIR="$(mktemp -d "$TEST_TMP/mqtt-stream.XXXXXX")" || die "cannot create MQTT capture directory"
+  mkfifo "$MQTT_STREAM_DIR/input" || die "cannot create MQTT capture pipe"
+  # A readiness retry can arrive after the first acknowledgement. Route every
+  # probe here so real events on either side of readiness stay in the journal.
+  (
+    while IFS= read -r line; do
+      if [[ "$line" == "$probe_topic $RUN_TOKEN" ]]; then
+        : > "$MQTT_STREAM_DIR/ready"
+      elif [[ "$line" != "$probe_topic "* ]]; then
+        printf '%s\n' "$line"
+      fi
+    done
+  ) < "$MQTT_STREAM_DIR/input" >> "${MQTT_EVENTS}" &
+  MQTT_READER_PID=$!
   mosquitto_sub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${MQTT_TOPIC}" -t "${probe_topic}" -v \
-    >> "${MQTT_EVENTS}" 2>> "${diagnostic}" &
+    > "$MQTT_STREAM_DIR/input" 2>> "${diagnostic}" &
   MQTT_SUB_PID=$!
   echo "${MQTT_SUB_PID}" > "${MQTT_PIDFILE}"
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
+    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null || ! kill -0 "$MQTT_READER_PID" 2>/dev/null; then
       die "MQTT subscriber exited before readiness at ${MQTT_BROKER}; see ${diagnostic}"
     fi
     run_bounded 2 mosquitto_pub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${probe_topic}" -m "${RUN_TOKEN}" \
       >> "${diagnostic}" 2>&1 || true
-    if grep -Fxq "${probe_topic} ${RUN_TOKEN}" "${MQTT_EVENTS}" && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
-      : > "${MQTT_EVENTS}"
+    if [ -f "$MQTT_STREAM_DIR/ready" ] && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
       log "MQTT publish/subscribe readiness passed at ${MQTT_BROKER}"
       return 0
     fi
@@ -1129,15 +1144,33 @@ mqtt_start() {
 }
 
 mqtt_stop() {
+  local status=0 deadline
   if [ -n "${MQTT_SUB_PID:-}" ]; then
     kill "${MQTT_SUB_PID}" 2>/dev/null || true
-    local deadline=$((SECONDS + 2))
+    deadline=$((SECONDS + 2))
     while kill -0 "${MQTT_SUB_PID}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do sleep 0.1; done
     kill -KILL "${MQTT_SUB_PID}" 2>/dev/null || true
     wait "${MQTT_SUB_PID}" 2>/dev/null || true
     MQTT_SUB_PID=""
   fi
+  if [ -n "$MQTT_READER_PID" ]; then
+    # Drain the pipe after stopping its writer. An interruption before the
+    # subscriber opens it must also have a bounded cleanup path.
+    deadline=$((SECONDS + 2))
+    while kill -0 "$MQTT_READER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+    if kill -0 "$MQTT_READER_PID" 2>/dev/null; then
+      kill -KILL "$MQTT_READER_PID" 2>/dev/null || true
+    fi
+    wait "$MQTT_READER_PID" 2>/dev/null || status=1
+    MQTT_READER_PID=""
+  fi
+  if [ -n "$MQTT_STREAM_DIR" ]; then
+    rm -f -- "$MQTT_STREAM_DIR/input" "$MQTT_STREAM_DIR/ready"
+    rmdir -- "$MQTT_STREAM_DIR" || return 1
+    MQTT_STREAM_DIR=""
+  fi
   [ -z "${MQTT_PIDFILE:-}" ] || rm -f -- "${MQTT_PIDFILE}"
+  return "$status"
 }
 
 capture_module_startup_diagnostics() {

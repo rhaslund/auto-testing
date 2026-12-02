@@ -41,19 +41,30 @@ mode = os.environ['MQTT_FIXTURE_MODE']
 if mode == 'exit':
     print('Connection refused', file=sys.stderr, flush=True)
     raise SystemExit(1)
+delivered_probe = None
 while True:
     probe = root / 'probe'
     if mode == 'ready' and probe.exists():
         topic, payload = json.loads(probe.read_text())
-        print(topic + ' ' + payload, flush=True)
+        if delivered_probe is None and os.environ.get('MQTT_FIXTURE_INTERLEAVE'):
+            print('rustfs/events early event', flush=True)
+        delivered_probe = topic + ' ' + payload
+        print(delivered_probe, flush=True)
         probe.unlink()
+    release = root / 'deliver-late-probe'
+    if delivered_probe and release.exists():
+        release.unlink()
+        print(delivered_probe, flush=True)
+        print('rustfs/events late event', flush=True)
     time.sleep(0.01)
 """)
         self.command("mosquitto_pub", """
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ['MQTT_FIXTURE'])
 args = sys.argv[1:]
-(root / 'probe').write_text(json.dumps([args[args.index('-t') + 1], args[args.index('-m') + 1]]))
+pending = root / 'probe-writing'
+pending.write_text(json.dumps([args[args.index('-t') + 1], args[args.index('-m') + 1]]))
+pending.replace(root / 'probe')
 """)
         self.command("docker", f"""
 import json, os, pathlib, sys
@@ -99,6 +110,18 @@ init_artifacts
         if pid_file.exists():
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
+
+    def test_readiness_preserves_events_and_excludes_late_probes(self):
+        result = self.run_shell("""
+mqtt_port_open() { return 0; }
+mqtt_prepare
+touch "$MQTT_FIXTURE/deliver-late-probe"
+wait_mqtt 1 'late event' || exit 1
+""", MQTT_FIXTURE_INTERLEAVE="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        events = (self.path / "tmp/rustfs-mqtt-events.jsonl").read_text().splitlines()
+        self.assertEqual(events, ["rustfs/events early event", "rustfs/events late event"])
+        self.assert_subscriber_stopped()
 
     def test_existing_broker_requires_delivery_and_is_not_removed(self):
         result = self.run_shell("mqtt_port_open() { return 0; }; mqtt_prepare")
