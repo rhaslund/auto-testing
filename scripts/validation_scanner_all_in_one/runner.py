@@ -961,6 +961,45 @@ class LiveAllInOneDriver:
                 self._sleep_fn(min(self.poll_interval, remaining))
         raise ProbeError(f"INV-5 failed to converge: {reason}", "FAIL")
 
+    def _rolling_restart_target(self, site_a: Any, restart_leader: bool, restarted: set[int],
+                                deadline: float) -> tuple[int, Mapping[str, Any], int, int]:
+        count = len(self.topology.site_a.nodes)
+        if count < 2 or count != len(self.topology.site_a.admin_endpoints):
+            raise ProbeError("Rolling restart requires distinct leader and follower endpoints", "BLOCKED")
+        while self._clock_fn() < deadline:
+            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=i)
+                      for i in range(count)]
+            metrics = [state.get("metrics") or {} for state in states]
+            roles = [m.get("leader_lock_held_by_this_process") for m in metrics]
+            if all(type(role) is bool for role in roles) and roles.count(True) == 1:
+                owner = roles.index(True)
+                cycle = metrics[owner].get("current_cycle")
+                candidates = [i for i, role in enumerate(roles) if role == restart_leader and i not in restarted]
+                if candidates and metrics[owner].get("current_cycle_active") is True and type(cycle) is int and cycle > 0:
+                    index = candidates[0]
+                    return index, states[index], owner, cycle
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError("Could not identify a distinct rolling-restart target during an active scanner cycle", "FAIL")
+
+    def _restart_usage_fence(self, site_a: Any, previous: Mapping[str, Any], deadline: float) -> dict[str, Any]:
+        old_epoch, old_cycle = previous.get("scanner_epoch"), previous.get("scanner_cycle")
+        if not all(type(value) is int and value > 0 for value in (old_epoch, old_cycle)):
+            raise ProbeError("Missing published scanner epoch and cycle before the rolling restart", "FAIL")
+        while self._clock_fn() < deadline:
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            epoch, cycle = snapshot.get("scanner_epoch"), snapshot.get("scanner_cycle")
+            if type(epoch) is int and type(cycle) is int:
+                if epoch < old_epoch or cycle < old_cycle:
+                    raise ProbeError("Scanner publication regressed across the rolling restart", "FAIL")
+                if epoch > old_epoch and self._clock_fn() <= deadline:
+                    return snapshot
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError("No publication from a new scanner epoch after the rolling restart", "FAIL")
+
     def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
         path = "/rustfs/admin/v3/scanner/status"
         first = self._admin_request(site_a, "GET", path)
@@ -1315,12 +1354,20 @@ class LiveAllInOneDriver:
                 }
 
             mid_statuses: list[Mapping[str, Any]] = []
+            pre_restart_usage = None
             if case_id == "scanner.all-in-one.restart-and-recovery":
-                for index, node in enumerate(self.topology.site_a.nodes[:2]):
-                    last = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=index)
+                restarted: set[int] = set()
+                restart_deadline = self._clock_fn() + self.convergence_timeout
+                for restart_leader in (False, True):
+                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restart_leader, restarted, restart_deadline)
+                    node = self.topology.site_a.nodes[index]
+                    if restart_leader:
+                        pre_restart_usage = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
                     restart_out = self._exec_ssh(
                         node,
-                        "set -euo pipefail; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; $SUDO systemctl restart rustfs",
+                        "set -eu; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
+                        "old=$(systemctl show rustfs -p MainPID --value); $SUDO systemctl restart rustfs; "
+                        "new=$(systemctl show rustfs -p MainPID --value); printf '%s %s\\n' \"$old\" \"$new\"",
                     )
                     if restart_out.get("timed_out") or int(restart_out.get("exit_code", 0)) != 0:
                         raise ProbeError(
@@ -1328,7 +1375,13 @@ class LiveAllInOneDriver:
                             "INFRA_ERROR",
                             cleanup_status="FAIL",
                         )
+                    pids = restart_out.get("stdout", "").split()
+                    if len(pids) != 2 or not all(re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids) or pids[0] == pids[1]:
+                        raise ProbeError(f"Rolling restart did not report distinct service PIDs on {node}", "INFRA_ERROR")
                     self._wait_site_a_ready(site_a, index)
+                    restarted.add(index)
+                    self.evidence.save("rolling-restart-target", {"node": node, "leader": self.topology.site_a.nodes[owner],
+                                      "cycle": active_cycle, "old_pid": int(pids[0]), "new_pid": int(pids[1])})
                     if isinstance(last.get("metrics"), Mapping):
                         self._retired_source_work.append(normalize_scanner_source_counters(last))
                     snap_mid = self._fleet_scanner_status(site_a)
@@ -1336,12 +1389,13 @@ class LiveAllInOneDriver:
                     epoch_trace.append(self._extract_epoch_cycle(snap_mid))
 
             # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
-            usage_fence = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            deadline = self._clock_fn() + self.convergence_timeout
+            usage_fence = (self._restart_usage_fence(site_a, pre_restart_usage, deadline) if pre_restart_usage is not None
+                           else self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo"))
             raw_fence_cycle = usage_fence.get("scanner_cycle")
             fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
             fence_epoch = usage_fence.get("scanner_epoch")
             usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
-            deadline = self._clock_fn() + self.convergence_timeout
             target_cycle = fence_cycle + (2 if unrec_obs else 1)
             work_before = normalize_scanner_source_counters(status_before)
             while self._clock_fn() < deadline:

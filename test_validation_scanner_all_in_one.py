@@ -505,6 +505,49 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver._wait_site_a_ready(object(), 1)
             self.assertEqual(peers, [1, 1])
 
+    def test_restart_fence_waits_for_a_new_epoch_at_or_beyond_the_previous_cycle(self):
+        previous = {"scanner_epoch": 4, "scanner_cycle": 16}
+        current = {"scanner_epoch": 5, "scanner_cycle": 18}
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="epoch"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(side_effect=[previous, current])
+            self.assertEqual(driver._restart_usage_fence(object(), previous, 4.0), current)
+            for invalid in (previous, {"scanner_epoch": 3, "scanner_cycle": 20},
+                            {"scanner_epoch": 5, "scanner_cycle": 15}, {"scanner_epoch": True}):
+                with self.subTest(invalid=invalid):
+                    ticks[0] = 0.0
+                    driver._admin_request = Mock(return_value=invalid)
+                    with self.assertRaises(ProbeError):
+                        driver._restart_usage_fence(object(), previous, 2.0)
+
+    def test_rolling_restart_selects_the_measured_active_leader_and_a_distinct_follower(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = [0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="roles"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: clock[0],
+                                        sleep_fn=lambda delay: clock.__setitem__(0, clock[0] + delay))
+            roles = [False, False, False, True]
+            active = [True]
+            def status(_site, _method, _path, endpoint_index=0):
+                return {"metrics": {"leader_lock_held_by_this_process": roles[endpoint_index],
+                                    "current_cycle_active": active[0], "current_cycle": 27}}
+            driver._admin_request = status
+            follower, _, owner, cycle = driver._rolling_restart_target(object(), False, set(), 4)
+            self.assertNotEqual(follower, 3)
+            self.assertEqual((owner, cycle), (3, 27))
+            self.assertEqual(driver._rolling_restart_target(object(), True, {follower}, 4)[0], 3)
+            for leaders, busy in [([True, False, False, True], True), (roles, False), ([None] * 4, True)]:
+                with self.subTest(leaders=leaders, busy=busy):
+                    roles, active[0], clock[0] = leaders, busy, 0
+                    with self.assertRaises(ProbeError):
+                        driver._rolling_restart_target(object(), True, set(), 2)
+            single = LiveAllInOneDriver(build_topology("smoke", run_prefix="single"), Evidence(Path(tmp)))
+            with self.assertRaisesRegex(ProbeError, "distinct leader and follower"):
+                single._rolling_restart_target(object(), True, set(), 2)
+
     def test_teardown_cleans_both_mirrors_before_releasing_the_tier(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="teardown"), Evidence(Path(tmp)))
@@ -965,7 +1008,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
     def test_live_driver_releases_lease_and_populates_all_invariants(self) -> None:
         from scripts.validation_scanner_usage.client import Evidence, ProbeError
 
-        topo = build_topology("smoke", seed_objects=4, run_prefix="aio-live")
+        topo = replace(build_topology("full", seed_objects=4, run_prefix="aio-live"), use_fleet_lease=False)
 
         class FakeClusterState:
             def __init__(self) -> None:
@@ -1223,7 +1266,11 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     }
                 if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
                     return {"enabled": True, "Metrics": {"failedCount": 0}}
-                return self.admin(path)
+                response = self.admin(path)
+                if path.endswith("/scanner/status") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
+                    response["metrics"] = {"leader_lock_held_by_this_process": _kw.get("endpoint_index", 0) == 3,
+                                           "current_cycle_active": True, "current_cycle": self.cycle}
+                return response
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
@@ -1358,7 +1405,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
                         site_a.epoch += 1
                         site_a.cycle += 1
-                        return {"exit_code": 0, "timed_out": False, "stdout": ""}
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"100 {100 + site_a.epoch}"}
                     if "SHARDS=" in cmd:
                         return {"exit_code": 0, "timed_out": False, "stdout": "SHARDS=4 CORRUPT=0\n"}
                     drive = (_node, cmd.partition(";")[0])
