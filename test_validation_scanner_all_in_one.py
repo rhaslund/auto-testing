@@ -385,6 +385,29 @@ class TopologyAndLeaseTests(unittest.TestCase):
                     if outcome == "committed":
                         self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
 
+    def test_single_put_shard_selector_rejects_integrity_files_and_ambiguous_versions(self):
+        import shlex
+        for files, expected in (
+            ({"a/part.1.integrity.1": b"sidecar"}, None),
+            ({"a/part.2": b"other part"}, None),
+            ({"a/part.1": b"first", "b/part.1": b"second"}, None),
+            ({"a/part.1": b"", "a/part.1.integrity.1": b"sidecar"}, None),
+            ({"a/part.1.integrity.1": b"sidecar", "a/part.1": b"data"}, b"data"),
+        ):
+            with self.subTest(files=list(files)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shell = LiveAllInOneDriver._shard_command(1, "bucket", "key", 'cat "$f"')
+                for disk in ("/data/rustfs1", "/data/disk1", "/tmp/rustfs-smoke/site-a/disk1"):
+                    shell = shell.replace(disk, shlex.quote(str(root)))
+                for rel, data in files.items():
+                    path = root / "bucket/key" / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                proc = subprocess.run(["sh", "-c", shell], capture_output=True)
+                self.assertEqual(proc.returncode == 0, expected is not None)
+                if expected is not None:
+                    self.assertEqual(proc.stdout, expected)
+
     def test_paired_usage_rejects_stale_counts_and_changing_version_ids(self):
         truth = {"count": 1, "size": 3, "versions": 1, "markers": 1}
         listing = {"Versions": [{"Key": "obj", "VersionId": "v1", "Size": 3}],
@@ -440,7 +463,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             self.assertTrue(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
 
     def test_unrecoverable_fixture_requires_a_shared_above_parity_window(self):
-        for scenario in ("stable", "repaired", "restored_between_reads", "missing"):
+        for scenario in ("stable", "repaired", "restored_between_reads", "missing", "different_versions", "replaced_version"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 topology = build_topology(run_prefix="window")
                 driver = LiveAllInOneDriver(topology, Evidence(Path(tmp)))
@@ -473,10 +496,13 @@ class TopologyAndLeaseTests(unittest.TestCase):
                             reads[slot] = reads.get(slot, 0) + 1
                             if scenario == "restored_between_reads" and reads[slot] == 1:
                                 current[slot] = originals[slot]
-                        return observed
+                        generation = "second" if slot == slots[0] and (
+                            scenario == "different_versions" or (scenario == "replaced_version" and slot in mutated)
+                        ) else "first"
+                        return (generation, observed) if observed else None
 
                 driver._inject_shard_bitrot = inject
-                driver._shard_digest = observe
+                driver._shard_sample = observe
                 if scenario == "stable":
                     count, boundary = driver._inject_unrecoverable_shards("bucket", "key")
                     self.assertEqual(count, goal)
@@ -1528,7 +1554,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                     if "sha256sum" in cmd:
                         damaged = "unrecoverable/corrupt.bin" in cmd and drive in damaged_drives
                         digest = _sha("damaged" if damaged else "shard")
-                        return {"exit_code": 0, "timed_out": False, "stdout": f"{digest}  part.1\n"}
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"{digest}  /data/fixture/generation/part.1\n"}
                     return {"exit_code": 0, "timed_out": False, "stdout": ""}
 
                 class TrackingLease(FleetLease):

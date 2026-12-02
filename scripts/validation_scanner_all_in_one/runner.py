@@ -654,8 +654,8 @@ class LiveAllInOneDriver:
         relative = shlex.quote(f"{bucket}/{key}")
         return (
             f"for root in /data/rustfs{drive_idx} /data/disk{drive_idx} /tmp/rustfs-smoke/site-a/disk{drive_idx}; do "
-            f"f=$(find \"$root\"/{relative} -type f -name 'part.*' -size +0c -print -quit 2>/dev/null); "
-            f"[ -n \"$f\" ] || continue; {action}; exit $?; done; exit 1"
+            f"[ -d \"$root\"/{relative} ] || continue; set -- \"$root\"/{relative}/*/part.1; "
+            f'[ "$#" -eq 1 ] && [ -f "$1" ] && [ -s "$1" ] || exit 1; f=$1; {action}; exit $?; done; exit 1'
         )
 
     def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key: str) -> str | None:
@@ -671,11 +671,13 @@ class LiveAllInOneDriver:
         except ProbeError:
             return None
 
-    def _shard_digest(self, node: str, drive: int, bucket: str, key: str) -> str | None:
+    def _shard_sample(self, node: str, drive: int, bucket: str, key: str) -> tuple[str, str] | None:
         out = self._exec_ssh(node, self._shard_command(drive, bucket, key, 'sha256sum -- "$f"'))
-        fields = out.get("stdout", "").split()
-        if out.get("exit_code") == 0 and not out.get("timed_out") and fields and HEX64.fullmatch(fields[0]):
-            return fields[0]
+        fields = out.get("stdout", "").strip().split(maxsplit=1)
+        if out.get("exit_code") == 0 and not out.get("timed_out") and len(fields) == 2 and HEX64.fullmatch(fields[0]):
+            path = Path(fields[1])
+            if path.name == "part.1" and path.parent.name:
+                return path.parent.name, fields[0]
         return None
 
     def _inject_unrecoverable_shards(self, bucket: str, key: str) -> tuple[int, str]:
@@ -684,7 +686,7 @@ class LiveAllInOneDriver:
         drives = [(node, drive) for drive in range(1, site.disks_per_node + 1) for node in site.nodes]
 
         def read(drive):
-            return self._shard_digest(*drive, bucket, key)
+            return self._shard_sample(*drive, bucket, key)
 
         def flip(drive):
             return self._inject_shard_bitrot(*drive, bucket, key)
@@ -694,17 +696,23 @@ class LiveAllInOneDriver:
             selected = [drive for drive in drives if original[drive] is not None][:required]
             if len(selected) != required:
                 raise ProbeError(f"Found {len(selected)} physical shards for the {required}-shard fixture", "INFRA_ERROR")
+            generations = {sample[0] for sample in original.values() if sample is not None}
+            if len(generations) != 1:
+                raise ProbeError("The selected object spans different data directories across drives", "INFRA_ERROR")
             flipped = list(pool.map(flip, selected))
             # The scanner can repair a shard while another SSH command is still flipping one.
             # Read every digest on both sides of a common boundary after all our writes finish.
             first = list(pool.map(read, selected))
             boundary = utc_now()
             second = list(pool.map(read, selected))
-        shards = [{"node": drive[0], "drive": drive[1], "original": original[drive], "before_flip": before,
-                   "first_read": left, "second_read": right}
+        shards = [{"node": drive[0], "drive": drive[1], "part": "part.1", "data_dir": original[drive][0],
+                   "original": original[drive][1], "before_flip": before, "first_read": left[1] if left else None,
+                   "second_read": right[1] if right else None, "first_data_dir": left[0] if left else None,
+                   "second_data_dir": right[0] if right else None}
                   for drive, before, left, right in zip(selected, flipped, first, second)]
         self.evidence.save("unrecoverable-shard-window", {"bucket": bucket, "key": key, "boundary": boundary, "shards": shards})
-        if any(s["before_flip"] != s["original"] or s["first_read"] in (None, s["original"])
+        if any(s["first_data_dir"] != s["data_dir"] or s["second_data_dir"] != s["data_dir"]
+               or s["before_flip"] != s["original"] or s["first_read"] in (None, s["original"])
                or s["second_read"] != s["first_read"] for s in shards):
             raise ProbeError(f"Could not observe {required} damaged shards across the same readback boundary", "INFRA_ERROR")
         return len(shards), boundary
@@ -713,7 +721,8 @@ class LiveAllInOneDriver:
                               expected: str, stop: threading.Event) -> bool:
         deadline = time.monotonic() + self.convergence_timeout
         while not stop.is_set() and time.monotonic() < deadline:
-            if self._shard_digest(node, drive_idx, bucket, key) == expected:
+            sample = self._shard_sample(node, drive_idx, bucket, key)
+            if sample is not None and sample[1] == expected:
                 return True
             stop.wait(max(0, min(0.5, deadline - time.monotonic())))
         return False
@@ -727,9 +736,9 @@ class LiveAllInOneDriver:
             f"for i in $(seq 1 {self.topology.site_a.disks_per_node}); do "
             f"for root in /data/rustfs$i /data/disk$i /tmp/rustfs-smoke/site-a/disk$i; do "
             f"  [ -d \"$root/{bucket}/{key}\" ] || continue; "
-            f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.*' -size +0c 2>/dev/null | wc -l); "
+            f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.1' -size +0c 2>/dev/null | wc -l); "
             f"  bad=$(find \"$root/{bucket}/{key}\" -type f -name '*.corrupt*' 2>/dev/null | wc -l); "
-            f"  if [ \"$c\" -gt 0 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); break; "
+            f"  if [ \"$c\" -eq 1 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); break; "
             f"done; done; "
             f"printf 'SHARDS=%d CORRUPT=%d\\n' \"$count\" \"$corrupt\""
         )
