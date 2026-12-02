@@ -641,13 +641,49 @@ class LiveAllInOneDriver:
         except ProbeError:
             return None
 
+    def _shard_digest(self, node: str, drive: int, bucket: str, key: str) -> str | None:
+        out = self._exec_ssh(node, self._shard_command(drive, bucket, key, 'sha256sum -- "$f"'))
+        fields = out.get("stdout", "").split()
+        if out.get("exit_code") == 0 and not out.get("timed_out") and fields and HEX64.fullmatch(fields[0]):
+            return fields[0]
+        return None
+
+    def _inject_unrecoverable_shards(self, bucket: str, key: str) -> int:
+        required = self.topology.parity_shards + 1
+        site = self.topology.site_a
+        drives = [(node, drive) for drive in range(1, site.disks_per_node + 1) for node in site.nodes]
+
+        def read(drive):
+            return self._shard_digest(*drive, bucket, key)
+
+        def flip(drive):
+            return self._inject_shard_bitrot(*drive, bucket, key)
+
+        with ThreadPoolExecutor(max_workers=required) as pool:
+            original = dict(zip(drives, pool.map(read, drives)))
+            selected = [drive for drive in drives if original[drive] is not None][:required]
+            if len(selected) != required:
+                raise ProbeError(f"Found {len(selected)} physical shards for the {required}-shard fixture", "INFRA_ERROR")
+            flipped = list(pool.map(flip, selected))
+            # The scanner can repair a shard while another SSH command is still flipping one.
+            # Read every digest on both sides of a common boundary after all our writes finish.
+            first = list(pool.map(read, selected))
+            boundary = utc_now()
+            second = list(pool.map(read, selected))
+        shards = [{"node": drive[0], "drive": drive[1], "original": original[drive], "before_flip": before,
+                   "first_read": left, "second_read": right}
+                  for drive, before, left, right in zip(selected, flipped, first, second)]
+        self.evidence.save("unrecoverable-shard-window", {"bucket": bucket, "key": key, "boundary": boundary, "shards": shards})
+        if any(s["before_flip"] != s["original"] or s["first_read"] in (None, s["original"])
+               or s["second_read"] != s["first_read"] for s in shards):
+            raise ProbeError(f"Could not observe {required} damaged shards across the same readback boundary", "INFRA_ERROR")
+        return len(shards)
+
     def _observe_shard_repair(self, node: str, drive_idx: int, bucket: str, key: str,
                               expected: str, stop: threading.Event) -> bool:
-        command = self._shard_command(drive_idx, bucket, key, 'sha256sum -- "$f"')
         deadline = time.monotonic() + self.convergence_timeout
         while not stop.is_set() and time.monotonic() < deadline:
-            out = self._exec_ssh(node, command)
-            if out.get("exit_code") == 0 and not out.get("timed_out") and out.get("stdout", "").split()[:1] == [expected]:
+            if self._shard_digest(node, drive_idx, bucket, key) == expected:
                 return True
             stop.wait(max(0, min(0.5, deadline - time.monotonic())))
         return False
@@ -1269,22 +1305,7 @@ class LiveAllInOneDriver:
                     "unrecoverable/corrupt.bin",
                     self.topology.non_inline_bytes,
                 )
-                corrupt_goal = self.topology.parity_shards + 1
-                corrupted = 0
-                for node in self.topology.site_a.nodes:
-                    for d_idx in range(1, self.topology.site_a.disks_per_node + 1):
-                        if corrupted >= corrupt_goal:
-                            break
-                        if self._inject_shard_bitrot(
-                            node, d_idx, bplan.bitrot_heal_bucket, "unrecoverable/corrupt.bin"
-                        ):
-                            corrupted += 1
-                if corrupted < corrupt_goal:
-                    raise ProbeError(
-                        f"Failed to inject >parity bitrot shards: corrupted={corrupted}, required={corrupt_goal}",
-                        "FAIL",
-                        cleanup_status="FAIL",
-                    )
+                corrupted = self._inject_unrecoverable_shards(unrec_obj["bucket"], unrec_obj["key"])
                 unrec_obs = {
                     "bucket": unrec_obj["bucket"],
                     "key": unrec_obj["key"],

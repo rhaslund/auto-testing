@@ -416,6 +416,51 @@ class TopologyAndLeaseTests(unittest.TestCase):
             part.write_bytes(payload)
             self.assertTrue(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
 
+    def test_unrecoverable_fixture_requires_a_shared_above_parity_window(self):
+        for scenario in ("stable", "repaired", "restored_between_reads", "missing"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                topology = build_topology(run_prefix="window")
+                driver = LiveAllInOneDriver(topology, Evidence(Path(tmp)))
+                goal = topology.parity_shards + 1
+                slots = [(node, drive) for drive in range(1, topology.site_a.disks_per_node + 1)
+                         for node in topology.site_a.nodes]
+                if scenario == "missing":
+                    slots = slots[:goal - 1]
+                originals = {slot: _sha(str(slot)) for slot in slots}
+                current = dict(originals)
+                mutated = set()
+                reads = {}
+                lock = threading.Lock()
+
+                def inject(node, drive, bucket, key):
+                    slot = node, drive
+                    with lock:
+                        if slot not in originals:
+                            return None
+                        mutated.add(slot)
+                        if scenario != "repaired":
+                            current[slot] = _sha("damaged" + str(slot))
+                        return originals[slot]
+
+                def observe(node, drive, bucket, key):
+                    slot = node, drive
+                    with lock:
+                        observed = current.get(slot)
+                        if slot in mutated:
+                            reads[slot] = reads.get(slot, 0) + 1
+                            if scenario == "restored_between_reads" and reads[slot] == 1:
+                                current[slot] = originals[slot]
+                        return observed
+
+                driver._inject_shard_bitrot = inject
+                driver._shard_digest = observe
+                if scenario == "stable":
+                    self.assertEqual(driver._inject_unrecoverable_shards("bucket", "key"), goal)
+                    self.assertEqual(len(mutated), goal)
+                else:
+                    with self.assertRaises(ProbeError):
+                        driver._inject_unrecoverable_shards("bucket", "key")
+
     def test_existing_bucket_sample_requires_completed_site_copy_and_empty_operator_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="existing"), Evidence(Path(tmp)), convergence_timeout=0)
@@ -1294,6 +1339,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 cluster = FakeClusterState()
                 cluster.current_case = case_id  # type: ignore[attr-defined]
                 lease_outcomes: list[str] = []
+                damaged_drives = set()
 
                 def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
                     if eps[0] not in cluster.sites:
@@ -1315,10 +1361,15 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         return {"exit_code": 0, "timed_out": False, "stdout": ""}
                     if "SHARDS=" in cmd:
                         return {"exit_code": 0, "timed_out": False, "stdout": "SHARDS=4 CORRUPT=0\n"}
+                    drive = (_node, cmd.partition(";")[0])
                     if "FLIPPED" in cmd:
+                        if "unrecoverable/corrupt.bin" in cmd:
+                            damaged_drives.add(drive)
                         return {"exit_code": 0, "timed_out": False, "stdout": f"FLIPPED {_sha('shard')}\n"}
                     if "sha256sum" in cmd:
-                        return {"exit_code": 0, "timed_out": False, "stdout": f"{_sha('shard')}  part.1\n"}
+                        damaged = "unrecoverable/corrupt.bin" in cmd and drive in damaged_drives
+                        digest = _sha("damaged" if damaged else "shard")
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"{digest}  part.1\n"}
                     return {"exit_code": 0, "timed_out": False, "stdout": ""}
 
                 class TrackingLease(FleetLease):
