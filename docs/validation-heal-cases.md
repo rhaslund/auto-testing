@@ -3,6 +3,10 @@
 These source procedures require live execution and branch evidence on the current auto-testing Heal fleet.
 Use [the operations reference](validation-heal-operations.md) before injecting a fault. A procedure card or complete archive is not a PASS.
 
+## HEAL-8608: Protected overwrite backup
+
+Run `scripts/validation_heal/protected_overwrite_backup_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable peers with three drives each and EC:3. It records a durable partial-write responsibility for each degraded unversioned overwrite and seeds previous-generation `xl.meta.bkp` and shard files. For the ordinary successor it stops and restarts one peer. For the protected successor it blocks only that peer's object paths, keeping the peer reachable for the S3 legal hold and its bucket metadata refresh. After restoring the peer or paths, MRF must reclaim the ordinary backups and report legacy ambiguity for the protected successor while retaining every backup byte. Check both successor and child payloads through all three S3 endpoints and confirm the legal hold remains enabled. See rustfs/rustfs#8608.
+
 <a id="A01"></a>
 
 ## A01: heal.admin-healthy-noop
