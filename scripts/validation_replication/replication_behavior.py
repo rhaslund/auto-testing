@@ -705,10 +705,8 @@ class ReplicationHarness:
         changed = False
         while time.monotonic() < deadline:
             try:
-                uploads = client.list_multipart_uploads(Bucket=bucket).get(
-                    "Uploads",
-                    [],
-                )
+                upload_page = client.list_multipart_uploads(Bucket=bucket)
+                uploads = upload_page.get("Uploads", [])
                 for upload in uploads:
                     changed = True
                     client.abort_multipart_upload(
@@ -741,7 +739,7 @@ class ReplicationHarness:
                     changed = True
                     self.delete_object_batch(client, bucket, object_items)
 
-                if not uploads and not version_items and not object_items:
+                if not uploads and not upload_page.get("IsTruncated") and not version_items and not object_items:
                     return changed
                 last_error = RuntimeError(
                     "bucket contents did not converge to empty"
@@ -756,11 +754,15 @@ class ReplicationHarness:
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(self.args.poll_interval, remaining))
-        raise BucketCleanupResidual(
-            bucket,
-            last_error,
-            self.inspect_bucket_cleanup_inventory(client, bucket),
-        )
+        # A delete can finish in the last round before there is time for another poll.
+        inventory = self.inspect_bucket_cleanup_inventory(client, bucket)
+        if (
+            inventory.get("multipartUploads") == []
+            and inventory.get("multipartUploadsTruncated") is False
+            and all(inventory.get(count) == 0 for count in ("versions", "deleteMarkers", "objects"))
+        ):
+            return changed
+        raise BucketCleanupResidual(bucket, last_error, inventory)
 
     def delete_empty_bucket(self, client: Any, bucket: str) -> None:
         deadline = time.monotonic() + 30
