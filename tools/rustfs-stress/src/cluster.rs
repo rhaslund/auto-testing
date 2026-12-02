@@ -385,3 +385,6 @@ fn pick_unused_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
 }
+
+#[cfg(test)]
+mod multipart_abort_rejoin;

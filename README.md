@@ -141,6 +141,15 @@ scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
 
+## Multipart cancellation after a member rejoins
+
+Case `mpu_abort_after_member_rejoin` starts three local processes with one drive each and EC:1. It checks that an upload created while a member is offline returns `503 storage_write_quorum` on Abort, then cancels the same upload after the member returns. Every node must return `NoSuchUpload` for that upload and preserve the bytes of the existing object on the same key.
+
+```bash
+RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
+  --lib mpu_abort_after_member_rejoin -- --ignored
+```
+
 ## MRF long-root refresh compatibility
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
