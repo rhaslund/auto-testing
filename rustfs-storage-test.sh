@@ -1678,7 +1678,8 @@ test_stor129() {
   # and prove transparent bitrot detection + bit-exact SHA-256 reconstruction.
   if [ "${DRY_RUN}" -eq 0 ] && { [ "${CURRENT_TOPOLOGY}" = "${TOPO_SINGLE_MULTI}" ] || [ "${CURRENT_TOPOLOGY}" = "${TOPO_MULTI_MULTI}" ]; }; then
     new_bucket "stor129-b1" || return 1
-    make_test_file "${TEST_TMP}/stor129-v" 262144
+    # Keep every data shard above the default 128 KiB inline limit, including on 16-drive sets.
+    make_test_file "${TEST_TMP}/stor129-v" $((4 * 1024 * 1024))
     local orig_sha dl_sha shard_corrupted
     orig_sha="$(sha256sum "${TEST_TMP}/stor129-v" 2>/dev/null | awk '{print $1}')"
     if [ -z "${orig_sha}" ]; then
@@ -1688,7 +1689,9 @@ test_stor129() {
     assert_aws_ok || { rm_bucket "stor129-b1"; return 1; }
     # Flush cache before and after corrupting a single physical shard so GET
     # must read from disk and reconstruct from healthy EC shards.
-    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null || true
+    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null
+    code="$(admin_api_code)"
+    [ "${code}" = "200" ] || { echo "object cache flush returned HTTP ${code}"; rm_bucket "stor129-b1"; return 1; }
     shard_corrupted="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" '
       set -euo pipefail
       SUDO=(); [ "$(id -u)" -ne 0 ] && SUDO=(sudo -n)
@@ -1713,7 +1716,9 @@ PY
     ')" || { echo "failed to corrupt single EC shard on ${NODES[0]}: ${shard_corrupted}"; rm_bucket "stor129-b1"; return 1; }
     [ -n "${shard_corrupted}" ] && [ "${shard_corrupted}" != "NO_SHARD" ] \
       || { echo "no non-inline part.* shard found for stor129-b1/bitrot.bin on ${NODES[0]}"; rm_bucket "stor129-b1"; return 1; }
-    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null || true
+    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null
+    code="$(admin_api_code)"
+    [ "${code}" = "200" ] || { echo "object cache flush returned HTTP ${code}"; rm_bucket "stor129-b1"; return 1; }
     aws_run s3api get-object --bucket "stor129-b1" --key bitrot.bin "${TEST_TMP}/stor129-dl"
     assert_aws_ok || { echo "EC bitrot readback failed after corrupting ${shard_corrupted}: ${AWS_OUT}"; rm_bucket "stor129-b1"; return 1; }
     dl_sha="$(sha256sum "${TEST_TMP}/stor129-dl" 2>/dev/null | awk '{print $1}')"
@@ -1725,6 +1730,9 @@ PY
       rm_bucket "stor129-b1"
       return 1
     fi
+    echo "recovered bitrot.bin after corrupting ${shard_corrupted}; SHA-256 ${dl_sha}"
+    aws_run s3api delete-object --bucket "stor129-b1" --key bitrot.bin
+    assert_aws_ok || return 1
     rm_bucket "stor129-b1"
   fi
 }
