@@ -1022,13 +1022,24 @@ class LiveAllInOneDriver:
                 self._sleep_fn(min(self.poll_interval, remaining))
         raise ProbeError("Could not identify a distinct rolling-restart target during an active scanner cycle", "FAIL")
 
+    @staticmethod
+    def _published_usage_identity(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        # An observation can run ahead of the durable root that survives a restart.
+        observational = snapshot.get("usage_snapshot_observational", False)
+        if observational is False:
+            return snapshot
+        baseline = snapshot.get("usage_snapshot_authoritative_baseline")
+        return baseline if observational is True and isinstance(baseline, Mapping) else {}
+
     def _restart_usage_fence(self, site_a: Any, previous: Mapping[str, Any], deadline: float) -> dict[str, Any]:
-        old_epoch, old_cycle = previous.get("scanner_epoch"), previous.get("scanner_cycle")
+        prior = self._published_usage_identity(previous)
+        old_epoch, old_cycle = prior.get("scanner_epoch"), prior.get("scanner_cycle")
         if not all(type(value) is int and value > 0 for value in (old_epoch, old_cycle)):
             raise ProbeError("Missing published scanner epoch and cycle before the rolling restart", "FAIL")
         while self._clock_fn() < deadline:
             snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
-            epoch, cycle = snapshot.get("scanner_epoch"), snapshot.get("scanner_cycle")
+            published = self._published_usage_identity(snapshot)
+            epoch, cycle = published.get("scanner_epoch"), published.get("scanner_cycle")
             if type(epoch) is int and type(cycle) is int:
                 if epoch < old_epoch or cycle < old_cycle:
                     raise ProbeError("Scanner publication regressed across the rolling restart", "FAIL")
@@ -1432,9 +1443,10 @@ class LiveAllInOneDriver:
             deadline = self._clock_fn() + self.convergence_timeout
             usage_fence = (self._restart_usage_fence(site_a, pre_restart_usage, deadline) if pre_restart_usage is not None
                            else self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo"))
-            raw_fence_cycle = usage_fence.get("scanner_cycle")
+            publication = self._published_usage_identity(usage_fence) if pre_restart_usage is not None else usage_fence
+            raw_fence_cycle = publication.get("scanner_cycle")
             fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
-            fence_epoch = usage_fence.get("scanner_epoch")
+            fence_epoch = publication.get("scanner_epoch")
             usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
             target_cycle = fence_cycle + (2 if unrec_obs else 1)
             work_before = normalize_scanner_source_counters(status_before)
@@ -1673,8 +1685,11 @@ class LiveAllInOneDriver:
                 "scanner_status_after": status_after,
                 "leader_epoch_trace": epoch_trace,
                 "require_checkpoint_resume": case_id == "scanner.all-in-one.restart-and-recovery",
-                "rolling_restart": {"pids": restart_pids, "before_epoch": (pre_restart_usage or {}).get("scanner_epoch"),
-                                    "after_epoch": fence_epoch},
+                "rolling_restart": {
+                    "pids": restart_pids,
+                    "before_epoch": self._published_usage_identity(pre_restart_usage or {}).get("scanner_epoch"),
+                    "after_epoch": fence_epoch,
+                },
                 "lock_timeout_503_count": self.lock_timeout_503_count,
                 "usage_convergence": {
                     "fence_cycle": fence_cycle,

@@ -574,6 +574,40 @@ class TopologyAndLeaseTests(unittest.TestCase):
                     with self.assertRaises(ProbeError):
                         driver._restart_usage_fence(object(), previous, 2.0)
 
+    def test_restart_fence_follows_the_authoritative_publication_behind_observed_usage(self):
+        previous = {"scanner_epoch": 1, "scanner_cycle": 10, "usage_snapshot_observational": True,
+                    "usage_snapshot_authoritative_baseline": {"scanner_epoch": 1, "scanner_cycle": 8}}
+        observation = {**previous, "scanner_epoch": 3, "scanner_cycle": 12}
+        certified = {"scanner_epoch": 3, "scanner_cycle": 8}
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="rolling"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(side_effect=[observation, certified])
+            self.assertEqual(driver._restart_usage_fence(object(), previous, 4.0), certified)
+            self.assertEqual(driver._admin_request.call_count, 2)
+
+            anchored = {**observation, "usage_snapshot_authoritative_baseline": certified}
+            driver._admin_request = Mock(return_value=anchored)
+            accepted = driver._restart_usage_fence(object(), previous, 4.0)
+            self.assertEqual(accepted, anchored)
+            self.assertEqual(driver._published_usage_identity(accepted), certified)
+
+            for baseline in ({"scanner_epoch": 1, "scanner_cycle": 7},
+                             {"scanner_epoch": 0, "scanner_cycle": 12}):
+                with self.subTest(regression=baseline):
+                    driver._admin_request = Mock(return_value={**observation, "usage_snapshot_authoritative_baseline": baseline})
+                    with self.assertRaisesRegex(ProbeError, "regressed"):
+                        driver._restart_usage_fence(object(), previous, 4.0)
+
+            for baseline in (None, {}, {"scanner_epoch": True, "scanner_cycle": 8}):
+                with self.subTest(missing=baseline):
+                    driver._admin_request = Mock(return_value=certified)
+                    with self.assertRaisesRegex(ProbeError, "Missing published"):
+                        driver._restart_usage_fence(object(), {**previous, "usage_snapshot_authoritative_baseline": baseline}, 4.0)
+                    driver._admin_request.assert_not_called()
+
     def test_rolling_restart_selects_the_measured_active_leader_and_a_distinct_follower(self):
         with tempfile.TemporaryDirectory() as tmp:
             clock = [0]
