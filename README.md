@@ -168,6 +168,12 @@ It exits 0 when the case holds and 1 when it does not, an unreachable endpoint i
 
 `python3 -B -m unittest -v test_sse_contract_cases.py` runs every case against an in-memory S3 that behaves as required, then again with one behavior wrong at a time and requires the matching case to fail. This validates the oracles and the suite wiring, not RustFS.
 
+## Encrypted versions, cold tiers and OIDC rotation
+
+`KMS-204` in `rustfs-kms-test.sh` checks a versioned object across rotation of its KMS key. `TIER-108` in `rustfs-tier-test.sh` checks the encrypted noncurrent version after transition and the current version on the hot tier. Both cases retain the version IDs returned by PUT and check the exact payload and byte range read back for each version.
+
+The standalone OIDC regression runs three RustFS processes with a local Keycloak issuer. It checks STS at every node during a provider outage and after signing-key rotation, then uses the issued credentials for S3 operations. [Run the OIDC regression](docs/oidc-jwks-rotation.md).
+
 ## Bulk-delete regressions
 
 The complete S3 topology suite includes bulk-delete regressions `S3C-213`, `S3C-214`, `S3C-1306` and `S3C-1307`. They cover batch boundaries, duplicate keys, immutable GET load and finite same-key PUT contention in off/on/suspended versioning modes. Python boto3 is required. Each subcase retains JSON, phase/request timing, HTTP 503 and per-object error counts, version/marker cleanup receipts and a Chinese Markdown summary under `--bulk-delete-results-dir`. The standalone runner accepts existing endpoints and does not deploy nodes; its caller must hold the environment lock. S3C-213 and S3C-1306 distinguish per-key S3 results from the historical ten-second client timeout and can compare short and long keys at controlled depths. See [the case contracts and usage](docs/s3-bulk-delete-regressions.zh-CN.md).

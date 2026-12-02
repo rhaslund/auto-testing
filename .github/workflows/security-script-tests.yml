@@ -6,6 +6,9 @@ on:
       - rustfs-security-test.sh
       - test_rustfs_security.py
       - scripts/sts_root_regression.py
+      - scripts/validation_oidc.py
+      - scripts/oidc_jwks_rotation.py
+      - test_oidc_jwks_rotation.py
       - test_sts_root_regression.py
       - .github/workflows/security-script-tests.yml
   push:
@@ -14,6 +17,9 @@ on:
       - rustfs-security-test.sh
       - test_rustfs_security.py
       - scripts/sts_root_regression.py
+      - scripts/validation_oidc.py
+      - scripts/oidc_jwks_rotation.py
+      - test_oidc_jwks_rotation.py
       - test_sts_root_regression.py
       - .github/workflows/security-script-tests.yml
 
@@ -31,4 +37,4 @@ jobs:
       - name: Validate shell syntax
         run: bash -n rustfs-security-test.sh
       - name: Test security contracts without a server
-        run: python3 -B -m unittest test_rustfs_security.py test_sts_root_regression.py
+        run: python3 -B -m unittest test_rustfs_security.py test_sts_root_regression.py test_oidc_jwks_rotation.py

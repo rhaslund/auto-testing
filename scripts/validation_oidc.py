@@ -48,6 +48,20 @@ def http(url: str, data: dict | None = None) -> tuple[int, bytes]:
         return response.code, response.read(2 * 1024 * 1024)
 
 
+def realm_fixture(state: dict) -> dict:
+    fixture = {"realm": "rustfs-validation", "enabled": True, "sslRequired": "none",
+               "accessTokenLifespan": 300, "clients": [],
+               "users": [{"id": state["subject"], "username": "validation-user", "enabled": True,
+                          "firstName": "Validation", "lastName": "User", "emailVerified": True,
+                          "email": "validation@example.test", "credentials": [
+                              {"type": "password", "value": state["password"], "temporary": False}]}]}
+    for client_id, secret_name in (("rustfs-validation", "client_secret"), ("wrong-audience", "wrong_client_secret")):
+        fixture["clients"].append({"clientId": client_id, "secret": state[secret_name], "enabled": True,
+                                   "protocol": "openid-connect", "publicClient": False,
+                                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True})
+    return fixture
+
+
 def setup(directory: Path) -> None:
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
@@ -61,18 +75,8 @@ def setup(directory: Path) -> None:
     state_path = directory / "oidc-state.json"
     save(state_path, state)
     state_path.chmod(0o600)
-    fixture = {"realm": "rustfs-validation", "enabled": True, "sslRequired": "none",
-               "accessTokenLifespan": 300, "clients": [],
-               "users": [{"id": state["subject"], "username": "validation-user", "enabled": True,
-                          "firstName": "Validation", "lastName": "User", "emailVerified": True,
-                          "email": "validation@example.test", "credentials": [
-                              {"type": "password", "value": state["password"], "temporary": False}]}]}
-    for client_id, secret_name in (("rustfs-validation", "client_secret"), ("wrong-audience", "wrong_client_secret")):
-        fixture["clients"].append({"clientId": client_id, "secret": state[secret_name], "enabled": True,
-                                   "protocol": "openid-connect", "publicClient": False,
-                                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True})
     fixture_path = directory / "oidc-realm.json"
-    save(fixture_path, fixture)
+    save(fixture_path, realm_fixture(state))
     fixture_path.chmod(0o644)
     docker("run", "--detach", "--rm", "--name", state["container"], "--memory", "1g",
            "--publish", f"0.0.0.0:{port}:8080", "--env", f"KC_HOSTNAME={origin}",
@@ -118,11 +122,19 @@ def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
 
 
 def sts(endpoint: str, identity_token: str, subject: str, policy: dict | None = None) -> tuple[dict, dict]:
+    status, body = exchange(endpoint, identity_token, policy)
+    return session_result(status, body, subject)
+
+
+def exchange(endpoint: str, identity_token: str, policy: dict | None = None) -> tuple[int, bytes]:
     data = {"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15",
             "DurationSeconds": "900", "WebIdentityToken": identity_token}
     if policy is not None:
         data["Policy"] = json.dumps(policy, separators=(",", ":"))
-    status, body = http(endpoint.rstrip("/") + "/", data)
+    return http(endpoint.rstrip("/") + "/", data)
+
+
+def session_result(status: int, body: bytes, subject: str) -> tuple[dict, dict]:
     values = xml_values(body)
     if status != 200:
         raise RuntimeError(f"valid OIDC identity failed STS (HTTP {status}, code {values.get('Code', 'missing')})")

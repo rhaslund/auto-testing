@@ -2689,34 +2689,62 @@ test_tier107() {
 }
 
 test_tier108() {
-  new_bucket "t108-b1" || return 1
-  aws_run s3api put-bucket-versioning --bucket t108-b1 --versioning-configuration Status=Enabled
-  assert_aws_ok || return 1
-  make_test_file ${TEST_TMP}/tier-f1 65536
-  aws_run s3api put-object --bucket t108-b1 --key f --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  local vid1
-  vid1="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId')"
-  aws_run s3api put-object --bucket t108-b1 --key f --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  local vid2
-  vid2="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId')"
-  rc_run ilm rule add local/t108-b1 --noncurrent-transition-days 0 --noncurrent-transition-storage-class "${TIER_NAME}"
+  local token="${RUN_TOKEN//-/}" source="t108-${RUN_TOKEN}-src" remote="t108-${RUN_TOKEN}-remote"
+  local tier="T108R${token}" key_id v1 v2 out job pass identity first_identity="" first_sha="" remote_sha remote_bytes waited
+  local -a probe=(python3 "${SCRIPT_DIR}/scripts/encrypted_version_reads.py")
+  new_remote_bucket "${remote}" || return 1
+  wait_remote_state "${remote}" "" empty || return 1
+  add_tier rustfs "${tier}" "${TARGET_ENDPOINT}" "${remote}" "${ACCESS_KEY}" "${SECRET_KEY}"
   assert_rc_ok || return 1
-  local out job
-  out="$(run_transition t108-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
-  if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
-  local waited=0
-  while [ "${waited}" -lt 120 ]; do
-    aws_run s3api head-object --bucket t108-b1 --key f --version-id "${vid1}"
-    if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
-    sleep 3; waited=$((waited+3))
+  new_bucket "${source}" || return 1
+  aws_run s3api put-bucket-versioning --bucket "${source}" --versioning-configuration Status=Enabled
+  assert_aws_ok || return 1
+  rc_run admin kms key create local --name "t108-${token}" --tag env=ci --json
+  assert_rc_ok || return 1
+  key_id="$(jq -er '.key_id // .KeyId // .data.key_id // .result.key_id | strings | select(length > 0)' <<< "${RC_OUT}")" || return 1
+  v1="$("${probe[@]}" put "${ENDPOINT}" "${source}" "${key_id}" v1)" || return 1
+  v2="$("${probe[@]}" put "${ENDPOINT}" "${source}" "${key_id}" v2)" || return 1
+  [ "${v1}" != "${v2}" ] || { echo "overwrite reused VersionId"; return 1; }
+  "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v1 --version "${v1}" || return 1
+  rc_run ilm rule add "local/${source}" --noncurrent-transition-days 0 --noncurrent-transition-storage-class "${tier}"
+  assert_rc_ok || return 1
+
+  for pass in 1 2; do
+    out="$(run_transition "${source}")" || return 1
+    job="$(jq -r '.job_id // empty' <<< "${out}")" || return 1
+    if [ -n "${job}" ]; then out="$(wait_transition_job_terminal "${job}")" || return 1; fi
+    jq -e '(.status // .state) as $state | (.report | type == "object") and
+      (.report.transition_failed // 0) == 0 and (.report.tier_failure // 0) == 0 and
+      (.report.skipped_queue_full // 0) == 0 and (.report.skipped_queue_closed // 0) == 0 and
+      (.report.skipped_queue_timeout // 0) == 0 and
+      ($state == "completed" or ($state == "partial" and (.report.skipped_already_in_flight // 0) > 0))' \
+      <<< "${out}" >/dev/null || { echo "transition run failed: ${out}"; return 1; }
+    waited=0
+    while [ "${waited}" -lt 120 ]; do
+      aws_run s3api head-object --bucket "${source}" --key object --version-id "${v1}"
+      if [ "${AWS_CODE}" -eq 0 ] && jq -e --arg tier "${tier}" --arg version "${v1}" \
+        '.StorageClass == $tier and .VersionId == $version' <<< "${AWS_OUT}" >/dev/null; then break; fi
+      sleep 3; waited=$((waited+3))
+    done
+    [ "${waited}" -lt 120 ] || { echo "historical version ${v1} did not transition to ${tier}"; return 1; }
+    wait_remote_state "${remote}" "" nonempty || return 1
+    read_remote_tier_keys "${remote}" || return 1
+    identity="$(jq -er 'select(length == 1) | .[0]' <<< "${REMOTE_TIER_KEYS}")" \
+      || { echo "expected exactly one physical remote object: ${REMOTE_TIER_KEYS}"; return 1; }
+    aws_target_run_with_timeout "${REMOTE_PROBE_TIMEOUT}" s3api get-object --bucket "${remote}" --key "${identity}" "${TEST_TMP}/tier108-remote.bin"
+    assert_aws_ok || return 1
+    [ -s "${TEST_TMP}/tier108-remote.bin" ] || { echo "cold object is empty"; return 1; }
+    remote_bytes="$(wc -c < "${TEST_TMP}/tier108-remote.bin")"
+    jq -e --argjson bytes "${remote_bytes}" '.ContentLength == $bytes' <<< "${AWS_OUT}" >/dev/null || return 1
+    remote_sha="$(sha256_file "${TEST_TMP}/tier108-remote.bin")" || return 1
+    [[ "${remote_sha}" =~ ^[0-9a-f]{64}$ ]] || { echo "cold object digest unavailable"; return 1; }
+    if [ "${pass}" -eq 1 ]; then first_identity="${identity}"; first_sha="${remote_sha}"; fi
+    [ "${identity}" = "${first_identity}" ] && [ "${remote_sha}" = "${first_sha}" ] || { echo "retry replaced the remote object"; return 1; }
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v1 --version "${v1}" --storage-class "${tier}" || return 1
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v2 --version "${v2}" || return 1
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v2 --version "${v2}" --latest || return 1
+    echo "transition pass ${pass}: cold version ${v1} at ${remote}/${identity} (sha256=${remote_sha}), hot version ${v2}"
   done
-  [ "${waited}" -lt 120 ] || { echo "noncurrent version not transitioned: ${AWS_OUT}"; return 1; }
-  aws_run s3api head-object --bucket t108-b1 --key f --version-id "${vid2}"
-  if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then echo "current version unexpectedly transitioned: ${AWS_OUT}"; return 1; fi
-  rm_bucket t108-b1
 }
 
 test_tier109() {
@@ -3602,7 +3630,7 @@ main() {
     PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
     if [[ "${VALIDATION_CASE}" == source-procedure.tier.* ]]; then
       case "${VALIDATION_SOURCE_CASE_ID}" in
-        TIER-102|TIER-103|TIER-106|TIER-108|TIER-111)
+        TIER-102|TIER-103|TIER-106|TIER-111)
           add_tier rustfs "${TIER_NAME}" "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "${ACCESS_KEY}" "${SECRET_KEY}"
           assert_rc_ok "create source procedure tier" || die "failed to prepare ${TIER_NAME}"
           ;;
