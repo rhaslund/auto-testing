@@ -466,6 +466,8 @@ test_cleanup_tier_remove_deadline_and_absence_proof() (
   reset_harness
   case_resources_reset
   register_case_tier T115UNIT
+  # Only the simulated sleep should advance this fixture's clock.
+  unset SECONDS
   SECONDS=0
   local REMOTE_STATE_TIMEOUT=5 REMOTE_PROBE_INTERVAL=3 API_REQUEST_TIMEOUT=120
   local timeouts="${TEST_ROOT}/tier115-remove-timeouts"
