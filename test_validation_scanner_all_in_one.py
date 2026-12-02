@@ -832,6 +832,54 @@ class InvariantOracleTests(unittest.TestCase):
         obs["checkpoint_resumed"] = True
         self.assertFalse(evaluate_case_oracles("scanner.all-in-one.restart-and-recovery", obs)["passed"])
 
+    def test_successful_access_logs_are_filtered_before_ssh_returns(self):
+        import os
+
+        success = {"target": "rustfs::server::http", "event": "http_request_completed",
+                   "level": "INFO", "status_code": 200, "result": "success", "message": "HTTP request completed"}
+        retained = [
+            dict(success, status_code=503), dict(success, http_status=503),
+            dict(success, level="WARN"), dict(success, result="error"),
+            dict(success, message="namespace_lock_timeout"),
+            dict(success, message="replication_loop detected"),
+            dict(success, target="rustfs::scanner"), dict(success, status_code="unknown"),
+            {"target": "rustfs::scanner::data_usage", "event": "scanner_cache_load_state"},
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            rows = root / "rows"
+            records = [json.dumps({"_PID": "417", "MESSAGE": json.dumps(e)}) for e in [success] * 512 + retained]
+            rows.write_text("\n".join(records) + "\n")
+            journal = root / "journalctl"
+            journal.write_text('#!/bin/sh\ncat "$ROWS"\nexit "$JOURNAL_EXIT"\n')
+            journal.chmod(0o700)
+            env = {**os.environ, "PATH": scratch + os.pathsep + os.environ["PATH"],
+                   "ROWS": str(rows), "JOURNAL_EXIT": "0"}
+            returned = []
+            def run_remote(_node, command):
+                process = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, check=False)
+                returned.append(len(process.stdout.splitlines()))
+                return {"exit_code": process.returncode, "timed_out": False, "stdout": process.stdout}
+            driver = object.__new__(LiveAllInOneDriver)
+            driver._exec_ssh = run_remote
+            self.assertEqual(driver._ssh_json_journal("vm1", "2026-12-02 02:00:00 UTC"),
+                             [dict(event, journal_pid=417) for event in retained])
+            self.assertEqual(returned, [len(retained)])
+            env["JOURNAL_EXIT"] = "3"
+            with self.assertRaises(ProbeError):
+                driver._ssh_json_journal("vm1", "2026-12-02 02:00:00 UTC")
+
+    def test_journal_counts_published_503_status_fields(self):
+        from scripts.validation_scanner_all_in_one import runner
+
+        for key in ("status_code", "status", "http_status"):
+            for code in (503, "503"):
+                with self.subTest(key=key, code=code):
+                    self.assertTrue(runner.journal_lock_timeout(json.dumps({"span": {key: code}})))
+        self.assertTrue(runner.journal_lock_timeout(json.dumps({"error": "Namespace_Lock_Timeout"})))
+        for value in ({"status_code": 200}, {"status": 5030}, {"object_size": 503}, {"message": "tier 503"}):
+            self.assertFalse(runner.journal_lock_timeout(json.dumps(value)))
+
     def test_journal_requires_success_and_reads_pid_from_journald(self):
         import unittest.mock as mock
 

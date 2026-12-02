@@ -37,6 +37,7 @@ from scripts.validation_scanner_usage.client import (
     sha256,
     utc_now,
 )
+from scripts.validation_scanner_all_in_one.journal import journal_lock_timeout
 from scripts.validation_scanner_all_in_one.oracles import (
     ALL_IN_ONE_CASES,
     CASE_ASSERTIONS,
@@ -609,9 +610,8 @@ class LiveAllInOneDriver:
         return run_command(cmd, timeout)
 
     def _ssh_json_journal(self, node: str, since_iso: str) -> list[dict[str, Any]]:
-        completed = self._exec_ssh(
-            node, f"journalctl -u rustfs --since {shlex.quote(since_iso)} --no-pager -o json --output-fields=MESSAGE,_PID"
-        )
+        collector = Path(__file__).with_name("journal.py").read_text(encoding="utf-8")
+        completed = self._exec_ssh(node, shlex.join(["python3", "-c", collector, since_iso]))
         if completed.get("timed_out") or completed.get("exit_code") != 0:
             raise ProbeError(f"Could not read the RustFS journal on {node}", "INFRA_ERROR")
         events: list[dict[str, Any]] = []
@@ -1630,8 +1630,7 @@ class LiveAllInOneDriver:
             )
             for events in journal_events.values():
                 for ev in events:
-                    ev_str = json.dumps(ev).lower()
-                    if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
+                    if journal_lock_timeout(json.dumps(ev)):
                         self.lock_timeout_503_count += 1
                     if ev.get("event") == "replication_loop_detected" or "replication_loop" in str(ev.get("message", "")).lower():
                         bidirectional_loop_events += 1
