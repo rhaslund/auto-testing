@@ -43,6 +43,7 @@ from scripts.validation_scanner_all_in_one.oracles import (
     SCANNER_WORK_SOURCES,
     evaluate_case_oracles,
     normalize_scanner_source_counters,
+    verify_inv5_certified_usage_ground_truth,
 )
 from scripts.validation_scanner_all_in_one.topology import (
     FleetLease,
@@ -877,6 +878,53 @@ class LiveAllInOneDriver:
             raise ProbeError("Incomplete S3 bucket inventory", "INFRA_ERROR")
         return {b["Name"] for b in buckets}
 
+    def _site_a_inventory(self, site_a: Any):
+        listings, identities, totals = {}, {}, {}
+        for bucket in sorted(self.owned_site_a):
+            listing = self._s3_call(site_a, "list-object-versions", "--bucket", bucket)
+            listings[bucket] = listing
+            versions = listing.get("Versions") or []
+            markers = listing.get("DeleteMarkers") or []
+            identities[bucket] = tuple(
+                sorted((row["Key"], row["VersionId"], row.get("Size", 0), row.get("IsLatest", False)) for row in rows)
+                for rows in (versions, markers)
+            )
+            totals[bucket] = {
+                "count": len({row["Key"] for row in versions}),
+                "size": sum(int(row["Size"]) for row in versions),
+                "versions": len(versions),
+                "markers": len(markers),
+            }
+        return listings, identities, totals
+
+    def _wait_for_usage_inventory(self, site_a: Any, snapshots: list[dict[str, Any]],
+                                  fence_cycle: int, fence_epoch: int | None, deadline: float):
+        # ILM can create a marker after peer convergence, even while the foreground writer is idle.
+        reason = "no time remained to collect a paired usage sample"
+        while self._clock_fn() < deadline:
+            _, before, truth = self._site_a_inventory(site_a)
+            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            sample = {"endpoint_index": 0, "snapshot": snap}
+            snapshots.append(sample)
+            check = verify_inv5_certified_usage_ground_truth({"usage_convergence": {
+                "fence_cycle": fence_cycle, "fence_epoch": fence_epoch,
+                "snapshots": [sample], "ground_truth_buckets": truth,
+            }})
+            if check.passed:
+                listings, after, totals = self._site_a_inventory(site_a)
+                if self._clock_fn() > deadline:
+                    reason = "deadline elapsed while reading the paired S3 inventory"
+                    break
+                if before == after:
+                    return listings, totals
+                reason = "S3 version inventory changed across the Admin sample"
+            else:
+                reason = "; ".join(check.violations)
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError(f"INV-5 failed to converge: {reason}", "FAIL")
+
     def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
         path = "/rustfs/admin/v3/scanner/status"
         first = self._admin_request(site_a, "GET", path)
@@ -1347,19 +1395,9 @@ class LiveAllInOneDriver:
             self.owned_site_b.update(self._listed_bucket_names(site_b) & self._mirror_candidates)
 
             # 9. Collect post-recovery S3 ground-truth & real invariant verification data.
-            site_a_inventories: dict[str, Any] = {}
-            ground_truth: dict[str, dict[str, int]] = {}
-            for bkt in sorted(self.owned_site_a):
-                listing = self._s3_call(site_a, "list-object-versions", "--bucket", bkt)
-                site_a_inventories[bkt] = listing
-                versions = listing.get("Versions", []) or []
-                markers = listing.get("DeleteMarkers", []) or []
-                ground_truth[bkt] = {
-                    "count": len({row["Key"] for row in versions}),
-                    "size": sum(int(row["Size"]) for row in versions),
-                    "versions": len(versions),
-                    "markers": len(markers),
-                }
+            site_a_inventories, ground_truth = self._wait_for_usage_inventory(
+                site_a, usage_snapshots, fence_cycle, fence_epoch, deadline
+            )
 
             site_b_inventories: dict[str, Any] = {}
             for bkt in sorted(self.owned_site_b):

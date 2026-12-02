@@ -362,6 +362,30 @@ class TopologyAndLeaseTests(unittest.TestCase):
                     if outcome == "committed":
                         self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
 
+    def test_paired_usage_rejects_stale_counts_and_changing_version_ids(self):
+        truth = {"count": 1, "size": 3, "versions": 1, "markers": 1}
+        listing = {"Versions": [{"Key": "obj", "VersionId": "v1", "Size": 3}],
+                   "DeleteMarkers": [{"Key": "obj", "VersionId": "m1"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            for scenario, reason in (("stale", "markers mismatch"), ("changing", "inventory changed")):
+                with self.subTest(scenario=scenario):
+                    now = [0]
+                    driver = LiveAllInOneDriver(build_topology(run_prefix="paired"), Evidence(Path(tmp)),
+                                                clock_fn=lambda: now[0], poll_interval=1,
+                                                sleep_fn=lambda delay: now.__setitem__(0, now[0] + delay))
+                    driver.owned_site_a = {"bucket"}
+                    changed = {**listing, "DeleteMarkers": [{"Key": "obj", "VersionId": "m2"}]}
+                    driver._s3_call = Mock(side_effect=[listing, changed] * 2 if scenario == "changing" else None,
+                                           return_value=listing)
+                    stats = dict(truth, markers=0) if scenario == "stale" else truth
+                    snap = _make_certified_usage_snapshot(12, 2, {"bucket": stats})
+                    driver._admin_request = Mock(return_value=snap)
+                    samples = []
+                    with self.assertRaisesRegex(ProbeError, reason):
+                        driver._wait_for_usage_inventory(object(), samples, 11, 2, deadline=2)
+                    self.assertEqual(len(samples), 2)
+                    self.assertEqual(now[0], 2)
+
     def test_reads_lifetime_source_work_from_admin_metrics(self):
         row = {"source": "usage", "checked": 19, "queued": 5, "executed": 4, "failed": 1, "skipped": 2, "missed": 3}
         metrics = {"source_work": [row], "current_cycle_source_work": [dict(row, checked=0)]}
@@ -957,6 +981,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.versioned: dict[str, bool] = {}
                 self.admin_calls = 0
                 self.usage_polls = 0
+                self.reported_late_expiry = False
                 self.epoch = 1
                 self.cycle = 2
 
@@ -1185,6 +1210,10 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 buckets_usage = {}
                 for bkt, vers in self.buckets.items():
                     dms = self.markers.get(bkt, [])
+                    if not self.reported_late_expiry and any(m["VersionId"] == "late-ilm" for m in dms):
+                        # The first published scan still predates the marker visible in S3.
+                        dms = [m for m in dms if m["VersionId"] != "late-ilm"]
+                        self.reported_late_expiry = True
                     buckets_usage[bkt] = {
                         "size": sum(v["Size"] for v in vers.values()),
                         "objects_count": len({v["Key"] for v in vers.values()}),
@@ -1273,6 +1302,11 @@ class EndToEndReceiptGateTests(unittest.TestCase):
 
                 def fake_ssh(_node: str, cmd: str) -> dict:
                     if "journalctl" in cmd:
+                        # ILM may expire the current key after the peer-convergence poll.
+                        site_a = cluster.sites[topo.site_a.endpoints[0]]
+                        markers = site_a.markers[topo.buckets.usage_ilm_bucket]
+                        if not any(m["VersionId"] == "late-ilm" for m in markers):
+                            markers.append({"Key": "exp/worm-comp.bin", "VersionId": "late-ilm", "IsLatest": True})
                         return {"exit_code": 0, "timed_out": False, "stdout": journal_lines}
                     if "systemctl restart rustfs" in cmd:
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
@@ -1315,6 +1349,9 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.assertEqual(obs["cleanup"]["status"], "PASS")
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])
+                paired = obs["usage_convergence"]["snapshots"][-2:]
+                self.assertEqual([s["snapshot"]["buckets_usage"][topo.buckets.usage_ilm_bucket]["delete_markers_count"]
+                                  for s in paired], [0, 1])
                 evaluated = evaluate_case_oracles(case_id, obs)
                 self.assertTrue(evaluated["passed"], evaluated["violations"])
 
