@@ -310,6 +310,56 @@ def _healthy_observations() -> dict:
 
 
 class TopologyAndLeaseTests(unittest.TestCase):
+
+    def test_site_add_lost_reply_removes_only_the_group_created_by_this_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = build_topology(run_prefix="lost-add")
+            sites = (spec.site_a.endpoints[0], spec.site_b.endpoints[0])
+            joined = {
+                "enabled": True, "serviceAccountAccessKey": "case-service",
+                "sites": [{"endpoint": endpoint, "deploymentID": f"deployment-{i}", "sync": "enable"} for i, endpoint in enumerate(sites)],
+            }
+            for outcome in ("committed", "unchanged", "partial", "foreign", "already-active", "remove-kept-active", "remove-lost-reply"):
+                with self.subTest(outcome=outcome):
+                    driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)))
+                    source, peer = Mock(), Mock()
+                    driver._make_client = lambda *_: peer
+                    snapshots = [joined, joined] if outcome == "already-active" else [{"enabled": False}, {"enabled": False}]
+                    mutations = []
+
+                    def admin(client, method, path, **kwargs):
+                        if path.endswith("/info"):
+                            return snapshots[0 if client is source else 1]
+                        if path.endswith("/add"):
+                            mutations.append("add")
+                            if outcome in {"committed", "remove-kept-active", "already-active", "remove-lost-reply"}:
+                                snapshots[:] = [joined, joined]
+                            elif outcome == "partial":
+                                snapshots[0] = joined
+                            elif outcome == "foreign":
+                                other = {**joined, "sites": [{"endpoint": "https://foreign.invalid", "deploymentID": "other"}]}
+                                snapshots[:] = [other, other]
+                            raise ProbeError("lost response")
+                        self.assertTrue(path.endswith("/remove"))
+                        mutations.append("remove")
+                        if outcome != "remove-kept-active":
+                            snapshots[:] = [{"enabled": False}, {"enabled": False}]
+                        if outcome == "remove-lost-reply":
+                            raise ProbeError("lost remove response")
+                        return {}
+
+                    driver._admin_request = admin
+                    with self.assertRaises(ProbeError):
+                        driver._configure_site_replication(source)
+                    errors = driver._teardown_control_plane(source)
+                    expected = [] if outcome == "already-active" else ["add"]
+                    if outcome in {"committed", "remove-kept-active", "remove-lost-reply"}:
+                        expected.append("remove")
+                    self.assertEqual(mutations, expected)
+                    self.assertEqual(bool(errors), outcome not in {"committed", "already-active", "remove-lost-reply"})
+                    if outcome == "committed":
+                        self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
+
     def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
         run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
         spec = build_topology(run_prefix="operator")
@@ -986,6 +1036,16 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 if method == "PUT" and path == "/rustfs/admin/v3/site-replication/remove":
                     self.cluster.site_repl_enabled = False
                     return {"status": "ok"}
+                if method == "GET" and path == "/rustfs/admin/v3/site-replication/info":
+                    if not self.cluster.site_repl_enabled:
+                        return {"enabled": False}
+                    return {
+                        "enabled": True, "serviceAccountAccessKey": "case-service",
+                        "sites": [
+                            {"endpoint": site.endpoints[0], "deploymentID": site.role, "sync": "enable"}
+                            for site in (topo.site_a, topo.site_b)
+                        ],
+                    }
                 if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
                     return {"enabled": True, "Metrics": {"failedCount": 0}}
                 return self.admin(path)

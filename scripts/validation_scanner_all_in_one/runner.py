@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.validation_catalog import catalog_modules
+from scripts.validation_replication.oracles import classify_site_group_state
 from scripts.validation_scanner_usage.client import (
     Client,
     Evidence,
@@ -169,7 +170,7 @@ class LiveAllInOneDriver:
         self.lock_timeout_503_count = 0
         self._configured_tier_name: str | None = None
         self._configured_remote_targets: list[tuple[str, str]] = []
-        self._site_replication_enabled = False
+        self._site_replication_cleanup_required = False
         self.last_cleanup: dict[str, Any] | None = None
 
     def _record_503_if_present(self, message: str) -> None:
@@ -459,7 +460,21 @@ class LiveAllInOneDriver:
         )
         return arn
 
+    def _site_group_state(self, site_a: Any) -> tuple[str, str]:
+        peer = self.topology.site_b
+        site_b = self._make_client(peer.endpoints, peer.admin_endpoints)
+        info = {
+            role: self._admin_request(client, "GET", "/rustfs/admin/v3/site-replication/info")
+            for role, client in (("site-a", site_a), ("site-b", site_b))
+        }
+        return classify_site_group_state(info, (self.topology.site_a.endpoints[0], peer.endpoints[0]))
+
     def _configure_site_replication(self, site_a: Any) -> None:
+        state, reason = self._site_group_state(site_a)
+        if state != "disabled":
+            raise ProbeError(f"Cannot claim the scanner site group ({state}): {reason}", "BLOCKED")
+        # A lost response can follow a committed add on these two previously unconfigured sites.
+        self._site_replication_cleanup_required = True
         ak, sk = self._credentials_for(site_a)
         self._admin_request(
             site_a,
@@ -485,21 +500,25 @@ class LiveAllInOneDriver:
                 },
             ],
         )
-        self._site_replication_enabled = True
 
     def _teardown_control_plane(self, site_a: Any) -> list[str]:
         errors: list[str] = []
-        if self._site_replication_enabled:
+        if self._site_replication_cleanup_required:
             try:
-                self._admin_request(
-                    site_a,
-                    "PUT",
-                    "/rustfs/admin/v3/site-replication/remove",
-                    payload={"all": True},
-                )
-                self._site_replication_enabled = False
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"site-replication remove failed: {exc}")
+                state, reason = self._site_group_state(site_a)
+                if state != "active":
+                    raise ProbeError(f"Cannot identify the scanner site group ({state}): {reason}")
+                try:
+                    self._admin_request(site_a, "PUT", "/rustfs/admin/v3/site-replication/remove", payload={"all": True})
+                except ProbeError:
+                    # A remove can also commit before its response reaches the runner.
+                    pass
+                state, reason = self._site_group_state(site_a)
+                if state != "disabled":
+                    raise ProbeError(f"Scanner site group removal is unconfirmed ({state}): {reason}")
+                self._site_replication_cleanup_required = False
+            except ProbeError as exc:
+                errors.append(f"site-replication cleanup failed: {exc}")
 
         for src_bucket, arn in list(self._configured_remote_targets):
             try:
