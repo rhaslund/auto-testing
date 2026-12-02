@@ -90,6 +90,7 @@ test_cleanup_order_idempotence_and_drain() (
 test_source_bucket_cleanup_retries_bucket_not_empty_then_succeeds() (
   reset_harness
   case_resources_reset
+  unset SECONDS
   SECONDS=0
   local bucket=t104-ss-240101000000-1-src delete_calls=0
   local -a attempt_timeouts=() request_times=()
@@ -124,6 +125,7 @@ test_source_bucket_cleanup_retries_bucket_not_empty_then_succeeds() (
 test_source_bucket_cleanup_stops_at_bucket_not_empty_deadline() (
   reset_harness
   case_resources_reset
+  unset SECONDS
   SECONDS=0
   local bucket=t104-ss-240101000000-1-src delete_calls=0
   local diagnostic="${TEST_ROOT}/source-delete-deadline-diagnostic"
@@ -880,6 +882,7 @@ test_remote_wait_uses_wall_clock_deadline() (
   REMOTE_STATE_TIMEOUT=5
   REMOTE_PROBE_TIMEOUT=15
   REMOTE_PROBE_INTERVAL=2
+  unset SECONDS
   SECONDS=0
   local probe_calls=0 diagnostic="${TEST_ROOT}/remote-wait-diagnostic"
   local -a probe_timeouts=()
