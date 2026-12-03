@@ -17,7 +17,7 @@ def evidence_fixture(root, commit=native.INCARNATION_CANDIDATE):
     binary.write_bytes(b'original exact candidate test executable')
     contract = native.REVIEWED_CANDIDATES[commit]
     manifest = {'schemaVersion': 1, 'candidateCommit': commit, 'candidateSourceTree': contract['sourceTree'],
-        'candidateCargoLockSha256': native.CARGO_LOCK_SHA, 'sourceFiles': contract['sourceFiles'],
+        'candidateCargoLockSha256': contract['cargoLockSha256'], 'sourceFiles': contract['sourceFiles'],
         'sourceUnmodified': True, 'regressions': contract['regressions'], 'optimized': True,
         'collectorSha256': native.sha(Path(native.__file__)), 'binaryName': binary.name,
         'binarySha256': native.sha(binary), 'binaryKind': 'native-regression-not-released-service',
@@ -87,6 +87,38 @@ class NativeRegressionTests(unittest.TestCase):
             self.assertEqual(spec['relatedCases'], ['heal.conflicting-subquorum-authority'])
             self.assertIn('deterministic', spec['fenceKind'])
             self.assertIn('pause', spec['limits'])
+
+    def test_delete_receipt_profile_requires_both_exact_linux_regressions_and_its_lock(self):
+        commit = native.DELETE_RECEIPT_CANDIDATE
+        with tempfile.TemporaryDirectory() as temp:
+            tools, evidence, candidate, helper = evidence_fixture(Path(temp), commit)
+            summary = native.verify_evidence(tools, evidence, candidate, 12345, 1, helper)
+            self.assertEqual(summary['exactTests'], 2)
+            self.assertFalse(summary['fleetPassClaimed'])
+            self.assertEqual(native.runtime_environment(commit), {'RUST_MIN_STACK': '33554432'})
+            calls = []
+            def execute(command, **kwargs):
+                if command[-1] == '--list':
+                    output = (tools / 'test-inventory.log').read_text()
+                else:
+                    self.assertEqual(command[2:], ['--exact', '--show-output', '--test-threads=1'])
+                    calls.append(command[1])
+                    key = next(key for key, spec in native.DELETE_RECEIPT_REGRESSIONS.items() if spec['test'] == command[1])
+                    output = (evidence / (key + '.log')).read_text()
+                return subprocess.CompletedProcess(command, 0, output, '')
+            out = Path(temp) / 'executed'
+            with patch.object(native.subprocess, 'run', side_effect=execute):
+                native.run(tools, None, out)
+            self.assertEqual(calls, [
+                native.DELETE_RECEIPT_PREFIX + 'delete_recovery_receipt_publication_rejects_replaced_transaction_directory',
+                native.DELETE_RECEIPT_PREFIX + 'delete_recovery_finalize_preserves_receipt_when_transaction_directory_is_replaced',
+            ])
+            manifest_path = tools / 'native-regressions.json'
+            manifest = json.loads(manifest_path.read_text())
+            manifest['candidateCargoLockSha256'] = native.CARGO_LOCK_SHA
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'identity or reviewed contract differs'):
+                native.verify_manifest(tools)
 
     def test_wrong_source_modified_contract_or_collector_fail_before_execution(self):
         base = {'schemaVersion': 1, 'candidateCommit': native.CANDIDATE, 'sourceFiles': {native.SOURCE: native.SOURCE_SHA},
