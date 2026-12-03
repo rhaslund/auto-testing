@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -378,7 +378,7 @@ class Fixture:
         return document
 
     def s3(self, node):
-        return boto3.client(
+        client = boto3.client(
             "s3", endpoint_url=self.endpoint(node), region_name="us-east-1",
             aws_access_key_id=self.credentials.access_key, aws_secret_access_key=self.secret,
             config=Config(
@@ -387,6 +387,7 @@ class Fixture:
                 proxies={},
             ),
         )
+        return closing(client)
 
     def disk_roots(self, pools):
         return [

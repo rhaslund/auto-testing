@@ -254,6 +254,16 @@ class ExpansionGateTests(unittest.TestCase):
         reply = {"configCheck": {"errors": ["STANDARD parity mismatch: EC:3 versus EC:2"]}}
         self.assertIsNotNone(gate.PARITY_REJECTION.search(gate.diagnostic_messages(reply)))
 
+    def test_s3_fixture_closes_a_real_boto3_client_when_a_case_fails(self):
+        fixture = Mock(secret="test-only", credentials=gate.Credentials("fixture", "test-only"))
+        fixture.endpoint.return_value = "http://127.0.0.1:9"
+        with patch("botocore.client.BaseClient.close", autospec=True) as close:
+            with self.assertRaisesRegex(ValueError, "case failed"):
+                with gate.Fixture.s3(fixture, 1) as client:
+                    self.assertEqual(client.meta.service_model.service_name, "s3")
+                    raise ValueError("case failed")
+            close.assert_called_once_with(client)
+
     def test_readiness_waits_for_an_http_listener_after_docker_publishes_its_port(self):
         instance = Mock()
         instance.state.return_value = {"Running": True}
