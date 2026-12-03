@@ -777,11 +777,11 @@ class SigV4Client:
         xml_body = (
             '<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             f"<Role>{xml_escape(role)}</Role>"
-            f"<Rule><ID>{rule_id}</ID><Priority>1</Priority><Status>Enabled</Status>"
+            f"<Rule><ID>{xml_escape(rule_id)}</ID><Priority>1</Priority><Status>Enabled</Status>"
             "<Filter><Prefix></Prefix></Filter>"
             "<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>"
             "<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
-            f"<Destination><Bucket>{target_arn}</Bucket></Destination>"
+            f"<Destination><Bucket>{xml_escape(target_arn)}</Bucket></Destination>"
             "</Rule></ReplicationConfiguration>"
         )
         resp = self.request(
