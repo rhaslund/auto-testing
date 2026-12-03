@@ -1,8 +1,21 @@
-"""Drive the Console hot-expansion form against the disposable candidate."""
+"""Drive the Console expansion, decommission, and rebalance pages against the disposable candidate."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+import re
 import time
 from urllib.parse import urlsplit
+
+FORBIDDEN_DECOMMISSION_TEXTS = (
+    ("Zero-Downtime Maintenance & Hot-Reload", False),
+    ("Pool Expansion Maintenance", True),
+)
+FORBIDDEN_DECOMMISSION_SELECTORS = (
+    "#target-volumes-expand",
+    "#target-volumes-decommission",
+)
+FAILURE_ALERT_SELECTOR = '[role="alert"], [data-slot="alert"], .alert-error, .text-destructive'
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -34,6 +47,25 @@ def _open_login(page, base):
         raise RuntimeError(f"Console login page returned HTTP {response.status} ({media_type or 'no content type'})")
 
 
+def format_geometry_pattern(set_count: int, drives_per_set: int, parity: int) -> re.Pattern[str]:
+    """Build a regex matching the Console stripe geometry string 'sets x drivesPerSet (EC:data+parity)'."""
+    data = drives_per_set - parity
+    if set_count < 1 or drives_per_set < 1 or parity < 0 or data < 1:
+        raise ValueError(
+            f"invalid stripe geometry: set_count={set_count}, drives_per_set={drives_per_set}, parity={parity}"
+        )
+    return re.compile(
+        rf"\b{set_count}\s*[x×]\s*{drives_per_set}\s*\(\s*EC\s*:\s*{data}\s*\+\s*{parity}\s*\)",
+        re.IGNORECASE,
+    )
+
+
+def _playwright_expect():
+    from playwright.sync_api import expect
+
+    return expect
+
+
 def _button(page, name):
     return page.get_by_role("button", name=name, exact=True)
 
@@ -43,7 +75,14 @@ def _dialog_button(page, name):
     return _button(dialog, name)
 
 
-def _submit(page, path: str, click: Callable[[], None], *, sent: dict) -> dict:
+def _submit_response(
+    page,
+    path: str,
+    click: Callable[[], None],
+    *,
+    sent: dict,
+    require_ok: bool = True,
+) -> tuple[int, dict]:
     def matching(response):
         return (
             _origin(response.url) == _origin(page.url)
@@ -57,20 +96,105 @@ def _submit(page, path: str, click: Callable[[], None], *, sent: dict) -> dict:
     submitted = response.request.post_data_json
     if not isinstance(submitted, dict) or any(submitted.get(key) != value for key, value in sent.items()):
         raise ValueError(f"Console submitted a different {path} request")
-    result = response.json()
-    if not response.ok or not isinstance(result, dict):
+    try:
+        result = response.json()
+    except Exception:
+        result = {"message": response.text()} if not require_ok else None
+    if require_ok and (not response.ok or not isinstance(result, dict)):
         raise RuntimeError(f"Console {path} request failed with HTTP {response.status}")
+    return getattr(response, "status", 200 if response.ok else 400), result if isinstance(result, dict) else {}
+
+
+def _submit(page, path: str, click: Callable[[], None], *, sent: dict) -> dict:
+    _, result = _submit_response(page, path, click, sent=sent, require_ok=True)
     return result
 
 
-def _check_decommission_page(page, base, pool_count):
-    from playwright.sync_api import expect
+def _check_decommission_page(page, base: str, pool_count: int, *, expect_fn=None) -> dict:
+    expect = _playwright_expect() if expect_fn is None else expect_fn
 
     page.goto(f"{base}/pool-decommission", wait_until="domcontentloaded")
     page.get_by_role("heading", name="Pool Decommission", exact=True).wait_for()
     expect(page.locator("tbody tr")).to_have_count(pool_count, timeout=30_000)
-    expect(page.locator("#target-volumes-expand")).to_have_count(0)
-    expect(page.get_by_text("Pool Expansion Maintenance", exact=True)).to_have_count(0)
+    for selector in FORBIDDEN_DECOMMISSION_SELECTORS:
+        expect(page.locator(selector)).to_have_count(0)
+    for text, exact in FORBIDDEN_DECOMMISSION_TEXTS:
+        expect(page.get_by_text(text, exact=exact)).to_have_count(0)
+    return {
+        "page": "/pool-decommission",
+        "poolCount": pool_count,
+        "hotExpansionUiAbsent": True,
+    }
+
+
+def _check_expand_geometry(
+    page,
+    pools: Sequence[tuple[int, int, int]],
+    *,
+    expect_fn=None,
+) -> list[str]:
+    expect = _playwright_expect() if expect_fn is None else expect_fn
+    verified = []
+    for set_count, drives_per_set, parity in pools:
+        pattern = format_geometry_pattern(set_count, drives_per_set, parity)
+        expect(page.get_by_text(pattern).first).to_be_visible(timeout=30_000)
+        verified.append(f"{set_count} x {drives_per_set} (EC:{drives_per_set - parity}+{parity})")
+    return verified
+
+
+def _check_invalid_candidate(page, invalid_volumes: str, *, expect_fn=None) -> dict:
+    expect = _playwright_expect() if expect_fn is None else expect_fn
+    page.locator("#target-volumes-expand").fill(invalid_volumes)
+    status, reply = _submit_response(
+        page,
+        "config/check",
+        _button(page, "Check Configuration").click,
+        sent={"mode": "expand", "volumesSpec": invalid_volumes},
+        require_ok=False,
+    )
+    if status < 400 and reply.get("valid") is not False:
+        raise ValueError(f"Console accepted an invalid expansion candidate: {reply}")
+    alert = page.locator(FAILURE_ALERT_SELECTOR).first
+    expect(alert).to_be_visible(timeout=15_000)
+    alert_text = (alert.inner_text() or "").strip()
+    if not alert_text:
+        raise ValueError("Console did not surface failure alert text for invalid candidate")
+    expect(_button(page, "Exit Maintenance & Hot-Reload")).to_be_disabled(timeout=15_000)
+    return {
+        "candidate": invalid_volumes,
+        "httpStatus": status,
+        "alertText": alert_text,
+    }
+
+
+def _check_rebalance_page(
+    page,
+    base: str,
+    *,
+    expect_disabled: bool,
+    boundary: str,
+    expect_fn=None,
+) -> dict:
+    expect = _playwright_expect() if expect_fn is None else expect_fn
+    page.goto(f"{base}/rebalance", wait_until="domcontentloaded")
+    page.get_by_role("heading", name=re.compile(r"rebalance", re.I)).first.wait_for()
+    start_button = page.get_by_role("button", name=re.compile(r"start\s+rebalance", re.I)).first
+    if expect_disabled:
+        expect(start_button).to_be_disabled(timeout=30_000)
+        if boundary == "maintenance":
+            expect(page.get_by_text(re.compile(r"maintenance", re.I)).first).to_be_visible(timeout=15_000)
+        elif boundary == "single-pool":
+            expect(
+                page.get_by_text(re.compile(r"(?:at least\s*(?:2|two)|single.pool|multiple pools|pool)", re.I)).first
+            ).to_be_visible(timeout=15_000)
+    else:
+        expect(start_button).to_be_enabled(timeout=30_000)
+        expect(page.locator('[role="alert"][data-variant="destructive"], .alert-error')).to_have_count(0)
+    return {
+        "page": "/rebalance",
+        "boundary": boundary,
+        "startDisabled": expect_disabled,
+    }
 
 
 def apply_via_console(
@@ -79,11 +203,17 @@ def apply_via_console(
     secret_key: str,
     target_volumes: str,
     prepare: Callable[[], None],
+    *,
+    initial_pools: Sequence[tuple[int, int, int]] | None = None,
+    expanded_pools: Sequence[tuple[int, int, int]] | None = None,
+    invalid_volumes: str | None = None,
 ) -> dict:
-    """Submit the literal expansion candidate through the shipped Console."""
+    """Submit the literal expansion candidate through the shipped Console and verify all 3 pool pages."""
     from playwright.sync_api import sync_playwright
 
     base = _target(url)
+    initial_count = len(initial_pools) if initial_pools else 1
+    checks: dict[str, object] = {}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
@@ -97,9 +227,16 @@ def apply_via_console(
                 lambda target: not urlsplit(target).path.rstrip("/").endswith("/auth/login")
             )
 
-            _check_decommission_page(page, base, 1)
+            checks["decommissionBefore"] = _check_decommission_page(page, base, initial_count)
+            checks["rebalanceSinglePool"] = _check_rebalance_page(
+                page, base, expect_disabled=True, boundary="single-pool"
+            )
+
             page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
             page.locator("#target-volumes-expand").wait_for()
+            if initial_pools:
+                checks["expandGeometryBefore"] = _check_expand_geometry(page, initial_pools)
+
             _button(page, "Enter Maintenance Mode").click()
             entered = _submit(
                 page, "maintenance/enter", _dialog_button(page, "Enter Maintenance Mode").click,
@@ -107,6 +244,15 @@ def apply_via_console(
             )
             if entered.get("active") is not True or entered.get("configLocked") is not True:
                 raise ValueError("Console did not enter expansion maintenance with the topology locked")
+
+            checks["rebalanceMaintenance"] = _check_rebalance_page(
+                page, base, expect_disabled=True, boundary="maintenance"
+            )
+            page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
+            page.locator("#target-volumes-expand").wait_for()
+
+            if invalid_volumes:
+                checks["invalidCandidateAlert"] = _check_invalid_candidate(page, invalid_volumes)
 
             prepare()
             page.locator("#target-volumes-expand").fill(target_volumes)
@@ -131,11 +277,19 @@ def apply_via_console(
             cutover_finished = time.monotonic()
             if result.get("reloaded") is not True or result.get("maintenanceExited") is not True:
                 raise ValueError("Console did not commit the expansion and exit maintenance")
-            _check_decommission_page(page, base, result["newPoolCount"])
+
+            if expanded_pools:
+                page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
+                checks["expandGeometryAfter"] = _check_expand_geometry(page, expanded_pools)
+            checks["decommissionAfter"] = _check_decommission_page(page, base, result["newPoolCount"])
+            checks["rebalancePostExpand"] = _check_rebalance_page(
+                page, base, expect_disabled=False, boundary="multi-pool-idle"
+            )
             return {
                 **result,
                 "cutoverStartedMonotonic": cutover_started,
                 "cutoverFinishedMonotonic": cutover_finished,
+                "consoleChecks": checks,
             }
         finally:
             browser.close()
