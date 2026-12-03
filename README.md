@@ -147,7 +147,7 @@ Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The 
 
 ## Multipart cancellation after a member rejoins
 
-Case `mpu_abort_after_member_rejoin` starts three local processes with one drive each and EC:1. It checks that an upload created while a member is offline returns `503 storage_write_quorum` on Abort, then cancels the same upload after the member returns. Every node must return `NoSuchUpload` for that upload and preserve the bytes of the existing object on the same key.
+The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.
 
 ```bash
 RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
