@@ -185,3 +185,57 @@ bash -n rustfs_pool_expand.sh test_rustfs_pool_expand.sh
 ./rustfs_pool_nginx_stage.sh render 2 \
   http://rustfs-node1:9000 http://rustfs-node2:9000
 ```
+
+## Candidate-bound paired expansion gate
+
+The hosted paired expansion contract is optional. The existing fleet pool qualification
+does not call it and does not wait for it, so a four-drive-minimum candidate is not failed
+by width-2 cases. Dispatch `rustfs-pool-expansion-contract.yml`, or dispatch
+`rustfs-pool-expand-test.yml` with a package URL, package SHA-256, and RustFS source
+commit, to run the contract on its own. The contract verifies the package hash before
+extracting its service binary and builds the read-only metadata decoder from that same
+source commit. Calling the contract workflow with a chain manifest publishes that
+manifest's `source_sha` before the RustFS checkout.
+
+Topology acceptance follows RustFS STANDARD parity and erasure-set width rules. Fresh
+startup checks cover standalone 1×1, zero-based and one-based local two-drive expressions,
+local three- and four-drive expressions, distributed 2×1 and 3×1, and distributed 2×2 and
+3×2. Standard parity defaults to EC:1 for widths 2–3, EC:2 for widths 4–5, and EC:3 for
+widths 6–7. The gate checks valid explicit EC:0, EC:1, and EC:2 overrides and rejects a
+STANDARD parity exceeding half the pool width.
+
+Cold and hot expansion both require a STANDARD parity that fits every pool. The matrix
+includes 2×4 followed by 1×4 with EC:2 and the corresponding rejection at EC:4. A
+3×2 pool pair with conflicting EC:2 and EC:3 peer configuration is also rejected.
+The legacy standalone 1×1 CLI path remains a startup case. The gate rejects an attempted
+append of a second standalone endpoint or a conversion of the existing standalone
+deployment through ordinary pool expansion.
+
+Each provisioned drive is an independent loop-backed ext4 filesystem and passes normal disk
+admission. The supported file-driven hot lane stages startup files on the participating nodes,
+then checks and commits live through the Admin API. A separate 1×4 lane stages the same startup
+files and exercises the shipped Console with the literal candidate. The cold lane stops the
+original services before deploying the new boot configuration. Every successful lane must
+retain data through restart, decommission, topology removal, and a second restart.
+
+The job uploads process identities, redacted server logs, startup configuration fingerprints,
+pool geometry, file-format identities, decoded shard receipts, paginated object and version
+observations, and the final gate result. A missing matrix row or unsuccessful comparison fails
+the suite. The paired gate exercises topology and persistence on a disposable Linux runner.
+The existing fleet run covers systemd packaging and longer load and movement.
+
+To rerun the paired gate outside CI, use an isolated Linux runner with Docker, Python 3.12,
+the pinned Python requirements, Playwright Chromium, and the decoder built from the exact
+candidate commit. The runner needs passwordless sudo for disposable loop device setup.
+All mounts and containers are removed after each scenario.
+
+```bash
+python3 -B -m scripts.validation_pool.expansion_gate \
+  --candidate-manifest /path/to/candidate.json \
+  --inspector /path/to/heal-meta-inspect \
+  --evidence-dir /path/to/new/evidence-dir
+```
+
+The candidate manifest supplies `package_url`, `package_sha256`, and `source_sha`.
+A local `--profile` selection produces a diagnostic result with `completeMatrix: false`.
+Only a complete matrix with the candidate-built decoder can set `qualifiesCandidate` to true.

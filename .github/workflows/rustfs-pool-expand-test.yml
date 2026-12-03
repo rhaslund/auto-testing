@@ -21,6 +21,14 @@ on:
         description: 'Direct .deb URL (nightly/R2/dev). Overrides rustfs_version.'
         required: false
         type: string
+      package_sha256:
+        description: SHA-256 of the supplied package for the paired expansion gate
+        required: false
+        type: string
+      source_sha:
+        description: RustFS source commit of the supplied package for the paired expansion gate
+        required: false
+        type: string
       pools:
         description: 'Number of pools to expand to (2 = first rebalance only)'
         type: choice
@@ -87,13 +95,24 @@ env:
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
 
 jobs:
+  # Direct dispatch with a candidate identity. A chain call passes only chain_manifest,
+  # so this job stays off the fleet qualification path.
+  expansion-contract:
+    name: Hot and cold expansion contract
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.chain_manifest == '' && (inputs.package_sha256 != '' || inputs.source_sha != '') }}
+    uses: ./.github/workflows/rustfs-pool-expansion-contract.yml
+    with:
+      package_url: ${{ inputs.package_url }}
+      package_sha256: ${{ inputs.package_sha256 }}
+      source_sha: ${{ inputs.source_sha }}
+
   # Pool expansion owns an independent reusable suite.
   pool-expansion-test:
     name: Pool expansion / decommission test
     runs-on: smoke-testing
     # Leave setup and finalizer headroom beyond the default 240-minute test.
     timeout-minutes: 360
-    if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ inputs.chain_manifest != '' || (github.event_name == 'workflow_dispatch' && inputs.package_sha256 == '' && inputs.source_sha == '') }}
     env:
       RUSTFS_POOL_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_POOL_ADMIN_ENDPOINT || vars.RUSTFS_POOL_ADMIN_ENDPOINT || 'http://rustfs-node1:9000' }}
       RUSTFS_POOL_PROXY_ENDPOINT: http://127.0.0.1:19000
