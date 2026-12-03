@@ -106,6 +106,8 @@ COPY_CANDIDATE = '757b751482bb970bc321e92059690a7698554358'
 COPY_REFERENCE = {**MARKER_REFERENCE, 'candidateCommit': COPY_CANDIDATE,
     'nativeFence': 'exact-source streamed COPY, metadata and tag final-rename fences'}
 LOOPBACK_CANDIDATE = '6336a21da9760df52f0e85f0dd84b78f865b70eb'
+MAIN_LOOPBACK_CANDIDATE = '8595b7043e96e50bc3ae34e29351f96c0a7a3195'
+LOOPBACK_CANDIDATES = (LOOPBACK_CANDIDATE, MAIN_LOOPBACK_CANDIDATE)
 LOOPBACK_LABEL = 'loopback-overwrite-read-repair'
 LOOPBACK_REFERENCE = {**NATIVE_REFERENCE, 'candidateCommit': LOOPBACK_CANDIDATE,
     'sourceFiles': {
@@ -113,7 +115,8 @@ LOOPBACK_REFERENCE = {**NATIVE_REFERENCE, 'candidateCommit': LOOPBACK_CANDIDATE,
         'crates/heal/src/heal/channel.rs': '2cff5afcebd99995c2c57471ffedcbad70e0b77b2af1e5e853c4e3a2cae915d2'},
     'nativeFence': 'committed overwrite cleanup, stale final rename and six-drive loopback overwrite rollback'}
 NATIVE_RUNTIME = {
-    LOOPBACK_CANDIDATE: {'reference': LOOPBACK_REFERENCE, 'cases': ('heal.race-unversioned-overwrite',)},
+    **{commit: {'reference': {**LOOPBACK_REFERENCE, 'candidateCommit': commit}, 'cases': ('heal.race-unversioned-overwrite',)}
+       for commit in LOOPBACK_CANDIDATES},
     NATIVE_CANDIDATE: {'reference': NATIVE_REFERENCE, 'cases': ('heal.race-unversioned-overwrite',)},
     VERSION_CANDIDATE: {'reference': VERSION_REFERENCE,
         'cases': ('heal.race-unversioned-overwrite', 'heal.race-versioned-put', 'heal.race-version-delete')},
@@ -155,7 +158,7 @@ def native_preflight(candidate, testing_commit, case_id, directory):
     require(bool(directory), 'race requires exact-source native proof before any fleet mutation')
     proof = verify_native(directory, candidate, testing_commit, case_id)
     labels = FULL_NATIVE_GROUPS[case_id]
-    if candidate['source_sha'] == LOOPBACK_CANDIDATE:
+    if candidate['source_sha'] in LOOPBACK_CANDIDATES:
         labels = [*labels, LOOPBACK_LABEL]
     require(proof['requiredRegressionLabels'] == labels
             and proof['requiredNativeSubsetPassed'] is True and proof['wholeCasePassClaimed'] is False,

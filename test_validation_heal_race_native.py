@@ -275,6 +275,31 @@ class RaceNativeTests(unittest.TestCase):
                 suite.run(tools, root / 'run')
             self.assertFalse(output_by_name)
 
+    def test_main_loopback_source_requires_its_own_three_test_bundle(self):
+        candidate = {**CANDIDATE, 'source_sha': race.MAIN_LOOPBACK_CANDIDATE}
+        previous = suite.contract_for(race.LOOPBACK_CANDIDATE)
+        contract = suite.contract_for(race.MAIN_LOOPBACK_CANDIDATE)
+        self.assertEqual(contract['cases'], previous['cases'])
+        self.assertEqual(contract['regressions'], previous['regressions'])
+        self.assertNotEqual(contract['sourceTree'], previous['sourceTree'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for source in race.LOOPBACK_CANDIDATES:
+                bundle = root / source
+                bundle.mkdir()
+                self.fixture(bundle, source=source)
+                if source == race.MAIN_LOOPBACK_CANDIDATE:
+                    proof = race.native_preflight(candidate, HELPER, CASE, bundle)
+                    self.assertEqual(proof['candidateSourceTree'], contract['sourceTree'])
+                    self.assertEqual(proof['requiredRegressionLabels'], [*race.FULL_NATIVE_GROUPS[CASE], race.LOOPBACK_LABEL])
+                    self.assertFalse(proof['wholeCasePassClaimed'])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'native artifact changed candidate'):
+                        race.native_preflight(candidate, HELPER, CASE, bundle)
+            for other in race.CASE_IDS[1:]:
+                with self.subTest(other=other), self.assertRaises(ValueError):
+                    race.source_contract(candidate, other)
+
     def test_loopback_evidence_rejects_wrong_library_missing_receipt_and_source_substitution(self):
         candidate = {**CANDIDATE, 'source_sha': race.LOOPBACK_CANDIDATE}
         for mutation in ('wrong-library', 'missing-test', 'tamper-binary', 'remove-binary', 'wrong-source'):
@@ -415,6 +440,7 @@ class RaceNativeTests(unittest.TestCase):
     def test_supports_unknown_and_other_case_are_distinct_from_malformed_input(self):
         for commit, case, code in [(SOURCE, CASE, 0), (SOURCE, 'heal.race-version-delete', 2),
                                   (race.LOOPBACK_CANDIDATE, CASE, 0), (race.LOOPBACK_CANDIDATE, 'heal.race-versioned-put', 2),
+                                  (race.MAIN_LOOPBACK_CANDIDATE, CASE, 0), (race.MAIN_LOOPBACK_CANDIDATE, 'heal.race-versioned-put', 2),
                                   ('e' * 40, CASE, 2), ('main', CASE, 1)]:
             with self.subTest(commit=commit, case=case):
                 result = subprocess.run([sys.executable, '-B', suite.__file__, 'supports', '--commit', commit,

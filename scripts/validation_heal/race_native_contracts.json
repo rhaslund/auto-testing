@@ -941,6 +941,77 @@
           "loopback-overwrite-read-repair"
         ]
       }
+    },
+    "8595b7043e96e50bc3ae34e29351f96c0a7a3195": {
+      "sourceTree": "6e2b974aba47688c05665fb71afd9c591b29ee4c",
+      "cargoLockSha256": "49b4653c57080f4309da0f016f985abb414da40cf78717f28a115f902e5043d3",
+      "sourceFiles": {
+        "crates/ecstore/src/set_disk/ops/object.rs": "ece4d290d36a32be9917e63cc1e7b429211ca7573951363d482e9013d2d73076",
+        "crates/ecstore/src/set_disk/ops/heal.rs": "f0772f3c9c00dbbb555e6eaeff922bdcf1295bb6a98c6e16db81dedb14ebe727",
+        "rustfs/src/storage/rpc/node_service.rs": "8aeb29dfe14309be699038142c8cbc5df9b0ad711ac2b0db3c56723955c65111",
+        "crates/ecstore/src/set_disk/metadata.rs": "ac775ad3f0d5e521f23b85ab1f0f75c241a92a7a77c7481fe28148fcff487d21",
+        "crates/ecstore/src/disk/local.rs": "9c8447751df58275472e66805c8adfa68386c5ae0bd1270d0f6060246f9f5b99",
+        "crates/ecstore/src/cluster/rpc/remote_disk.rs": "04d2ea564beaf35fdda3708c6ff52938db528e98b2ebd5be2505492138d8352e"
+      },
+      "regressions": {
+        "committed-overwrite-cleanup": {
+          "test": "set_disk::ops::object::put_object_tmp_cleanup_tests::deep_heal_preserves_committed_generation_during_old_data_cleanup",
+          "sourcePath": "crates/ecstore/src/set_disk/ops/object.rs",
+          "sourceAssertions": [
+            "Every actual shuffled cleanup slot pauses after new physical generation commit while TailDrained overwrite ACK remains pending.",
+            "Real Deep and shared read-repair reconstruct a missing new-generation encoded part before GET in4/2 and16/4 geometries.",
+            "All old physical generations disappear after cleanup; every new encoded shard, unchanged metadata, overwrite ACK and complete final body remain exact."
+          ],
+          "witnessKind": "ordered-barrier-milestones",
+          "milestonePrefix": "native_g01: ",
+          "milestones": [
+            "native_g01: geometry=4/2 read_repair=false old_cleanup_paused new_generation_committed target_part_missing",
+            "native_g01: geometry=4/2 read_repair=false locked_heal_completed new_generation_part_rebuilt_before_get",
+            "native_g01: geometry=4/2 read_repair=false overwrite_ack_preserved final_physical_generation_and_full_body_verified",
+            "native_g01: geometry=4/2 read_repair=true old_cleanup_paused new_generation_committed target_part_missing",
+            "native_g01: geometry=4/2 read_repair=true locked_heal_completed new_generation_part_rebuilt_before_get",
+            "native_g01: geometry=4/2 read_repair=true overwrite_ack_preserved final_physical_generation_and_full_body_verified",
+            "native_g01: geometry=16/4 read_repair=false old_cleanup_paused new_generation_committed target_part_missing",
+            "native_g01: geometry=16/4 read_repair=false locked_heal_completed new_generation_part_rebuilt_before_get",
+            "native_g01: geometry=16/4 read_repair=false overwrite_ack_preserved final_physical_generation_and_full_body_verified",
+            "native_g01: geometry=16/4 read_repair=true old_cleanup_paused new_generation_committed target_part_missing",
+            "native_g01: geometry=16/4 read_repair=true locked_heal_completed new_generation_part_rebuilt_before_get",
+            "native_g01: geometry=16/4 read_repair=true overwrite_ack_preserved final_physical_generation_and_full_body_verified"
+          ]
+        },
+        "stale-read-repair-final-rename": {
+          "test": "set_disk::ops::heal::heal_result_report_tests::read_repair_commit_aborts_when_object_changes_before_final_rename",
+          "sourcePath": "crates/ecstore/src/set_disk/ops/heal.rs",
+          "sourceAssertions": [
+            "Real missing external shard forces actual shared read-repair data reconstruction.",
+            "Pause immediately before final commit fence; a successor overwrite ACK precedes release.",
+            "Obsolete read-repair returns exact DiskError::Timeout and final current ETag equals acknowledged overwrite."
+          ],
+          "witnessKind": "reviewed-in-test-assertions",
+          "milestonePrefix": null,
+          "milestones": []
+        },
+        "loopback-overwrite-read-repair": {
+          "package": "rustfs",
+          "test": "storage::rpc::node_service::tests::read_repair_consumes_overwrite_rollback_over_loopback_rpc",
+          "sourcePath": "rustfs/src/storage/rpc/node_service.rs",
+          "sourceAssertions": [
+            "Two of six drives carry the failed overwrite and receipts bound to both live and predecessor metadata. Two retain the committed predecessor and two retain the older generation.",
+            "Incarnation-scoped read repair reaches the loopback gRPC DeleteVersionAtIncarnation handler through a real RemoteDisk.",
+            "Both rollback backups and abort receipts are consumed. A full GET with read repair suppressed returns the committed predecessor bytes."
+          ],
+          "witnessKind": "reviewed-in-test-assertions",
+          "milestonePrefix": null,
+          "milestones": []
+        }
+      },
+      "cases": {
+        "heal.race-unversioned-overwrite": [
+          "committed-overwrite-cleanup",
+          "stale-read-repair-final-rename",
+          "loopback-overwrite-read-repair"
+        ]
+      }
     }
   }
 }
