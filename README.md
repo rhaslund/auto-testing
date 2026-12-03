@@ -131,6 +131,10 @@ Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rust
 
 The S3 script tests run the same live case when `RUSTFS_BIN` points to a candidate binary. Without a binary, CI runs the completion matching and error response tests.
 
+## Mixed site and bucket replication
+
+Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
+
 ## LIST admission during a slow GET
 
 Case `s3.listing-budget.slow-get` runs a candidate image on a disposable single-drive Docker server. During a rate-limited GET, it checks that the primary GET slot is full, ListObjectsV2 returns the seeded key, and the cluster snapshot reports capacity in the independent LIST budget. It runs over HTTP/1.1 and HTTP/2 and checks that the GET slot reopens after disconnect.
