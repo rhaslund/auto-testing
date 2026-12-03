@@ -245,6 +245,27 @@ start_and_wait_nodes() {
   for node in "${nodes[@]}"; do wait_service_active "${node}"; done
 }
 
+# Retry only dpkg lock contention. Other failures may have changed package state.
+retry_dpkg_lock() {
+  local deadline=$((SECONDS + $1)) output status
+  shift
+  while true; do
+    if output=$("$@" 2>&1); then
+      [[ -z "$output" ]] || printf '%s\n' "$output"
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$output" >&2
+    case "$output" in
+      *"dpkg: error: dpkg frontend lock was locked by "*|*"dpkg: error: dpkg database lock was locked by "*) ;;
+      *) return "$status" ;;
+    esac
+    (( SECONDS < deadline )) || return "$status"
+    sleep 1
+  done
+}
+
 # Clean a node: purge rustfs + remove data dirs (from the setup note's cleanup).
 cleanup_node() {
   local node="$1"
@@ -253,7 +274,8 @@ cleanup_node() {
     printf 'set -euo pipefail\n'
     printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
     printf '${SUDO} systemctl stop %s 2>/dev/null || true\n' "${RUSTFS_SERVICE}"
-    printf 'if ${SUDO} dpkg -l %s 2>/dev/null | grep -q "^ii"; then ${SUDO} dpkg -P %s; fi\n' "${RUSTFS_PACKAGE_NAME}" "${RUSTFS_PACKAGE_NAME}"
+    declare -f retry_dpkg_lock
+    printf 'if ${SUDO} dpkg -l %s 2>/dev/null | grep -q "^ii"; then retry_dpkg_lock 120 ${SUDO} env LC_ALL=C dpkg -P %s; fi\n' "${RUSTFS_PACKAGE_NAME}" "${RUSTFS_PACKAGE_NAME}"
     printf 'for i in 1 2 3 4; do ${SUDO} rm -rf /data/rustfs${i}/mnmd; done\n'
     printf '${SUDO} rm -rf /var/log/rustfs\n'
   } | run_remote "${node}"
@@ -335,10 +357,11 @@ EOF
   printf '%s\n' "${script}" | run_remote_all
 
   # Install on the nodes used by this topology.
-  script="$(cat <<'EOF'
+  script="$(declare -f retry_dpkg_lock
+cat <<'EOF'
 set -euo pipefail
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
-${SUDO} dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
+retry_dpkg_lock 120 ${SUDO} env LC_ALL=C dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
 ${SUDO} systemctl daemon-reload
 EOF
 )"
@@ -529,6 +552,19 @@ validation_write_evidence() {
       if [ -f "${TEST_TMP}/${item}" ]; then cp "${TEST_TMP}/${item}" "${evidence_dir}/${item}"; fi
     done
   fi
+}
+
+validation_setup_exit() {
+  local status="$1" topo="$2" cleanup=PASS
+  trap - EXIT
+  cat "${TEST_TMP}/setup.log" >&2
+  # Keep the setup diagnostic even if the service never started.
+  cp "${TEST_TMP}/setup.log" "${TEST_TMP}/test.out"
+  env_teardown "$topo" || cleanup=FAIL
+  validation_write_evidence
+  validation_write_result INFRA_ERROR "environment setup failed (exit $status)" "$cleanup"
+  rm -rf "${TEST_TMP}"
+  exit "$status"
 }
 
 validation_write_result() {
@@ -3813,7 +3849,14 @@ main() {
     if [ -n "${VALIDATION_SELECTED_CASE}" ]; then
       SELECTED_CASES="${VALIDATION_SELECTED_CASE}"
     fi
-    env_setup "${topo}"
+    if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
+      trap 'validation_setup_exit "$?" "$CURRENT_TOPOLOGY"' EXIT
+      env_setup "${topo}" >"${TEST_TMP}/setup.log" 2>&1
+      trap 'rm -rf "${TEST_TMP}"' EXIT
+      cat "${TEST_TMP}/setup.log"
+    else
+      env_setup "${topo}"
+    fi
     local topology_verified=1
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
       validation_observe_topology || topology_verified=0
