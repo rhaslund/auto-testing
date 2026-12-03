@@ -556,6 +556,38 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver._wait_site_a_ready(object(), 1)
             self.assertEqual(peers, [1, 1])
 
+    def test_fleet_waits_for_a_published_root_before_reporting_a_scanner_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            observed = {"scanner_epoch": 9, "scanner_cycle": 90, "usage_snapshot_observational": True}
+            root = {"scanner_epoch": 2, "scanner_cycle": 5}
+            samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
+
+            def admin(_client, _method, path, endpoint_index=0):
+                if path.endswith("datausageinfo"):
+                    return samples()
+                return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
+
+            driver._admin_request = admin
+            status = driver._fleet_scanner_status(object())
+            self.assertEqual((status["leader_epoch"], status["scanner_cycle"]), (2, 5))
+            self.assertEqual(samples.call_count, 2)
+
+    def test_rolling_restart_refuses_an_observation_only_sample_before_touching_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(return_value={"scanner_epoch": 1, "scanner_cycle": 5,
+                                                        "usage_snapshot_observational": True})
+            with self.assertRaisesRegex(ProbeError, "No published Scanner epoch and cycle"):
+                driver._wait_for_published_usage(object(), 2.0)
+            self.assertEqual(ticks[0], 2.0)
+
     def test_restart_fence_waits_for_a_new_epoch_at_or_beyond_the_previous_cycle(self):
         previous = {"scanner_epoch": 4, "scanner_cycle": 16}
         current = {"scanner_epoch": 5, "scanner_cycle": 18}
