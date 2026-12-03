@@ -63,11 +63,11 @@
     "scripts/validation_heal/persistence.py": "a1f3d86cf359bbcbb6be1f60f01f3c8bb4c69dfc74cf678a85c4f0170a73ccda",
     "scripts/validation_heal/persistence_mrf.py": "018fcbde989d2a2c4f9f4c18ce1b066a6acff323ac5fbc1f4818a6e3b2502c06",
     "scripts/validation_heal/persistence_native.py": "368dcc4b6171b4aba119694dc7b510faf460cc5a4a7d8e36d1a28f2b0583355a",
-    "scripts/validation_heal/race.py": "d327cb1ca453d6b0513baf805a627512b5220027303c01cbac04a97f7fa3288b",
+    "scripts/validation_heal/race.py": "4360f04f752ddc0cdfb8e9517ac03d64989f9186d2cf327caa4595ff859165bc",
     "scripts/validation_heal/race_io.py": "b45930a0327e18716a1953210888760717621bf229981d0bd8ed7b3c0d4f1322",
-    "scripts/validation_heal/race_native.py": "fca55264c42ebad30fc796085512e959fa827753b3f0f52e14c09738f21464f6",
-    "scripts/validation_heal/race_native_contracts.json": "cdd6228d9c99dc1c550d4044743d78c58e95c22f0bb8076bc9611b2fc18e01a4",
-    "scripts/validation_heal/race_native_evidence.py": "caa2b5c63a419e2c0c29c6d5e38b50ab1ca34df03de10ccbd2e30954158339f4",
+    "scripts/validation_heal/race_native.py": "82b2b045f5fd6dc155086b15cfd946f48e79f57e1299f65d573f0d32e06a935a",
+    "scripts/validation_heal/race_native_contracts.json": "4e7945da648f2400fbcc99ad3c9718fa7322283692dc6e60e59f02948aaa1dec",
+    "scripts/validation_heal/race_native_evidence.py": "61952428e4d7a22918482bfbde84e2d44458096123180d0d30d1111f217ae32c",
     "scripts/validation_heal/recipes.json": "b51b65c844bee65750b246a29d9c78966e759a3b6bfff1a3b455b6a750fb2b1c",
     "scripts/validation_heal/replace_drive.py": "dd7e13a85fdaf5e92b2f744167c6a8e4af9307ca827a78462e11082a2ba2349c",
     "scripts/validation_heal/replacement.py": "051161cf09769f327596e30088fa0630014ddf5fac039dcca01e0b613ab84b98",
@@ -128,7 +128,7 @@
     "test_validation_heal_persistence.py": "d258b82634bfd19db7c4b1f6fb5dadcf33fafc595e3663a3a30a4720d0079f4f",
     "test_validation_heal_persistence_mrf.py": "89b50ed67b22087fc04649239fc77b9d6bce429c80f3c3539f7723cf1bacd772",
     "test_validation_heal_race.py": "1f2097aff5ad08c4d2834bfd38e1eb1d1b373ecde8f7e6a3455b713114a07d3d",
-    "test_validation_heal_race_native.py": "850c9683ac918834d22b002ec2f5a8c0d7fd2b74266461e4912776dfceb0d93d",
+    "test_validation_heal_race_native.py": "0a21e72b49b0475bfe70a01d674caedd69e033e5edde8f7a9c3bf852ac77c123",
     "test_validation_heal_schema.py": "5df440df29e7085d48590665129f87b0791f9fa8c7f64c8c0432000bc2002606",
     "test_validation_heal_unformatted.py": "58bc43f3f0905c8c4b7d0f8e656d25f0a17e197b5a2dfb66a88b6af9747883a7",
     "test_validation_ilm.py": "f4d361850f278a5be965f05ff8950d91347907be2253bfa31a1864ae5b2a730c",
@@ -1890,13 +1890,15 @@
     {
       "case_id": "heal.race-unversioned-overwrite",
       "implementation": "implemented",
-      "basis": "Source branches have execution paths and strict original oracles in the referenced controller/helpers. Contract tests cover those paths; this source review is not a claim that every live branch passed or that an unattributed failure is a product defect.",
+      "basis": "The public H1/H2 branches retain the per-key ACK order and physical-object checks. For the registered loopback candidate, the native branch requires the two existing ecstore races and the six-drive rollback test from the rustfs library. The consumer checks both library digests, the exact test invocations, logs, and candidate and workflow identities.",
       "references": [
         "scripts/validation_heal/race.py",
         "scripts/validation_heal/race_native_evidence.py",
         "scripts/validation_heal/race_io.py",
         "test_validation_heal_race.py",
-        "test_validation_heal_race_native.py"
+        "test_validation_heal_race_native.py",
+        "scripts/validation_heal/race_native.py",
+        "scripts/validation_heal/race_native_contracts.json"
       ],
       "source_variants": {
         "overwrite-vs-deep": [
@@ -1906,7 +1908,10 @@
           "scripts/validation_heal/race.py"
         ],
         "native-commit-cleanup": [
-          "scripts/validation_heal/race.py"
+          "scripts/validation_heal/race.py",
+          "scripts/validation_heal/race_native.py",
+          "scripts/validation_heal/race_native_contracts.json",
+          "scripts/validation_heal/race_native_evidence.py"
         ]
       },
       "gaps": [],

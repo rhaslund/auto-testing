@@ -105,7 +105,15 @@ MARKER_REFERENCE = {**VERSION_REFERENCE, 'candidateCommit': MARKER_CANDIDATE,
 COPY_CANDIDATE = '757b751482bb970bc321e92059690a7698554358'
 COPY_REFERENCE = {**MARKER_REFERENCE, 'candidateCommit': COPY_CANDIDATE,
     'nativeFence': 'exact-source streamed COPY, metadata and tag final-rename fences'}
+LOOPBACK_CANDIDATE = '6336a21da9760df52f0e85f0dd84b78f865b70eb'
+LOOPBACK_LABEL = 'loopback-overwrite-read-repair'
+LOOPBACK_REFERENCE = {**NATIVE_REFERENCE, 'candidateCommit': LOOPBACK_CANDIDATE,
+    'sourceFiles': {
+        'rustfs/src/admin/handlers/heal.rs': 'e9abcd971b33c70b5cdcf98fbdd7267db2c83ebcf87a5ff5b7f47ea08d487660',
+        'crates/heal/src/heal/channel.rs': '2cff5afcebd99995c2c57471ffedcbad70e0b77b2af1e5e853c4e3a2cae915d2'},
+    'nativeFence': 'committed overwrite cleanup, stale final rename and six-drive loopback overwrite rollback'}
 NATIVE_RUNTIME = {
+    LOOPBACK_CANDIDATE: {'reference': LOOPBACK_REFERENCE, 'cases': ('heal.race-unversioned-overwrite',)},
     NATIVE_CANDIDATE: {'reference': NATIVE_REFERENCE, 'cases': ('heal.race-unversioned-overwrite',)},
     VERSION_CANDIDATE: {'reference': VERSION_REFERENCE,
         'cases': ('heal.race-unversioned-overwrite', 'heal.race-versioned-put', 'heal.race-version-delete')},
@@ -146,7 +154,10 @@ def native_preflight(candidate, testing_commit, case_id, directory):
         return None
     require(bool(directory), 'race requires exact-source native proof before any fleet mutation')
     proof = verify_native(directory, candidate, testing_commit, case_id)
-    require(proof['requiredRegressionLabels'] == FULL_NATIVE_GROUPS[case_id]
+    labels = FULL_NATIVE_GROUPS[case_id]
+    if candidate['source_sha'] == LOOPBACK_CANDIDATE:
+        labels = [*labels, LOOPBACK_LABEL]
+    require(proof['requiredRegressionLabels'] == labels
             and proof['requiredNativeSubsetPassed'] is True and proof['wholeCasePassClaimed'] is False,
             'case-specific native commit group is incomplete')
     return proof
@@ -1080,7 +1091,7 @@ def main():
         save(args.evidence / 'independent-native-race-subset.json', native)
         results = [{'caseId': case_id, 'topology': topology, 'branch': branches[-1], 'verdict': 'PASS',
             'cleanup': 'PASS', 'candidateCommit': candidate['source_sha'], 'nativeFenceProved': True,
-            'nativeProof': native, 'nativePhysicalShapes': ['4/2', '16/4'],
+            'nativeProof': native, 'nativePhysicalShapes': ['4/2', '16/4', '6/3'] if LOOPBACK_LABEL in native['requiredRegressionLabels'] else ['4/2', '16/4'],
             'distributedFleetExecutionClaimed': False, 'fleetExecutionClaimed': False,
             'canonicalCasePassClaimed': False} for topology in ('H1', 'H2')]
     try:

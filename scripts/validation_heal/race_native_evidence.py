@@ -38,7 +38,7 @@ def verify(directory, candidate, helper_sha, case_id):
     tools = directory / 'native-tools'
     evidence = directory / 'native-evidence'
     suite.require(evidence.is_dir() and not evidence.is_symlink(), 'native result directory differs')
-    manifest, binary = suite.verify(tools)
+    manifest, binaries = suite.verify(tools)
     suite.require(manifest['candidateCommit'] == candidate['source_sha']
                   and manifest['driverCommit'] == api.get('head_sha')
                   and manifest['testingCommit'] == helper_sha
@@ -72,7 +72,7 @@ def verify(directory, candidate, helper_sha, case_id):
                       and type(row.get('exitCode')) is int and row['exitCode'] == 0
                       and row.get('runtimeEnvironment') == suite.RUNTIME_ENV
                       and isinstance(command, list) and len(command) == 5
-                      and isinstance(command[0], str) and Path(command[0]).name == binary.name
+                      and isinstance(command[0], str) and Path(command[0]).name == binaries[suite.package_for(spec)].name
                       and command[1:] == [spec['test'], '--exact', '--show-output', '--test-threads=1'],
                       'native result has no exact one-test passing invocation')
         log = evidence / (label + '.log')
@@ -87,6 +87,7 @@ def verify(directory, candidate, helper_sha, case_id):
     return {'caseId': case_id, 'candidateCommit': manifest['candidateCommit'],
         'candidatePackageSha256': candidate['package_sha256'], 'candidateSourceTree': manifest['candidateSourceTree'],
         'candidateCargoLockSha256': manifest['candidateCargoLockSha256'], 'binarySha256': manifest['binarySha256'],
+        **({'additionalBinaries': manifest['additionalBinaries']} if manifest.get('additionalBinaries') else {}),
         'runId': api['id'], 'runAttempt': api['run_attempt'], 'driverCommit': api['head_sha'],
         'testingCommit': helper_sha, 'selectedContractSha256': manifest['selectedContractSha256'],
         'requiredRegressionLabels': contract['cases'][case_id],

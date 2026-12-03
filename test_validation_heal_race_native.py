@@ -209,7 +209,7 @@ class RaceNativeTests(unittest.TestCase):
         manifest = {'schemaVersion': 1, 'candidateCommit': source, 'artifactKind': suite.KIND,
             'candidateSourceTree': contract['sourceTree'], 'candidateCargoLockSha256': contract['cargoLockSha256'],
             'sourceFiles': contract['sourceFiles'], 'regressions': contract['regressions'], 'cases': contract['cases'],
-            'buildEnvironment': suite.BUILD_ENV, 'buildCommand': suite.BUILD_COMMAND,
+            'buildEnvironment': suite.BUILD_ENV, 'buildCommand': suite.build_command(contract),
             'runtimeEnvironment': suite.RUNTIME_ENV, 'optimized': True, 'sourceUnmodified': True,
             'binaryName': suite.BINARY, 'binarySha256': suite.sha(binary),
             'collectorSha256': suite.sha(Path(suite.__file__)),
@@ -217,6 +217,10 @@ class RaceNativeTests(unittest.TestCase):
             'canonicalCasePassClaimed': False, 'fleetExecutionClaimed': False, 'testingCommit': HELPER,
             'driverCommit': 'c' * 40, 'registrySourceSha256': suite.sha(suite.CONTRACTS),
             'runId': '123', 'runAttempt': '2'}
+        if 'rustfs' in suite.packages_for(contract):
+            rpc_binary = tools / suite.LIBRARIES['rustfs'][1]
+            rpc_binary.write_bytes(b'distinct synthetic rustfs library test artifact')
+            manifest['additionalBinaries'] = {rpc_binary.name: suite.sha(rpc_binary)}
         self.write(tools / 'race-native.json', manifest)
         rows = []
         for label, spec in contract['regressions'].items():
@@ -227,7 +231,7 @@ class RaceNativeTests(unittest.TestCase):
             log.write_text(output)
             rows.append({'label': label, 'test': spec['test'], 'nativeRegressionPassed': True,
                 'exitCode': 0, 'runtimeEnvironment': suite.RUNTIME_ENV,
-                'command': ['/synthetic/' + suite.BINARY, spec['test'], '--exact', '--show-output', '--test-threads=1'],
+                'command': ['/synthetic/' + suite.LIBRARIES[suite.package_for(spec)][1], spec['test'], '--exact', '--show-output', '--test-threads=1'],
                 'milestones': spec['milestones'], 'originalLogSha256': suite.sha(log)})
         self.write(evidence / 'race-native-results.json', {'schemaVersion': 1, 'candidateCommit': source,
             'candidateSourceTree': manifest['candidateSourceTree'], 'binarySha256': manifest['binarySha256'],
@@ -240,6 +244,79 @@ class RaceNativeTests(unittest.TestCase):
     @staticmethod
     def write(path, value):
         path.write_text(json.dumps(value) + '\n')
+
+    def test_loopback_candidate_runs_three_exact_tests_in_their_two_libraries(self):
+        candidate = {**CANDIDATE, 'source_sha': race.LOOPBACK_CANDIDATE}
+        contract = suite.contract_for(race.LOOPBACK_CANDIDATE)
+        self.assertEqual(contract['cases'], {CASE: [*race.FULL_NATIVE_GROUPS[CASE], race.LOOPBACK_LABEL]})
+        self.assertEqual(suite.build_command(contract), ['cargo', 'test', '--locked', '--release', '-p', 'rustfs',
+                                                        '-p', 'rustfs-ecstore', '--lib', '--no-run', '--message-format=json'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root, source=race.LOOPBACK_CANDIDATE)
+            with patch.object(suite.subprocess, 'run', side_effect=AssertionError('admission must be read-only')):
+                proof = race.native_preflight(candidate, HELPER, CASE, root)
+            self.assertEqual(proof['requiredRegressionLabels'], contract['cases'][CASE])
+            self.assertFalse(proof['wholeCasePassClaimed'])
+            self.assertFalse(proof['fleetExecutionClaimed'])
+            for other in race.CASE_IDS[1:]:
+                with self.subTest(other=other), self.assertRaises(ValueError):
+                    race.native_preflight(candidate, HELPER, other, root)
+            tools = root / 'native-tools'
+            output_by_name = {(tools / suite.LIBRARIES[suite.package_for(spec)][1], spec['test']):
+                              (root / 'native-evidence' / (label + '.log')).read_text()
+                              for label, spec in contract['regressions'].items()}
+
+            def execute(args, **kwargs):
+                self.assertEqual(args[2:], ['--exact', '--show-output', '--test-threads=1'])
+                return subprocess.CompletedProcess(args, 0, output_by_name.pop((Path(args[0]), args[1])), '')
+
+            with patch.object(suite.subprocess, 'run', side_effect=execute):
+                suite.run(tools, root / 'run')
+            self.assertFalse(output_by_name)
+
+    def test_loopback_evidence_rejects_wrong_library_missing_receipt_and_source_substitution(self):
+        candidate = {**CANDIDATE, 'source_sha': race.LOOPBACK_CANDIDATE}
+        for mutation in ('wrong-library', 'missing-test', 'tamper-binary', 'remove-binary', 'wrong-source'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.fixture(root, source=SOURCE if mutation == 'wrong-source' else race.LOOPBACK_CANDIDATE)
+                summary = root / 'native-evidence/race-native-results.json'
+                value = json.loads(summary.read_text())
+                if mutation == 'wrong-library':
+                    row = next(row for row in value['results'] if row['label'] == race.LOOPBACK_LABEL)
+                    row['command'][0] = '/synthetic/' + suite.BINARY
+                    self.write(summary, value)
+                elif mutation == 'missing-test':
+                    value['results'] = [row for row in value['results'] if row['label'] != race.LOOPBACK_LABEL]
+                    self.write(summary, value)
+                elif mutation in ('tamper-binary', 'remove-binary'):
+                    binary = root / 'native-tools' / suite.LIBRARIES['rustfs'][1]
+                    if mutation == 'tamper-binary':
+                        binary.write_bytes(b'replaced')
+                    else:
+                        binary.unlink()
+                with self.assertRaises(ValueError):
+                    race.native_preflight(candidate, HELPER, CASE, root)
+
+    def test_cargo_selector_requires_one_library_test_in_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            messages = target / 'cargo.jsonl'
+            lib, binary = target / 'lib-test', target / 'bin-test'
+            lib.touch()
+            binary.touch()
+            artifact = {'reason': 'compiler-artifact', 'profile': {'test': True},
+                        'target': {'kind': ['lib'], 'name': 'rustfs'}, 'executable': str(lib)}
+            unrelated = {**artifact, 'target': {'kind': ['bin'], 'name': 'rustfs'}, 'executable': str(binary)}
+            for artifacts in ([unrelated, artifact], [unrelated], [artifact, artifact]):
+                with self.subTest(artifacts=artifacts):
+                    messages.write_text(''.join(json.dumps(row) + '\n' for row in artifacts))
+                    if artifacts == [unrelated, artifact]:
+                        self.assertEqual(suite.cargo_executable(messages, target, 'rustfs'), lib)
+                    else:
+                        with self.assertRaises(ValueError):
+                            suite.cargo_executable(messages, target, 'rustfs')
 
     def test_read_only_admission_selects_only_reviewed_subset_and_never_claims_case_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,6 +414,7 @@ class RaceNativeTests(unittest.TestCase):
 
     def test_supports_unknown_and_other_case_are_distinct_from_malformed_input(self):
         for commit, case, code in [(SOURCE, CASE, 0), (SOURCE, 'heal.race-version-delete', 2),
+                                  (race.LOOPBACK_CANDIDATE, CASE, 0), (race.LOOPBACK_CANDIDATE, 'heal.race-versioned-put', 2),
                                   ('e' * 40, CASE, 2), ('main', CASE, 1)]:
             with self.subTest(commit=commit, case=case):
                 result = subprocess.run([sys.executable, '-B', suite.__file__, 'supports', '--commit', commit,
