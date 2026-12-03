@@ -2636,6 +2636,10 @@ class PurePythonS3WireProbe:
             )
             if st_g != 200 or get_h.get("x-amz-checksum-crc32") != exp_crc:
                 return "FAIL", f"GET ChecksumMode=ENABLED failed (HTTP {st_g})"
+            for operation, response_headers in (("PUT", put_h), ("HEAD", head_h), ("GET", get_h)):
+                scope = response_headers.get("x-amz-checksum-type")
+                if scope != "FULL_OBJECT":
+                    return "FAIL", f"{operation} single-part checksum type {scope!r}, expected FULL_OBJECT"
             if sha256_hex(got) != sha256_hex(data):
                 return "FAIL", "special-char key SHA-256 mismatch"
             return "PASS", f"aws-chunked trailer CRC32={exp_crc} & special key verified"

@@ -504,6 +504,7 @@ class LocalS3CompatMockServer:
                     resp_h = {"ETag": etag}
                     if crc32_val:
                         resp_h["x-amz-checksum-crc32"] = crc32_val
+                        resp_h["x-amz-checksum-type"] = "FULL_OBJECT"
                     if sse_hdr:
                         resp_h["x-amz-server-side-encryption"] = sse_hdr
                     if sse_hdr == "aws:kms" and resolved_kid:
@@ -527,6 +528,7 @@ class LocalS3CompatMockServer:
                         and obj.crc32_b64
                     ):
                         resp_h["x-amz-checksum-crc32"] = obj.crc32_b64
+                        resp_h["x-amz-checksum-type"] = "FULL_OBJECT"
                     if obj.sse:
                         resp_h["x-amz-server-side-encryption"] = obj.sse
                     if obj.sse == "aws:kms" and obj.kms_key_id:
