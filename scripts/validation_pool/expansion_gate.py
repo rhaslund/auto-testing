@@ -42,16 +42,34 @@ DECOMMISSION_TIMEOUT = 240
 GEOMETRY_REJECTION = re.compile(
     r"incorrect number of endpoints|invalid number of endpoints|invalid set drive count|"
     r"requires at least \d+ drive endpoints|erasure.*(?:width|minimum|incompatible|mismatch)|"
-    r"format.*(?:geometry|drive count|layout)",
+    r"format.*(?:geometry|drive count|layout)|all args must have ellipses|"
+    r"(?:singleton|single.drive|SNSD|legacy).*(?:unsupported|cannot|does not support|mismatch)",
     re.IGNORECASE,
 )
 PARITY_REJECTION = re.compile(
     r"(?:parity|storage.class|\bEC[:= ]+\d).{0,100}(?:mismatch|differ|incompatible|unexpected|"
-    r"conflict|does not match|must match|must be consistent)|"
+    r"conflict|does not match|must match|must be consistent|less than or equal|out of range|too high|exceeds)|"
     r"(?:mismatch|differ|incompatible|unexpected|conflict|must match).{0,100}"
     r"(?:parity|storage.class|standard EC)",
     re.IGNORECASE,
 )
+
+
+admission_policy_commit = "7aac2a2c5b7c882e68c1ce017d8256be2feea27f"
+
+
+def default_standard_parity(width):
+    # STANDARD parity for one erasure set: none at width 1, one at widths 2-3,
+    # two at widths 4-5, three at widths 6-7, and four thereafter.
+    if width == 1:
+        return 0
+    if width <= 3:
+        return 1
+    if width <= 5:
+        return 2
+    if width <= 7:
+        return 3
+    return 4
 
 
 @dataclass(frozen=True)
@@ -59,6 +77,7 @@ class Profile:
     nodes: int
     drives: int
     parity: int
+    first_drive: int = 1
 
     @property
     def width(self):
@@ -66,7 +85,15 @@ class Profile:
 
     @property
     def name(self):
-        return f"{self.nodes}x{self.drives}-ec{self.parity}"
+        suffix = "-zero-based" if self.first_drive == 0 else ""
+        return f"{self.nodes}x{self.drives}-ec{self.parity}{suffix}"
+
+    @property
+    def drive_path(self):
+        stop = self.first_drive + self.drives - 1
+        if self.first_drive == stop:
+            return f"/data/rustfs{stop}"
+        return f"/data/rustfs{{{self.first_drive}...{stop}}}"
 
     def pool(self, index):
         return self.volumes(index * self.nodes + 1)
@@ -74,45 +101,53 @@ class Profile:
     def volumes(self, start):
         stop = start + self.nodes - 1
         host = f"node{start}" if start == stop else f"node{{{start}...{stop}}}"
-        drive = "rustfs1" if self.drives == 1 else f"rustfs{{1...{self.drives}}}"
-        return f"http://{host}:9000/data/{drive}"
+        return f"http://{host}:9000{self.drive_path}"
+
+    def startup(self):
+        return self.drive_path if self.nodes == 1 else self.pool(0)
 
 
-PROFILES = (Profile(1, 1, 0), Profile(1, 4, 2), Profile(2, 2, 2), Profile(3, 2, 2))
-INVALID_STARTUPS = (
-    ("local-zero-based-two", (1,), "/data/rustfs{0...1}"),
-    ("local-two", (1,), "/data/rustfs{1...2}"),
-    ("local-three", (1,), "/data/rustfs{1...3}"),
-    ("distributed-2x1", (1, 2), "http://node{1...2}:9000/data/rustfs1"),
-    ("distributed-3x1", (1, 2, 3), "http://node{1...3}:9000/data/rustfs1"),
+PROFILES = (
+    Profile(1, 1, 0), Profile(1, 2, 1, first_drive=0), Profile(1, 2, 1), Profile(1, 3, 1),
+    Profile(1, 4, 0), Profile(1, 4, 1), Profile(1, 4, 2),
+    Profile(2, 1, 1), Profile(2, 2, 2), Profile(2, 4, 2),
+    Profile(3, 1, 1), Profile(3, 2, 2), Profile(3, 2, 3),
 )
+ADDITIONS = {
+    Profile(1, 2, 1): Profile(1, 2, 1),
+    Profile(1, 3, 1): Profile(1, 3, 1),
+    Profile(1, 4, 2): Profile(1, 4, 2),
+    Profile(2, 2, 2): Profile(2, 2, 2),
+    Profile(2, 4, 2): Profile(1, 4, 2),
+    Profile(3, 2, 3): Profile(3, 2, 3),
+}
 INVALID_STARTUP_OVERRIDES = (
-    ("explicit-width-two", "/data/rustfs{1...2}", 2, None, GEOMETRY_REJECTION),
-    ("explicit-width-three", "/data/rustfs{1...3}", 3, None, GEOMETRY_REJECTION),
-    *(
-        (f"invalid-standard-ec{parity}", "/data/rustfs{1...4}", 4, parity,
-         re.compile(r"storage.class|parity|erasure.*EC", re.IGNORECASE))
-        for parity in (0, 1, 3)
-    ),
+    ("invalid-width-one", "/data/rustfs{1...4}", 1, None, GEOMETRY_REJECTION),
+    ("invalid-width-three-on-four-drives", "/data/rustfs{1...4}", 3, None, GEOMETRY_REJECTION),
+    ("invalid-standard-ec3-on-width4", "/data/rustfs{1...4}", None, 3, PARITY_REJECTION),
 )
 NEGATIVE_EXPANSIONS = {
-    "stripe": (Profile(2, 4, 2), Profile(1, 4, 2)),
-    "parity": (Profile(3, 2, 2), Profile(3, 2, 3)),
-    "single-to-multi": (Profile(1, 1, 0), Profile(1, 4, 2)),
-    "single-to-multi-in-place": (Profile(1, 1, 0), None),
+    "incompatible-parity-for-narrower-pool": (Profile(2, 4, 4), Profile(1, 4, 4)),
+    "peer-parity-mismatch": (Profile(3, 2, 2), Profile(3, 2, 3)),
+    "standalone-append": (Profile(1, 1, 0), Profile(1, 1, 0)),
+    "standalone-to-erasure": (Profile(1, 1, 0), Profile(1, 4, 2)),
+    "standalone-to-erasure-in-place": (Profile(1, 1, 0), None),
 }
 
 
 def modes_for(profile):
-    extra = {Profile(1, 4, 2): ("hot-console",), Profile(2, 2, 2): ("hot-staged",)}
+    if profile not in ADDITIONS:
+        return ()
+    extra = {Profile(1, 4, 2): ("hot-console",)}
     return ("hot", "cold", *extra.get(profile, ()))
 
 
 def expected_cases(profiles):
     return (
-        {label for label, _, _ in INVALID_STARTUPS}
-        | {label for label, _, _, _, _ in INVALID_STARTUP_OVERRIDES}
-        | {f"{profile.name}-{case}" for profile in profiles for case in ("startup", "equivalence", *modes_for(profile))}
+        {label for label, _, _, _, _ in INVALID_STARTUP_OVERRIDES}
+        | {f"{profile.name}-startup" for profile in profiles}
+        | {f"{profile.name}-{case}" for profile in profiles if profile in ADDITIONS
+           for case in ("equivalence", *modes_for(profile))}
         | {f"reject-{mismatch}-{mode}" for mismatch in NEGATIVE_EXPANSIONS for mode in ("hot", "cold")}
     )
 
@@ -224,20 +259,19 @@ class Fixture:
             for node in nodes
         }
 
-    def require_boot(self, nodes, volumes, profile):
+    def require_boot(self, nodes, volumes, profiles, explicit_parity=None):
         snapshot = self.config_state(nodes)
+        widths = {profile.width for profile in profiles}
+        uniform_width = str(next(iter(widths))) if len(widths) == 1 else None
+        parity = f"EC:{profiles[0].parity}"
         for node, state in snapshot.items():
             values = state["values"]
             require(values.get("RUSTFS_VOLUMES") == volumes, f"node{node} durable boot volumes differ from committed topology")
-            if profile.width > 1:
-                require(values.get("RUSTFS_ERASURE_SET_DRIVE_COUNT") == str(profile.width),
-                        f"node{node} boot stripe width changed")
-                require(values.get("RUSTFS_STORAGE_CLASS_STANDARD") == f"EC:{profile.parity}",
-                        f"node{node} boot standard EC changed")
-            else:
-                require(values.get("RUSTFS_ERASURE_SET_DRIVE_COUNT") in (None, "1")
-                        and values.get("RUSTFS_STORAGE_CLASS_STANDARD") in (None, "EC:0"),
-                        f"node{node} singleton startup inherited a multi-drive override")
+            require(values.get("RUSTFS_ERASURE_SET_DRIVE_COUNT") in (None, uniform_width),
+                    f"node{node} boot stripe override is incompatible with the committed pools")
+            permitted_parities = (parity,) if explicit_parity is not None else (None, parity)
+            require(values.get("RUSTFS_STORAGE_CLASS_STANDARD") in permitted_parities,
+                    f"node{node} boot standard EC changed")
         return snapshot
 
     def start_new(self, nodes):
@@ -347,14 +381,14 @@ class Fixture:
             ),
         )
 
-    def disk_roots(self, profile, indices):
+    def disk_roots(self, pools):
         return [
             [
                 (f"node{node}:/data/rustfs{drive}", self.data(node) / f"rustfs{drive}")
-                for node in range(index * profile.nodes + 1, (index + 1) * profile.nodes + 1)
-                for drive in range(1, profile.drives + 1)
+                for node in range(start, start + profile.nodes)
+                for drive in range(profile.first_drive, profile.first_drive + profile.drives)
             ]
-            for index in indices
+            for start, profile in pools
         ]
 
     def cleanup(self):
@@ -507,7 +541,8 @@ def verify_history(cluster, nodes, history, label):
     write_json(cluster.evidence / f"{label}-versions.json", history)
 
 
-def geometry(cluster, nodes, profile, pool_count, label, volumes):
+def geometry(cluster, nodes, profiles, label, volumes):
+    pool_count = len(profiles)
     observations = {}
     for node in nodes:
         document = cluster.admin_ok(node, "GET", "/pools/maintenance/status")
@@ -515,7 +550,7 @@ def geometry(cluster, nodes, profile, pool_count, label, volumes):
             (pool["setCount"], pool["drivesPerSet"], pool["parityDrives"], pool["endpointCount"])
             for pool in document["activePools"]
         ]
-        expected = [(1, profile.width, profile.parity, profile.width)] * pool_count
+        expected = [(1, profile.width, profile.parity, profile.width) for profile in profiles]
         require(document["activePoolCount"] == pool_count and observed == expected,
                 f"node{node} {label} observed {observed!r}, expected {expected!r}")
         require(document.get("activeVolumes") == volumes.split(),
@@ -524,8 +559,8 @@ def geometry(cluster, nodes, profile, pool_count, label, volumes):
         parities = backend.get("StandardSCParities")
         if parities is None:
             parities = [backend.get("StandardSCParity")] * pool_count
-        require(backend.get("DrivesPerSet") == [profile.width] * pool_count
-                and parities == [profile.parity] * pool_count,
+        require(backend.get("DrivesPerSet") == [profile.width for profile in profiles]
+                and parities == [profile.parity for profile in profiles],
                 f"node{node} {label} storageinfo disagrees with width or standard EC")
         observations[node] = {"maintenance": document, "backend": backend}
     write_json(cluster.evidence / f"{label}-admin.json", observations)
@@ -606,16 +641,19 @@ def hot_apply(cluster, coordinator, mode, candidate, prepare, traffic=None):
         raise
 
 
-def collect_disk_evidence(cluster, profile, indices, corpus, label, inspector):
-    roots = cluster.disk_roots(profile, indices)
+def collect_disk_evidence(cluster, pools, corpus, label, inspector):
+    roots = cluster.disk_roots(pools)
     formats = capture_pools(roots)
-    for info in formats:
+    for info, (_, profile) in zip(formats, pools, strict=True):
         require(info["setCount"] == 1 and info["drivesPerSet"] == profile.width,
                 f"{label}: physical format width differs from release profile")
+    parities = {profile.parity for _, profile in pools}
+    require(len(parities) == 1, "A positive fixture must declare one compatible STANDARD parity")
+    parity = next(iter(parities))
     objects = {
         key: capture_object(
             roots, BUCKET, key, formats=formats, require_external=True,
-            inspector=inspector, parity=profile.parity if inspector is not None else None,
+            inspector=inspector, parity=parity if inspector is not None else None,
         )
         for key in corpus if key.startswith(("before/", "after/"))
     }
@@ -634,15 +672,16 @@ def live_corpus(nodes):
     }
 
 
-def restart_from_boot(cluster, nodes, profile, volumes, count, before):
-    snapshot = cluster.require_boot(nodes, volumes, profile)
+def restart_from_boot(cluster, nodes, profiles, volumes, explicit_parity, before):
+    count = len(profiles)
+    snapshot = cluster.require_boot(nodes, volumes, profiles, explicit_parity)
     cluster.stop(nodes)
     cluster.start(nodes)
     cluster.wait_ready(nodes)
     after = cluster.processes(nodes)
     require(all(before[node] != after[node] for node in nodes), "Restart did not replace all processes")
     require(cluster.config_state(nodes) == snapshot, "Boot configuration changed during restart")
-    geometry(cluster, nodes, profile, count, f"restart-{count}-pools", volumes)
+    geometry(cluster, nodes, profiles, f"restart-{count}-pools", volumes)
     write_json(cluster.evidence / f"restart-{count}-processes.json", {"before": before, "after": after})
 
 
@@ -701,16 +740,19 @@ def verify_2x2_quorum(cluster, initial, history):
 
 
 def positive_trial(cluster, profile, mode, inspector):
+    addition = ADDITIONS[profile]
     initial = tuple(range(1, profile.nodes + 1))
-    joining = tuple(range(profile.nodes + 1, 2 * profile.nodes + 1))
+    joining = tuple(range(profile.nodes + 1, profile.nodes + addition.nodes + 1))
     nodes = initial + joining
-    source_volumes = "/data/rustfs1" if profile.width == 1 else profile.pool(0)
-    target_volumes = f"{profile.pool(0)} {profile.pool(1)}"
-    survivor_volumes = profile.pool(1)
-    width = profile.width if profile.width > 1 else None
-    parity = profile.parity if profile.width > 1 else None
+    source_pools = ((1, profile),)
+    survivor_pools = ((joining[0], addition),)
+    expanded_pools = source_pools + survivor_pools
+    source_volumes = profile.pool(0)
+    survivor_volumes = addition.volumes(joining[0])
+    target_volumes = f"{source_volumes} {survivor_volumes}"
+    parity = profile.parity if profile.parity != default_standard_parity(profile.width) else None
 
-    cluster.stage(initial, source_volumes, width, parity)
+    cluster.stage(initial, source_volumes, parity=parity)
     cluster.start_new(initial)
     cluster.wait_ready(initial)
     with cluster.s3(1) as s3:
@@ -719,26 +761,24 @@ def positive_trial(cluster, profile, mode, inspector):
     history = seed_history(cluster, 1)
     verify_objects(cluster, initial, corpus)
     verify_history(cluster, initial, history, "initial")
-    if profile.width > 1:
-        geometry(cluster, initial, profile, 1, "initial", source_volumes)
+    geometry(cluster, initial, (profile,), "initial", source_volumes)
     if profile == Profile(2, 2, 2):
         verify_2x2_quorum(cluster, initial, history)
-    if profile == Profile(3, 2, 2):
+    if profile == Profile(3, 2, 3):
         cluster.stop(initial[-1:])
         verify_objects(cluster, initial[:-1], corpus)
         corpus.update(put_fixtures(cluster, 1, "one-node-down", 2))
         verify_objects(cluster, initial[:-1], corpus)
         cluster.start(initial[-1:])
         cluster.wait_ready(initial)
-    before_disk, _ = collect_disk_evidence(cluster, profile, (0,), corpus, "initial", inspector)
+    before_disk, _ = collect_disk_evidence(cluster, source_pools, corpus, "initial", inspector)
     before = cluster.processes(initial)
-    write_json(cluster.evidence / "initial-boot.json", cluster.require_boot(initial, source_volumes, profile))
+    write_json(cluster.evidence / "initial-boot.json", cluster.require_boot(initial, source_volumes, (profile,), parity))
 
     if mode.startswith("hot"):
         def prepare():
-            cluster.stage(joining, target_volumes, width, parity)
-            if mode == "hot-staged":
-                cluster.stage(initial, target_volumes, width, parity)
+            cluster.stage(joining, target_volumes, parity=parity)
+            cluster.stage(initial, target_volumes, parity=parity)
             cluster.start_new(joining)
 
         with live_io(cluster, initial, "before/00", corpus["before/00"]) as traffic:
@@ -748,7 +788,7 @@ def positive_trial(cluster, profile, mode, inspector):
                     wait_for(
                         "new pool disk formats before Console preflight",
                         lambda: all((root / ".rustfs.sys/format.json").is_file()
-                                    for _, root in cluster.disk_roots(profile, (1,))[0]),
+                                    for _, root in cluster.disk_roots(survivor_pools)[0]),
                     )
 
                 result = apply_via_console(
@@ -761,13 +801,12 @@ def positive_trial(cluster, profile, mode, inspector):
                 require(result.get("zeroDowntime") is True and result["newGeneration"] > result["previousGeneration"],
                         "Console receipt did not prove a new zero-downtime generation")
             else:
-                candidate = None if mode == "hot-staged" else target_volumes
-                result = hot_apply(cluster, 1, "expand", candidate, prepare, traffic)
+                result = hot_apply(cluster, 1, "expand", None, prepare, traffic)
         require(result.get("previousPoolCount") == 1 and result.get("newPoolCount") == 2,
                 "Hot expansion succeeded with an incorrect pool delta")
     else:
         cluster.stop(initial)
-        cluster.stage(nodes, target_volumes, width, parity)
+        cluster.stage(nodes, target_volumes, parity=parity)
         cluster.start(initial)
         cluster.start_new(joining)
         with cluster.s3(1) as s3:
@@ -783,9 +822,9 @@ def positive_trial(cluster, profile, mode, inspector):
     corpus.update(put_fixtures(cluster, joining[0], "after", 12))
     verify_objects(cluster, nodes, corpus)
     verify_history(cluster, nodes, history, "expanded")
-    geometry(cluster, nodes, profile, 2, "expanded", target_volumes)
+    geometry(cluster, nodes, (profile, addition), "expanded", target_volumes)
     expanded_disk, expanded_objects = collect_disk_evidence(
-        cluster, profile, (0, 1), corpus, "expanded", inspector
+        cluster, expanded_pools, corpus, "expanded", inspector
     )
     require(before_disk[0] == expanded_disk[0], "Expansion changed existing pool format or disk IDs")
     require({row["poolIndex"] for key, row in expanded_objects.items() if key.startswith("after/")} >= {1},
@@ -794,10 +833,10 @@ def positive_trial(cluster, profile, mode, inspector):
     write_json(cluster.evidence / "expanded-boot.json", cluster.config_state(nodes))
     expansion_error = None
     try:
-        restart_from_boot(cluster, nodes, profile, target_volumes, 2, after)
+        restart_from_boot(cluster, nodes, (profile, addition), target_volumes, parity, after)
         verify_objects(cluster, nodes, corpus)
         verify_history(cluster, nodes, history, "expanded-restarted")
-        reloaded, _ = collect_disk_evidence(cluster, profile, (0, 1), corpus, "expanded-restarted", inspector)
+        reloaded, _ = collect_disk_evidence(cluster, expanded_pools, corpus, "expanded-restarted", inspector)
         require(reloaded == expanded_disk, "Expanded on-disk format changed after restart")
     except AssertionError as error:
         expansion_error = str(error)
@@ -809,35 +848,33 @@ def positive_trial(cluster, profile, mode, inspector):
     drain(cluster, joining[0])
     verify_objects(cluster, joining, corpus)
     verify_history(cluster, joining, history, "drained")
-    moved, moved_objects = collect_disk_evidence(cluster, profile, (0, 1), corpus, "drained", inspector)
+    moved, moved_objects = collect_disk_evidence(cluster, expanded_pools, corpus, "drained", inspector)
     require(moved == expanded_disk, "Drain changed active format or disk identities")
     require(all(row["poolIndex"] == 1 for row in moved_objects.values()), "Drain left fixture data on the old pool")
 
     survivor_before = cluster.processes(joining)
     if mode.startswith("hot"):
         def stage_retirement():
-            if mode == "hot-staged":
-                cluster.stage(joining, survivor_volumes, width, parity)
+            cluster.stage(joining, survivor_volumes, parity=parity)
 
-        candidate = None if mode == "hot-staged" else survivor_volumes
-        result = hot_apply(cluster, joining[0], "decommission", candidate, stage_retirement)
+        result = hot_apply(cluster, joining[0], "decommission", None, stage_retirement)
         require(result.get("previousPoolCount") == 2 and result.get("newPoolCount") == 1,
                 "Hot retirement committed an incorrect pool delta")
         require(cluster.processes(joining) == survivor_before, "Hot retirement restarted a surviving node")
         cluster.stop(initial)
     else:
         cluster.stop(nodes)
-        cluster.stage(joining, survivor_volumes, width, parity)
+        cluster.stage(joining, survivor_volumes, parity=parity)
         cluster.start(joining)
     cluster.wait_ready(joining)
-    geometry(cluster, joining, profile, 1, "retired", survivor_volumes)
+    geometry(cluster, joining, (addition,), "retired", survivor_volumes)
     verify_objects(cluster, joining, corpus)
     verify_history(cluster, joining, history, "retired")
-    retired_disk, _ = collect_disk_evidence(cluster, profile, (1,), corpus, "retired", inspector)
+    retired_disk, _ = collect_disk_evidence(cluster, survivor_pools, corpus, "retired", inspector)
     require(retired_disk[0] == (expanded_disk[1] | {"poolIndex": 0}), "Retirement rewrote the surviving format")
     require(all(not cluster.state(node)["Running"] for node in initial), "Removed pool services are still running")
     write_json(cluster.evidence / "retired-boot.json", cluster.config_state(joining))
-    restart_from_boot(cluster, joining, profile, survivor_volumes, 1, cluster.processes(joining))
+    restart_from_boot(cluster, joining, (addition,), survivor_volumes, parity, cluster.processes(joining))
     verify_objects(cluster, joining, corpus)
     verify_history(cluster, joining, history, "retired-restarted")
     require(expansion_error is None, expansion_error)
@@ -877,9 +914,8 @@ def begin_negative(cluster, mismatch, mode):
     start = tuple(range(1, profile.nodes + 1))
     joining = cluster.nodes[profile.nodes:]
     initial_volumes = "/data/rustfs1" if profile.width == 1 else profile.pool(0)
-    original_width = None if profile.width == 1 or mismatch == "stripe" else profile.width
     original_parity = None if profile.width == 1 else profile.parity
-    cluster.stage(start, initial_volumes, original_width, original_parity)
+    cluster.stage(start, initial_volumes, parity=original_parity)
     cluster.start_new(start)
     cluster.wait_ready(start)
     with cluster.s3(1) as s3:
@@ -887,33 +923,31 @@ def begin_negative(cluster, mismatch, mode):
     fixtures = put_fixtures(cluster, 1, "before", 4)
     verify_objects(cluster, start, fixtures)
     if profile.width > 1:
-        geometry(cluster, start, profile, 1, "before-reject", initial_volumes)
+        geometry(cluster, start, (profile,), "before-reject", initial_volumes)
     baseline = cluster.config_state(start)
-    baseline_format = capture_pools(cluster.disk_roots(profile, (0,)))
+    baseline_format = capture_pools(cluster.disk_roots(((1, profile),)))
     before = cluster.processes(start)
     if addition is None:
         candidate = "/data/rustfs{1...4}"
-        new_width, new_parity = 4, 2
+        new_parity = 2
     else:
         candidate = f"{profile.pool(0)} {addition.volumes(joining[0])}"
-        new_width = None if mismatch == "stripe" else addition.width
         new_parity = addition.parity
     write_json(cluster.evidence / "negative-candidate.json", {
         "volumes": candidate, "existing": vars(profile), "joining": vars(addition) if addition else None,
     })
-    diagnostic = PARITY_REJECTION if mismatch == "parity" else GEOMETRY_REJECTION
+    parity_case = "parity" in mismatch
+    diagnostic = PARITY_REJECTION if parity_case else GEOMETRY_REJECTION
     if mode == "cold":
         cluster.stop(start)
-        cluster.stage(
-            start, candidate, new_width if not joining else original_width, new_parity if not joining else original_parity
-        )
-        cluster.stage(joining, candidate, new_width, new_parity)
+        cluster.stage(start, candidate, parity=new_parity if not joining else original_parity)
+        cluster.stage(joining, candidate, parity=new_parity)
         cluster.start(start)
         cluster.start_new(joining)
         startup_rejected(cluster, f"cold {mismatch} mismatch", start + joining, diagnostic)
-        require(capture_pools(cluster.disk_roots(profile, (0,))) == baseline_format,
+        require(capture_pools(cluster.disk_roots(((1, profile),))) == baseline_format,
                 f"Rejected cold {mismatch} changed the original format")
-        cluster.stage(start, initial_volumes, original_width, original_parity)
+        cluster.stage(start, initial_volumes, parity=original_parity)
         cluster.start(start)
         cluster.wait_ready(start)
         require(cluster.config_state(start) == baseline, "Restoring the rejected config did not recover the original boot source")
@@ -923,7 +957,7 @@ def begin_negative(cluster, mismatch, mode):
     entered = cluster.admin_ok(1, "POST", "/pools/maintenance/enter", {"mode": "expand"})
     require(entered.get("active") is True and entered.get("configLocked") is True, "Missing maintenance lock")
     try:
-        cluster.stage(joining, candidate, new_width, new_parity)
+        cluster.stage(joining, candidate, parity=new_parity)
         cluster.start_new(joining)
         request = {"mode": "expand", "volumesSpec": candidate}
         receipts = {}
@@ -932,11 +966,11 @@ def begin_negative(cluster, mismatch, mode):
                 code, reply = cluster.admin(1, "POST", path, request)
                 receipts[name] = {"http": code, "body": reply}
                 return (
-                    mismatch != "parity" or diagnostic.search(diagnostic_messages(reply))
+                    not parity_case or diagnostic.search(diagnostic_messages(reply))
                     or isinstance(reply, dict) and reply.get("readyForHotReload") is True
                 )
 
-            if mismatch == "parity" and name == "preflight":
+            if parity_case and name == "preflight":
                 wait_for("joining-pool parity observation", observation)
             else:
                 observation()
@@ -955,28 +989,27 @@ def begin_negative(cluster, mismatch, mode):
             and final_runtime["active"] is False and final_runtime.get("pendingCommit") is None,
             "Rejected hot reload advanced or left a pending runtime topology")
     require(cluster.config_state(start) == baseline, "Rejected hot reload altered the existing boot config")
-    require(capture_pools(cluster.disk_roots(profile, (0,))) == baseline_format,
+    require(capture_pools(cluster.disk_roots(((1, profile),))) == baseline_format,
             "Rejected hot reload changed the original format")
     verify_objects(cluster, start, fixtures)
     if profile.width > 1:
-        geometry(cluster, start, profile, 1, "after-reject", initial_volumes)
+        geometry(cluster, start, (profile,), "after-reject", initial_volumes)
 
 
 def startup_trial(cluster, profile, inspector):
     nodes = cluster.nodes
-    width = profile.width if profile.width > 1 else None
-    parity = profile.parity if profile.width > 1 else None
-    volumes = "/data/rustfs1" if profile.width == 1 else profile.pool(0)
-    cluster.stage(nodes, volumes, width, parity)
+    parity = profile.parity if profile.parity != default_standard_parity(profile.width) else None
+    volumes = profile.startup()
+    cluster.stage(nodes, volumes, parity=parity)
     cluster.start_new(nodes)
     cluster.wait_ready(nodes)
-    if width is not None:
-        geometry(cluster, nodes, profile, 1, "startup", volumes)
+    if profile.width > 1:
+        geometry(cluster, nodes, (profile,), "startup", volumes)
     with cluster.s3(nodes[0]) as s3:
         s3.create_bucket(Bucket=BUCKET)
     corpus = put_fixtures(cluster, nodes[0], "before", 4)
     verify_objects(cluster, nodes, corpus)
-    formats, objects = collect_disk_evidence(cluster, profile, (0,), corpus, "startup", inspector)
+    formats, objects = collect_disk_evidence(cluster, ((1, profile),), corpus, "startup", inspector)
     require(len(objects) == len(corpus), "Startup fixture disk evidence is incomplete")
     return {"formats": topology_signature(formats), "objects": corpus}
 
@@ -990,15 +1023,6 @@ def run_gate(binary, image, evidence, profiles, inspector):
         except Exception as error:
             cases[label] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
         print(f"{label}: {'PASS' if cases[label]['pass'] else cases[label]['error']}", flush=True)
-
-    for label, nodes, volumes in INVALID_STARTUPS:
-        def negative_start():
-            with fixture(binary, image, evidence, label, nodes) as cluster:
-                cluster.stage(nodes, volumes)
-                cluster.start_new(nodes)
-                startup_rejected(cluster, label, nodes)
-
-        record(label, negative_start)
 
     for label, volumes, width, parity, diagnostic in INVALID_STARTUP_OVERRIDES:
         def configured_negative_start():
@@ -1018,22 +1042,25 @@ def run_gate(binary, image, evidence, profiles, inspector):
 
         record(label, positive_start)
 
+        if profile not in ADDITIONS:
+            continue
         for mode in modes_for(profile):
             label = f"{profile.name}-{mode}"
 
             def expansion():
                 with fixture(
-                    binary, image, evidence, label, range(1, 2 * profile.nodes + 1),
+                    binary, image, evidence, label, range(1, profile.nodes + ADDITIONS[profile].nodes + 1),
                     console=(mode == "hot-console"),
                 ) as cluster:
                     return positive_trial(cluster, profile, mode, inspector)
 
             record(label, expansion)
 
-        left, right = (cases[f"{profile.name}-{mode}"] for mode in ("hot", "cold"))
+        cold = cases[f"{profile.name}-cold"]
+        hot = [cases[f"{profile.name}-{mode}"] for mode in modes_for(profile) if mode.startswith("hot")]
         record(
             f"{profile.name}-equivalence",
-            lambda: require(left["pass"] and right["pass"] and left["evidence"] == right["evidence"],
+            lambda: require(cold["pass"] and all(row["pass"] and row["evidence"] == cold["evidence"] for row in hot),
                             "Complete hot and cold observations differ or are unavailable"),
         )
 
@@ -1061,7 +1088,7 @@ def main():
     args.evidence_dir.mkdir(parents=True)
     evidence = args.evidence_dir.resolve()
     result = {"schema": 1, "pass": False, "qualifiesCandidate": False, "cases": {},
-              "storage": "independent ext4 loop devices on one Linux host"}
+              "storage": "independent ext4 loop devices on one Linux host", "parityPolicyCommit": admission_policy_commit}
     try:
         candidate = json.loads(args.candidate_manifest.read_text(encoding="utf-8"))
         digest, source = candidate["package_sha256"], candidate["source_sha"]

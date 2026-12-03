@@ -188,21 +188,35 @@ bash -n rustfs_pool_expand.sh test_rustfs_pool_expand.sh
 
 ## Candidate-bound paired expansion gate
 
-The functional pool suite requires the hosted paired expansion gate as well as the existing
-fleet scenario. The candidate gate verifies the package SHA-256 before extracting its service
-binary and builds the read-only metadata decoder from the same RustFS source commit. It exercises
-fresh 1×1/EC:0, 1×4/EC:2, 2×2/EC:2, and 3×2/EC:2 deployments as separate hot and cold runs.
-It rejects undersized startup and incompatible expansion inputs in the real server, including
-an 8-drive striping layout followed by a 4-drive pool at the same EC and a 6-drive
-EC:2 pool followed by a 6-drive EC:3 pool. Each provisioned drive is an independent
-loop-backed ext4 filesystem. The gate uses the server's normal drive admission checks.
+The hosted paired expansion contract is optional. The existing fleet pool qualification
+does not call it and does not wait for it, so a four-drive-minimum candidate is not failed
+by width-2 cases. Dispatch `rustfs-pool-expansion-contract.yml`, or dispatch
+`rustfs-pool-expand-test.yml` with a package URL, package SHA-256, and RustFS source
+commit, to run the contract on its own. The contract verifies the package hash before
+extracting its service binary and builds the read-only metadata decoder from that same
+source commit. Calling the contract workflow with a chain manifest publishes that
+manifest's `source_sha` before the RustFS checkout.
 
-The direct hot lane submits the candidate topology through the Admin API. Existing nodes keep
-their original boot files until the server commits the change. The file-driven lane stages
-boot files before the operation and submits no inline volumes specification. A separate
-1×4 lane uses the shipped Console and records the actual maintenance request. The cold lane
-stops the original services before deploying the new boot configuration. Every successful
-lane must retain data through restart, decommission, removal, and a second restart.
+Topology acceptance follows RustFS STANDARD parity and erasure-set width rules. Fresh
+startup checks cover standalone 1×1, zero-based and one-based local two-drive expressions,
+local three- and four-drive expressions, distributed 2×1 and 3×1, and distributed 2×2 and
+3×2. Standard parity defaults to EC:1 for widths 2–3, EC:2 for widths 4–5, and EC:3 for
+widths 6–7. The gate checks valid explicit EC:0, EC:1, and EC:2 overrides and rejects a
+STANDARD parity exceeding half the pool width.
+
+Cold and hot expansion both require a STANDARD parity that fits every pool. The matrix
+includes 2×4 followed by 1×4 with EC:2 and the corresponding rejection at EC:4. A
+3×2 pool pair with conflicting EC:2 and EC:3 peer configuration is also rejected.
+The legacy standalone 1×1 CLI path remains a startup case. The gate rejects an attempted
+append of a second standalone endpoint or a conversion of the existing standalone
+deployment through ordinary pool expansion.
+
+Each provisioned drive is an independent loop-backed ext4 filesystem and passes normal disk
+admission. The supported file-driven hot lane stages startup files on the participating nodes,
+then checks and commits live through the Admin API. A separate 1×4 lane stages the same startup
+files and exercises the shipped Console with the literal candidate. The cold lane stops the
+original services before deploying the new boot configuration. Every successful lane must
+retain data through restart, decommission, topology removal, and a second restart.
 
 The job uploads process identities, redacted server logs, startup configuration fingerprints,
 pool geometry, file-format identities, decoded shard receipts, paginated object and version

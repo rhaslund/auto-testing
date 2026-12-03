@@ -13,35 +13,68 @@ from scripts.validation_pool import expansion_gate as gate
 class ExpansionGateTests(unittest.TestCase):
     def test_required_matrix_blocks_incomplete_and_placeholder_evidence(self):
         expected = gate.expected_cases(gate.PROFILES)
-        self.assertEqual(len(expected), 36)
+        self.assertEqual(len(expected), 45)
         minimum = {
-            "local-zero-based-two", "local-two", "distributed-2x1", "distributed-3x1",
-            "1x1-ec0-startup", "1x4-ec2-hot-console", "2x2-ec2-hot-staged",
-            "3x2-ec2-cold", "3x2-ec2-equivalence",
-            "reject-single-to-multi-in-place-cold", "reject-parity-hot", "reject-stripe-cold",
+            "1x2-ec1-zero-based-startup", "1x2-ec1-startup", "1x3-ec1-startup",
+            "1x2-ec1-hot", "1x2-ec1-cold", "1x2-ec1-equivalence",
+            "2x1-ec1-startup", "3x1-ec1-startup", "1x1-ec0-startup",
+            "1x4-ec0-startup", "1x4-ec1-startup", "1x4-ec2-hot-console",
+            "3x2-ec3-cold", "3x2-ec3-equivalence", "2x4-ec2-equivalence",
+            "reject-standalone-append-cold", "reject-standalone-to-erasure-in-place-cold",
+            "reject-peer-parity-mismatch-hot", "reject-incompatible-parity-for-narrower-pool-cold",
         }
         self.assertLessEqual(minimum, expected)
+        self.assertNotIn("1x1-ec0-hot", expected)
+        self.assertNotIn("3x2-ec2-cold", expected)
         complete = {name: {"pass": True} for name in expected}
         self.assertTrue(gate.gate_passes(complete, gate.PROFILES))
-        complete.pop("3x2-ec2-cold")
+        complete.pop("3x2-ec3-cold")
         self.assertFalse(gate.gate_passes(complete, gate.PROFILES))
-        complete["3x2-ec2-cold"] = {"pass": "success"}
+        complete["3x2-ec3-cold"] = {"pass": "success"}
         self.assertFalse(gate.gate_passes(complete, gate.PROFILES))
 
+    def test_standard_parity_defaults_include_two_and_three_drive_erasure_sets(self):
+        actual = [gate.default_standard_parity(width) for width in range(1, 17)]
+        self.assertEqual(actual, [0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4])
+        self.assertEqual(gate.Profile(1, 2, 1, 0).startup(), "/data/rustfs{0...1}")
+        self.assertEqual(gate.Profile(1, 2, 1).startup(), "/data/rustfs{1...2}")
+        self.assertEqual(gate.Profile(3, 1, 1).startup(), "http://node{1...3}:9000/data/rustfs1")
+        self.assertEqual(gate.modes_for(gate.Profile(1, 2, 1)), ("hot", "cold"))
+        self.assertEqual(gate.modes_for(gate.Profile(1, 1, 0)), ())
+
     def test_stripe_profiles_keep_independent_pool_membership(self):
-        two_by_two, three_by_two = gate.PROFILES[2:]
-        self.assertEqual(two_by_two.width, 4)
-        self.assertEqual(two_by_two.parity, 2)
-        self.assertEqual(three_by_two.width, 6)
-        self.assertEqual(three_by_two.parity, 2)
+        three_by_two = gate.Profile(3, 2, 3)
         self.assertEqual(three_by_two.pool(0), "http://node{1...3}:9000/data/rustfs{1...2}")
         self.assertEqual(three_by_two.pool(1), "http://node{4...6}:9000/data/rustfs{1...2}")
-        stripe_before, stripe_after = gate.NEGATIVE_EXPANSIONS["stripe"]
+        stripe_before = gate.Profile(2, 4, 2)
+        stripe_after = gate.ADDITIONS[stripe_before]
         self.assertEqual((stripe_before.width, stripe_after.width), (8, 4))
         self.assertEqual((stripe_before.parity, stripe_after.parity), (2, 2))
-        parity_before, parity_after = gate.NEGATIVE_EXPANSIONS["parity"]
+        incompatible = gate.NEGATIVE_EXPANSIONS["incompatible-parity-for-narrower-pool"]
+        self.assertEqual([(pool.width, pool.parity) for pool in incompatible], [(8, 4), (4, 4)])
+        parity_before, parity_after = gate.NEGATIVE_EXPANSIONS["peer-parity-mismatch"]
         self.assertEqual((parity_before.width, parity_after.width), (6, 6))
         self.assertEqual((parity_before.parity, parity_after.parity), (2, 3))
+
+    def test_geometry_accepts_heterogeneous_pool_width_but_not_wrong_membership(self):
+        base, added = gate.Profile(2, 4, 2), gate.Profile(1, 4, 2)
+        volumes = f"{base.pool(0)} {added.volumes(3)}"
+        document = {
+            "activePoolCount": 2,
+            "activeVolumes": volumes.split(),
+            "activePools": [
+                {"setCount": 1, "drivesPerSet": width, "parityDrives": 2, "endpointCount": width}
+                for width in (8, 4)
+            ],
+        }
+        storage = {"backend": {"DrivesPerSet": [8, 4], "StandardSCParities": [2, 2]}}
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.admin_ok.side_effect = [document, storage]
+            gate.geometry(cluster, (1,), (base, added), "expanded", volumes)
+            cluster.admin_ok.side_effect = [document, storage]
+            with self.assertRaisesRegex(AssertionError, "drives|observed"):
+                gate.geometry(cluster, (1,), (base, base), "expanded", volumes)
 
     def test_expanded_runtime_does_not_satisfy_stale_boot_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -54,12 +87,25 @@ class ExpansionGateTests(unittest.TestCase):
             fixture.stage((1,), profile.pool(0), 4, 2)
             fixture.stage((2,), target, 4, 2)
             with self.assertRaisesRegex(AssertionError, "node1 durable boot volumes"):
-                fixture.require_boot((1, 2), target, profile)
+                fixture.require_boot((1, 2), target, (profile,), 2)
             fixture.stage((1,), target, 4, 1)
             with self.assertRaisesRegex(AssertionError, "node1 boot standard EC"):
-                fixture.require_boot((1, 2), target, profile)
+                fixture.require_boot((1, 2), target, (profile,), 2)
             fixture.stage((1,), target, 4, 2)
-            self.assertEqual(len(fixture.require_boot((1, 2), target, profile)), 2)
+            self.assertEqual(len(fixture.require_boot((1, 2), target, (profile,), 2)), 2)
+
+    def test_heterogeneous_boot_requires_no_global_width_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = gate.Fixture(root, root / "binary", "image", root, (1,), False)
+            fixture.config(1).parent.mkdir(parents=True)
+            base, added = gate.Profile(2, 4, 2), gate.Profile(1, 4, 2)
+            target = f"{base.pool(0)} {added.volumes(3)}"
+            fixture.stage((1,), target, 8, 2)
+            with self.assertRaisesRegex(AssertionError, "stripe override"):
+                fixture.require_boot((1,), target, (base, added), 2)
+            fixture.stage((1,), target, parity=2)
+            self.assertTrue(fixture.require_boot((1,), target, (base, added), 2))
 
     def test_staged_and_inline_apply_send_their_own_config_sources(self):
         for explicit in (None, "http://node{1...2}:9000/data/rustfs{1...2}"):
@@ -123,6 +169,7 @@ class ExpansionGateTests(unittest.TestCase):
             result = json.loads((evidence / "result.json").read_text())
             self.assertFalse(result["pass"])
             self.assertIn("does not match", result["error"])
+            self.assertEqual(result["parityPolicyCommit"], gate.admission_policy_commit)
 
 
 if __name__ == "__main__":
