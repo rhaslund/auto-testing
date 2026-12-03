@@ -48,6 +48,8 @@ pub struct FirstAttempts {
     pub post_ready_successes: u64,
     pub post_ready_unexpected: u64,
     pub cluster_only_probes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_cold_reads_verified: Option<bool>,
     pub recovery_verified: Option<bool>,
 }
 
@@ -385,6 +387,18 @@ pub async fn execute_scenario(
                 .as_ref()
                 .is_some_and(|cluster| cluster.node_count() >= 4))
         .then(|| client.endpoints()[restart_idx].base_url.clone());
+        let cold_key = if restart_target.is_some() {
+            let key = format!("rejoin-cold/{}", uuid::Uuid::new_v4().simple());
+            let response = client.put_object(&bucket, &key, &payloads.part).await?;
+            anyhow::ensure!(
+                response.status.is_success(),
+                "cold rejoin seed failed: {}",
+                response.status
+            );
+            Some(key)
+        } else {
+            None
+        };
         let collector = Arc::new(SharedStepCollector::new(
             cfg.kind.as_str(),
             concurrency,
@@ -427,7 +441,7 @@ pub async fn execute_scenario(
         if cfg.kind == ScenarioKind::ReadinessRecovery {
             collector.attempts.lock().recovery_verified = Some(false);
             if let Some(cluster) = local_cluster.as_deref_mut()
-                && cluster.node_count() >= 4
+                && let Some(cold_key) = cold_key.as_deref()
             {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if cluster
@@ -435,7 +449,7 @@ pub async fn execute_scenario(
                     .await
                     .is_ok()
                 {
-                    // Immediately probe `/minio/health/cluster` on surviving & restarted nodes, and if 200 OK, issue immediate PutObject!
+                    let mut first_cold_reads = None;
                     let probe_deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < probe_deadline {
                         let admission = tokio::time::timeout_at(
@@ -450,14 +464,28 @@ pub async fn execute_scenario(
                             Ok(crate::rejoin_probe::RejoinAdmission::NodeAndClusterReady) => {
                                 let probe_key =
                                     format!("readiness-probe/{}", uuid::Uuid::new_v4().simple());
-                                let put_res = client
-                                    .put_object_pinned(
-                                        &bucket,
-                                        &probe_key,
-                                        &payloads.small,
-                                        restart_idx,
-                                    )
-                                    .await;
+                                let put = client.put_object_pinned(
+                                    &bucket,
+                                    &probe_key,
+                                    &payloads.small,
+                                    restart_idx,
+                                );
+                                let put_res = if first_cold_reads.is_none() {
+                                    let reads = tokio::time::timeout_at(
+                                        probe_deadline.into(),
+                                        crate::rejoin_probe::first_cold_reads_match(
+                                            client,
+                                            &bucket,
+                                            cold_key,
+                                            &payloads.part.bytes,
+                                        ),
+                                    );
+                                    let (put_res, reads) = tokio::join!(put, reads);
+                                    first_cold_reads = Some(reads.unwrap_or(false));
+                                    put_res
+                                } else {
+                                    put.await
+                                };
                                 collector.record_response(put_res, true);
                             }
                             Ok(crate::rejoin_probe::RejoinAdmission::ClusterUnavailable) => {}
@@ -470,7 +498,12 @@ pub async fn execute_scenario(
                         .await
                         .is_ok();
                     let mut attempts = collector.attempts.lock();
-                    attempts.recovery_verified = Some(ready && attempts.post_ready_successes > 0);
+                    attempts.first_cold_reads_verified = first_cold_reads;
+                    attempts.recovery_verified = Some(
+                        ready
+                            && attempts.post_ready_successes > 0
+                            && first_cold_reads == Some(true),
+                    );
                 }
                 let remaining = step_duration.saturating_sub(step_started.elapsed());
                 if !remaining.is_zero() {
