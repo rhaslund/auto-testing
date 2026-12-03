@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 from scripts.validation_topology import profile_for
@@ -15,6 +16,75 @@ SCRIPT = ROOT / "rustfs-s3-compat-test.sh"
 
 
 class S3CompatibilityCatalogTests(unittest.TestCase):
+    def test_setup_failure_writes_terminal_evidence_and_attempts_cleanup(self) -> None:
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        case = "s3.compatibility.s3c-804"
+        for teardown_exit, cleanup in ((0, "PASS"), (1, "FAIL")):
+            with self.subTest(cleanup=cleanup), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                rc = root / "rc"
+                rc.write_text("#!/bin/sh\nexit 0\n")
+                rc.chmod(0o755)
+                manifest = root / "candidate.json"
+                manifest.write_text(json.dumps({
+                    "package_url": "http://fixture.invalid/pkg.deb",
+                    "package_sha256": "a" * 64,
+                    "source_sha": "b" * 40,
+                }))
+                artifacts = root / "artifacts"
+                shell = """
+                    source "$1"
+                    shift
+                    need_cmd() { :; }
+                    env_setup() { echo "fixture package installation failure" >&2; return 2; }
+                    env_teardown() { echo "$1" > "$TEST_DIR/cleanup"; return "$TEARDOWN_EXIT"; }
+                    main "$@"
+                """
+                env = {
+                    **os.environ,
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "TEST_DIR": str(root),
+                    "TEARDOWN_EXIT": str(teardown_exit),
+                }
+                result = subprocess.run(
+                    ["bash", "-c", shell, "_", str(SCRIPT), "-y",
+                     "--validation-case", case, "--validation-artifacts-dir", str(artifacts),
+                     "--candidate-manifest", str(manifest), "--testing-commit", head],
+                    env=env, text=True, capture_output=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                receipt = json.loads((artifacts / "cases" / (case + ".json")).read_text())
+                self.assertEqual(receipt["verdict"], "INFRA_ERROR", result.stderr)
+                self.assertEqual(receipt["cleanup_status"], cleanup)
+                self.assertEqual(receipt["provenance"]["source_commit"], "b" * 40)
+                self.assertIsNone(receipt["provenance"]["binary_sha256"])
+                self.assertEqual((root / "cleanup").read_text().strip(), "single-single")
+                self.assertIn("fixture package installation failure", (artifacts / receipt["evidence"][0]).read_text())
+
+    def test_package_lock_retry_distinguishes_contention_from_package_errors(self) -> None:
+        shell = """
+            source "$1"
+            mock_dpkg() {
+                echo call >> "$ATTEMPTS"
+                if [[ "$FAILURE" = transient && $(wc -l < "$ATTEMPTS") -gt 1 ]]; then return 0; fi
+                if [[ "$FAILURE" = package ]]; then echo 'dpkg: error: archive is invalid' >&2
+                else echo 'dpkg: error: dpkg frontend lock was locked by another process' >&2; fi
+                return 2
+            }
+            retry_dpkg_lock "$2" mock_dpkg
+        """
+        for failure, wait, status, calls in (("transient", 5, 0, 2), ("package", 5, 2, 1), ("timeout", 0, 2, 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                attempts = Path(directory) / "attempts"
+                attempts.touch()
+                result = subprocess.run(
+                    ["bash", "-c", shell, "_", str(SCRIPT), str(wait)],
+                    env={**os.environ, "ATTEMPTS": str(attempts), "FAILURE": failure},
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(len(attempts.read_text().splitlines()), calls)
+
     def test_private_webhook_origin_requires_explicit_operator_configuration(self) -> None:
         origin = "http://fixture.local:18686"
         env = {**os.environ, "RUSTFS_NOTIFY_WEBHOOK_ENDPOINT": origin + "/notify"}
