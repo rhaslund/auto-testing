@@ -611,6 +611,25 @@ Existing replacement regression functions include `test_cluster_root_heal_recove
 
 Archive the candidate SHA, the native-test source SHA, the complete command, the test count, the exitCode, the runtime, and the barrier events. Native and fleet are scored separately. Missing exact native evidence does not affect the truthfulness of black-box branches that have already been completed, but it cannot be announced that every branch of that case is complete.
 
+<a id="NATIVE-DELETE-RECEIPT-BINDING"></a>
+
+#### Native delete-receipt directory binding
+
+The profile for [RustFS #9888](https://github.com/rustfs/rustfs/issues/9888) runs two exact Linux storage tests from candidate `65be710589747ab69068841b3261535f52056b6d`.
+
+- `delete-receipt-publication-binding` replaces the pinned directory during receipt publication. The operation must return `OutdatedXLMeta` and the replacement must receive no receipt.
+- `delete-receipt-finalize-binding` replaces the directory during proof removal. Finalization must reject the replacement, preserve its entries, and keep the detached transaction's finished receipt.
+
+Run the existing [RustFS Validation Tools workflow](https://github.com/rustfs/rustfs/actions/workflows/rustfs-validation-tools.yml) with `candidate_sha=65be710589747ab69068841b3261535f52056b6d`, `auto_testing_sha` set to the exact reviewed harness commit, and `build_native_heal=true`. The runner binds the candidate tree, lockfile, source files, and test executable, then archives one exact result per test. For local execution, point `candidate_checkout` at a clean checkout of that SHA. Use fresh paths for `native_tools` and `native_evidence`.
+
+```bash
+python3 -B scripts/validation_heal/native_regressions.py build --source "$candidate_checkout" \
+  --commit 65be710589747ab69068841b3261535f52056b6d --out "$native_tools"
+python3 -B scripts/validation_heal/native_regressions.py run --directory "$native_tools" --out "$native_evidence"
+```
+
+The profile covers the deterministic filesystem switches in those tests. Fleet behavior, power loss, and throughput have their own acceptance evidence.
+
 ## 7. Recovery, reporting, and safe handover
 
 <a id="RECOVER"></a>
