@@ -395,6 +395,13 @@ exit 1''',
                                       tls_ca_bundle=None, output_dir=out, secrets=["fixture-secret"])
             self.assertEqual([r.case_id for r in rows if r.raw_status == "fail"],
                              ["aws-sdk-java::run.sh", "s3cmd::run.sh", "awscli::run.sh"])
+            per_target_rows = [
+                r
+                for target in targets
+                for r in parse_mint_jsonl(out / "mint-logs" / target / "log.json", secrets=["fixture-secret"])
+            ]
+            self.assertEqual([(r.case_id, r.raw_status) for r in per_target_rows],
+                             [(r.case_id, r.raw_status) for r in rows])
             self.assertEqual(classify_case(rows[0], profile).category, CATEGORY_PASS)
             self.assertEqual(classify_case(replace(rows[0], raw_status="fail"), profile).category, CATEGORY_REGRESSION)
             self.assertFalse(any("stale" in row.case_id for row in rows))

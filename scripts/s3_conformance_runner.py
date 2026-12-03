@@ -781,12 +781,13 @@ def execute_minio_mint(
             lines = [redact_secrets(line, secrets) for line in lines if line.strip()]
             diagnostic = error_log.read_text(encoding="utf-8", errors="replace") if error_log.is_file() else completed.stderr
         log_file = target_log_dir / "log.json"
-        log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        log_file.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         (target_log_dir / "error.log").write_text(redact_secrets(diagnostic, secrets), encoding="utf-8")
         cases = parse_mint_jsonl(log_file, secrets=secrets)
         if not cases or (completed.returncode and all(case.raw_status != "fail" for case in cases)):
             lines.append(json.dumps({"target": target, "function": "run.sh", "status": "FAIL",
                                      "error": f"runner exit {completed.returncode}, parsed {len(cases)} cases"}))
+            log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         collected_lines.extend(lines)
 
     combined_jsonl.write_text("\n".join(collected_lines) + ("\n" if collected_lines else ""), encoding="utf-8")

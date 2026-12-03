@@ -953,10 +953,37 @@ class LiveAllInOneDriver:
             raise ProbeError("Incomplete S3 bucket inventory", "INFRA_ERROR")
         return {b["Name"] for b in buckets}
 
+    def _list_object_versions_all(self, client: Any, bucket: str) -> dict[str, Any]:
+        versions: list[dict[str, Any]] = []
+        markers: list[dict[str, Any]] = []
+        continuation: list[str] = []
+        seen_tokens: set[tuple[str, str | None]] = set()
+        for _ in range(10000):
+            page = self._s3_call(
+                client, "list-object-versions", "--bucket", bucket, "--no-paginate", *continuation
+            )
+            versions.extend(page.get("Versions") or [])
+            markers.extend(page.get("DeleteMarkers") or [])
+            if page.get("IsTruncated") is not True:
+                return {"Versions": versions, "DeleteMarkers": markers, "IsTruncated": False}
+            next_key = page.get("NextKeyMarker")
+            next_vid = page.get("NextVersionIdMarker")
+            token = (next_key, next_vid if isinstance(next_vid, str) and next_vid else None)
+            if not isinstance(next_key, str) or not next_key or token in seen_tokens:
+                raise ProbeError(
+                    f"S3 list-object-versions pagination stalled or omitted NextKeyMarker for {bucket}",
+                    "INFRA_ERROR",
+                )
+            seen_tokens.add(token)
+            continuation = ["--key-marker", next_key]
+            if token[1] is not None:
+                continuation.extend(["--version-id-marker", token[1]])
+        raise ProbeError(f"S3 list-object-versions exceeded bounded pagination limit for {bucket}", "INFRA_ERROR")
+
     def _site_a_inventory(self, site_a: Any):
         listings, identities, totals = {}, {}, {}
         for bucket in sorted(self.owned_site_a):
-            listing = self._s3_call(site_a, "list-object-versions", "--bucket", bucket)
+            listing = self._list_object_versions_all(site_a, bucket)
             listings[bucket] = listing
             versions = listing.get("Versions") or []
             markers = listing.get("DeleteMarkers") or []
@@ -1519,7 +1546,7 @@ class LiveAllInOneDriver:
             site_b_inventories: dict[str, Any] = {}
             for bkt in sorted(self.owned_site_b):
                 try:
-                    site_b_inventories[bkt] = self._s3_call(site_b, "list-object-versions", "--bucket", bkt)
+                    site_b_inventories[bkt] = self._list_object_versions_all(site_b, bkt)
                 except ProbeError:
                     pass
 

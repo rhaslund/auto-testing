@@ -126,38 +126,69 @@ def resumed_bucket_checkpoint(events_by_node: Mapping[str, Sequence[Mapping[str,
     """Match an owned bucket's saved scan position across service processes and leader epochs."""
     if not (_is_nonneg_int(before_epoch) and _is_nonneg_int(after_epoch) and 0 < before_epoch < after_epoch):
         return None
+    valid_restarts: dict[str, tuple[int, int]] = {}
     for node, pids in restarted_pids.items():
         if not isinstance(pids, (tuple, list)) or len(pids) != 2:
             continue
         old_pid, new_pid = pids
-        if not all(_is_nonneg_int(pid) and pid > 0 for pid in pids) or old_pid == new_pid:
-            continue
-        saved = {}
+        if all(_is_nonneg_int(pid) and pid > 0 for pid in pids) and old_pid != new_pid:
+            valid_restarts[node] = (old_pid, new_pid)
+    if not valid_restarts:
+        return None
+
+    def _valid_checkpoint_event(event: Mapping[str, Any]):
+        if (event.get("target"), event.get("event"), event.get("state")) != (
+            "rustfs::scanner::data_usage", "scanner_cache_load_state", "bucket_checkpoint_prepared"
+        ) or event.get("resume_position") is not True:
+            return None
+        bucket = event.get("bucket")
+        pool, erasure_set = event.get("pool"), event.get("set")
+        epoch, cycle = event.get("leader_epoch"), event.get("cycle")
+        time = _parse_iso_timestamp(event.get("timestamp"))
+        pid = event.get("journal_pid")
+        if (not isinstance(bucket, str) or bucket not in owned_buckets or time is None
+                or not _is_nonneg_int(pid) or pid == 0
+                or not all(_is_nonneg_int(v) for v in (pool, erasure_set, epoch, cycle)) or min(epoch, cycle) == 0):
+            return None
+        return (bucket, pool, erasure_set), epoch, cycle, time, pid
+
+    saved: dict[tuple[str, int, int, int, int], tuple[str, int, datetime]] = {}
+    for node, (old_pid, _) in valid_restarts.items():
         for event in events_by_node.get(node, ()):
-            if (event.get("target"), event.get("event"), event.get("state")) != (
-                "rustfs::scanner::data_usage", "scanner_cache_load_state", "bucket_checkpoint_prepared"
-            ) or event.get("resume_position") is not True:
+            parsed = _valid_checkpoint_event(event)
+            if parsed is None:
                 continue
-            bucket = event.get("bucket")
-            pool, erasure_set = event.get("pool"), event.get("set")
-            epoch, cycle = event.get("leader_epoch"), event.get("cycle")
-            time = _parse_iso_timestamp(event.get("timestamp"))
-            if (not isinstance(bucket, str) or bucket not in owned_buckets or time is None or type(event.get("journal_pid")) is not int
-                    or not all(_is_nonneg_int(v) for v in (pool, erasure_set, epoch, cycle)) or min(epoch, cycle) == 0):
+            scope, epoch, cycle, time, pid = parsed
+            if pid == old_pid and epoch <= before_epoch:
+                saved.setdefault((*scope, epoch, cycle), (node, old_pid, time))
+
+    if not saved:
+        return None
+
+    for node, events in events_by_node.items():
+        expected_new_pid = valid_restarts[node][1] if node in valid_restarts else None
+        for event in events:
+            parsed = _valid_checkpoint_event(event)
+            if parsed is None:
                 continue
-            scope = (bucket, pool, erasure_set)
-            if event.get("journal_pid") == old_pid and epoch <= before_epoch:
-                saved.setdefault((*scope, epoch, cycle), time)
-            elif event.get("journal_pid") == new_pid and before_epoch < epoch <= after_epoch:
-                old_epoch, old_cycle = event.get("previous_leader_epoch"), event.get("previous_cycle")
-                if not (_is_nonneg_int(old_epoch) and _is_nonneg_int(old_cycle) and old_cycle <= cycle):
-                    continue
-                prior = saved.get((*scope, old_epoch, old_cycle))
-                if prior is not None and prior < time:
-                    return {"node": node, "bucket": bucket, "pool": pool, "set": erasure_set,
-                            "old_pid": old_pid, "new_pid": new_pid, "previous_epoch": old_epoch,
-                            "epoch": epoch, "previous_cycle": old_cycle, "cycle": cycle,
-                            "before": prior.isoformat(), "after": time.isoformat()}
+            scope, epoch, cycle, time, pid = parsed
+            if not (before_epoch < epoch <= after_epoch):
+                continue
+            if expected_new_pid is not None and pid != expected_new_pid:
+                continue
+            old_epoch, old_cycle = event.get("previous_leader_epoch"), event.get("previous_cycle")
+            if not (_is_nonneg_int(old_epoch) and _is_nonneg_int(old_cycle) and old_cycle <= cycle):
+                continue
+            prior_entry = saved.get((*scope, old_epoch, old_cycle))
+            if prior_entry is None:
+                continue
+            old_node, old_pid, prior = prior_entry
+            if prior < time:
+                bucket, pool, erasure_set = scope
+                return {"node": node, "old_node": old_node, "bucket": bucket, "pool": pool, "set": erasure_set,
+                        "old_pid": old_pid, "new_pid": pid, "previous_epoch": old_epoch,
+                        "epoch": epoch, "previous_cycle": old_cycle, "cycle": cycle,
+                        "before": prior.isoformat(), "after": time.isoformat()}
     return None
 
 

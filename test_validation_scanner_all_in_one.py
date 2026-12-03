@@ -861,10 +861,66 @@ class InvariantOracleTests(unittest.TestCase):
         self.assertIsNone(resume(dict(old, journal_pid=202), new))
         self.assertIsNone(resume(dict(old, resume_position=False), new))
         self.assertIsNone(resume(old, new, after_epoch=2))
+        cross_peer_restarted = resumed_bucket_checkpoint(
+            {"vm2": [dict(new, journal_pid=250)], "vm1": [old]},
+            {"vm1": (101, 203), "vm2": (150, 250)},
+            {"wide"}, 2, 3,
+        )
+        self.assertEqual((cross_peer_restarted["old_node"], cross_peer_restarted["node"], cross_peer_restarted["new_pid"]),
+                         ("vm1", "vm2", 250))
+        self.assertIsNone(resumed_bucket_checkpoint(
+            {"vm2": [dict(new, journal_pid=150)], "vm1": [old]},
+            {"vm1": (101, 203), "vm2": (150, 250)},
+            {"wide"}, 2, 3,
+        ))
+        cross_peer_unrestarted = resumed_bucket_checkpoint(
+            {"vm3": [dict(new, journal_pid=305)], "vm1": [old]},
+            {"vm1": (101, 203)},
+            {"wide"}, 2, 3,
+        )
+        self.assertEqual((cross_peer_unrestarted["old_node"], cross_peer_unrestarted["node"], cross_peer_unrestarted["new_pid"]),
+                         ("vm1", "vm3", 305))
         obs = _healthy_observations()
         del obs["rolling_restart"], obs["require_checkpoint_resume"]
         obs["checkpoint_resumed"] = True
         self.assertFalse(evaluate_case_oracles("scanner.all-in-one.restart-and-recovery", obs)["passed"])
+
+    def test_site_a_inventory_paginates_object_versions_and_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="inv-page"), Evidence(Path(tmp)))
+            driver.owned_site_a = {"bucket"}
+            calls = []
+
+            def s3_call(_client, op, *args, **_kw):
+                calls.append((op, args))
+                if "--key-marker" not in args:
+                    return {
+                        "IsTruncated": True,
+                        "NextKeyMarker": "k1000",
+                        "NextVersionIdMarker": "v1000",
+                        "Versions": [{"Key": f"k{i:04d}", "VersionId": f"v{i:04d}", "Size": 10} for i in range(1, 1001)],
+                        "DeleteMarkers": [{"Key": "m1", "VersionId": "dm1", "IsLatest": True}],
+                    }
+                return {
+                    "IsTruncated": False,
+                    "Versions": [{"Key": "k1001", "VersionId": "v1001", "Size": 25}],
+                    "DeleteMarkers": [{"Key": "m2", "VersionId": "dm2", "IsLatest": False}],
+                }
+
+            driver._s3_call = s3_call
+            listings, _identities, totals = driver._site_a_inventory(object())
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--no-paginate", calls[0][1])
+            self.assertIn("--key-marker", calls[1][1])
+            self.assertIn("k1000", calls[1][1])
+            self.assertIn("--version-id-marker", calls[1][1])
+            self.assertIn("v1000", calls[1][1])
+            self.assertFalse(listings["bucket"]["IsTruncated"])
+            self.assertEqual(totals["bucket"], {"count": 1001, "size": 10025, "versions": 1001, "markers": 2})
+
+            driver._s3_call = Mock(return_value={"IsTruncated": True, "Versions": []})
+            with self.assertRaisesRegex(ProbeError, "NextKeyMarker"):
+                driver._site_a_inventory(object())
 
     def test_successful_access_logs_are_filtered_before_ssh_returns(self):
         import os
