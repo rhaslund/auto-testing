@@ -185,3 +185,43 @@ bash -n rustfs_pool_expand.sh test_rustfs_pool_expand.sh
 ./rustfs_pool_nginx_stage.sh render 2 \
   http://rustfs-node1:9000 http://rustfs-node2:9000
 ```
+
+## Candidate-bound paired expansion gate
+
+The functional pool suite requires the hosted paired expansion gate as well as the existing
+fleet scenario. The candidate gate verifies the package SHA-256 before extracting its service
+binary and builds the read-only metadata decoder from the same RustFS source commit. It exercises
+fresh 1×1/EC:0, 1×4/EC:2, 2×2/EC:2, and 3×2/EC:2 deployments as separate hot and cold runs.
+It rejects undersized startup and incompatible expansion inputs in the real server, including
+an 8-drive striping layout followed by a 4-drive pool at the same EC and a 6-drive
+EC:2 pool followed by a 6-drive EC:3 pool. Each provisioned drive is an independent
+loop-backed ext4 filesystem. The gate uses the server's normal drive admission checks.
+
+The direct hot lane submits the candidate topology through the Admin API. Existing nodes keep
+their original boot files until the server commits the change. The file-driven lane stages
+boot files before the operation and submits no inline volumes specification. A separate
+1×4 lane uses the shipped Console and records the actual maintenance request. The cold lane
+stops the original services before deploying the new boot configuration. Every successful
+lane must retain data through restart, decommission, removal, and a second restart.
+
+The job uploads process identities, redacted server logs, startup configuration fingerprints,
+pool geometry, file-format identities, decoded shard receipts, paginated object and version
+observations, and the final gate result. A missing matrix row or unsuccessful comparison fails
+the suite. The paired gate exercises topology and persistence on a disposable Linux runner.
+The existing fleet run covers systemd packaging and longer load and movement.
+
+To rerun the paired gate outside CI, use an isolated Linux runner with Docker, Python 3.12,
+the pinned Python requirements, Playwright Chromium, and the decoder built from the exact
+candidate commit. The runner needs passwordless sudo for disposable loop device setup.
+All mounts and containers are removed after each scenario.
+
+```bash
+python3 -B -m scripts.validation_pool.expansion_gate \
+  --candidate-manifest /path/to/candidate.json \
+  --inspector /path/to/heal-meta-inspect \
+  --evidence-dir /path/to/new/evidence-dir
+```
+
+The candidate manifest supplies `package_url`, `package_sha256`, and `source_sha`.
+A local `--profile` selection produces a diagnostic result with `completeMatrix: false`.
+Only a complete matrix with the candidate-built decoder can set `qualifiesCandidate` to true.
