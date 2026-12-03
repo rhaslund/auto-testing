@@ -154,6 +154,15 @@ RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools
   --lib mpu_abort_after_member_rejoin -- --ignored
 ```
 
+## Conditional writes with an offline preferred voter
+
+Case `offline_preferred_voter_serializes_conditional_writes` stops the first configured voter on a four-node, sixteen-drive cluster. Once each survivor reports four unavailable drives and write quorum, twelve concurrent writes target one existing object with the same original `If-Match` ETag. It requires exactly one success, eleven precondition failures, and the winning bytes from every survivor while the voter remains offline.
+
+```bash
+RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
+  --lib offline_preferred_voter_serializes_conditional_writes -- --ignored
+```
+
 ## MRF long-root refresh compatibility
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
