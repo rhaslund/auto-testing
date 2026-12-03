@@ -1,17 +1,46 @@
 use super::SpawnedLocalCluster;
 use crate::client::ZeroRetryS3Client;
 use crate::config::HttpProtocolMode;
-use crate::rejoin_probe::{RejoinAdmission, admission};
 use crate::signer::{PrehashedPayload, SigV4Signer};
 use anyhow::{Context, Result, ensure};
 use http::{HeaderMap, Method, StatusCode, header};
+use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::Barrier, task::JoinSet};
 
 const BUCKET: &str = "preferred-voter-offline";
 const KEY: &str = "contended";
 const OFFLINE_VOTER: usize = 0;
+const DRIVES_PER_NODE: usize = 4;
 const WRITERS: usize = 12;
+
+async fn observes_degraded_write_quorum(client: &ZeroRetryS3Client, node: usize) -> bool {
+    let (cluster, readiness) = tokio::join!(
+        client.send_unsigned_get(node, "/minio/health/cluster"),
+        client.send_unsigned_get(node, "/health/ready"),
+    );
+    cluster.is_ok_and(|response| response.status == StatusCode::OK)
+        && readiness.is_ok_and(|response| {
+            if response.status != StatusCode::OK {
+                return false;
+            }
+            let Ok(report) = serde_json::from_slice::<Value>(&response.body) else {
+                return false;
+            };
+            let storage = &report["details"]["storage"];
+            storage["source"] == "local_runtime"
+                && storage["writeQuorum"] == true
+                && storage["missingDrives"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                && storage["unavailableDrives"]
+                    .as_array()
+                    .is_some_and(|drives| {
+                        drives.len() == DRIVES_PER_NODE
+                            && drives.iter().all(|drive| drive["hostOnline"] == false)
+                    })
+        })
+}
 
 #[tokio::test]
 #[ignore = "requires a candidate RustFS binary in RUSTFS_BINARY"]
@@ -24,7 +53,7 @@ async fn offline_preferred_voter_serializes_conditional_writes() -> Result<()> {
     let mut cluster = SpawnedLocalCluster::start(
         &binary,
         4,
-        4,
+        DRIVES_PER_NODE,
         access_key,
         &secret_key,
         None,
@@ -67,21 +96,18 @@ async fn offline_preferred_voter_serializes_conditional_writes() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let (one, two, three) = tokio::join!(
-                admission(&client, 1),
-                admission(&client, 2),
-                admission(&client, 3),
+                observes_degraded_write_quorum(&client, 1),
+                observes_degraded_write_quorum(&client, 2),
+                observes_degraded_write_quorum(&client, 3),
             );
-            if [one, two, three]
-                .into_iter()
-                .all(|result| result == RejoinAdmission::NodeAndClusterReady)
-            {
+            if one && two && three {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .context("the three survivors did not report write readiness")?;
+    .context("the three survivors did not observe four unavailable drives with write quorum")?;
 
     let barrier = Arc::new(Barrier::new(WRITERS));
     let mut writes = JoinSet::new();

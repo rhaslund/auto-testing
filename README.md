@@ -156,7 +156,7 @@ RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools
 
 ## Conditional writes with an offline preferred voter
 
-Case `offline_preferred_voter_serializes_conditional_writes` stops the first configured voter on a four-node, sixteen-drive cluster. Twelve concurrent writes target one existing object through the three survivors with the same original `If-Match` ETag. It requires exactly one success, eleven precondition failures, and the winning bytes from every survivor while the voter remains offline.
+Case `offline_preferred_voter_serializes_conditional_writes` stops the first configured voter on a four-node, sixteen-drive cluster. Once each survivor reports four unavailable drives and write quorum, twelve concurrent writes target one existing object with the same original `If-Match` ETag. It requires exactly one success, eleven precondition failures, and the winning bytes from every survivor while the voter remains offline.
 
 ```bash
 RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
