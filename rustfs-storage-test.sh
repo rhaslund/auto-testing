@@ -1680,7 +1680,7 @@ test_stor129() {
     new_bucket "stor129-b1" || return 1
     # Keep every data shard above the default 128 KiB inline limit, including on 16-drive sets.
     make_test_file "${TEST_TMP}/stor129-v" $((4 * 1024 * 1024))
-    local orig_sha dl_sha shard_corrupted
+    local orig_sha dl_sha shard_corrupted code
     orig_sha="$(sha256sum "${TEST_TMP}/stor129-v" 2>/dev/null | awk '{print $1}')"
     if [ -z "${orig_sha}" ]; then
       orig_sha="$(openssl dgst -sha256 -hex "${TEST_TMP}/stor129-v" | awk '{print $NF}')"
@@ -1732,7 +1732,7 @@ PY
     fi
     echo "recovered bitrot.bin after corrupting ${shard_corrupted}; SHA-256 ${dl_sha}"
     aws_run s3api delete-object --bucket "stor129-b1" --key bitrot.bin
-    assert_aws_ok || return 1
+    assert_aws_ok "delete bitrot.bin" || { rm_bucket "stor129-b1"; return 1; }
     rm_bucket "stor129-b1"
   fi
 }

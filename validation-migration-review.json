@@ -12,7 +12,7 @@
     "rustfs-kms-test.sh": "bcfe1e334dab439b9ac093751bff99222b7876e44a655a11e096f8dfe871ee26",
     "rustfs-s3-compat-test.sh": "1e220fedceb43ca2c45fd44bb84f3c9c6ede924c5cab8bac457f3b8a2f8f56c0",
     "rustfs-security-test.sh": "f01f0b75be9a05c4ede8f49f0a4e5ccb019957363e08ab69c15b806338185019",
-    "rustfs-storage-test.sh": "88182bc756748a3b892d18e8a2ec0489f06defa500d64a491af4ff01a5c34908",
+    "rustfs-storage-test.sh": "8bdf6c4febbfab10082faaaf99a56e2ddb214a4acdbe1770b8297af1270874f5",
     "rustfs-table-test.sh": "6b242bf5e10dbd38b4f3ec599a31b144c8bf9816327aac57d596e75efdb6a0f5",
     "rustfs-tier-test.sh": "7e002b1c74c5fa3c6827578becea96813eb2d102ac742c7def1ab9f3b89f5dfc",
     "rustfs-upgrade-test.sh": "fe55fae13fd64c46e6fa76ea768ea3726f71c2de0e20f284ff72ac1dbd035c58",
