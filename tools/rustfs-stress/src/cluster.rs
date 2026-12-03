@@ -388,3 +388,5 @@ fn pick_unused_port() -> Result<u16> {
 
 #[cfg(test)]
 mod multipart_abort_rejoin;
+#[cfg(test)]
+mod offline_preferred_voter;
