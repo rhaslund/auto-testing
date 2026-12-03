@@ -1,9 +1,11 @@
 """Regression checks for the expansion gate's independent release observations."""
 
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -55,6 +57,123 @@ class ExpansionGateTests(unittest.TestCase):
         parity_before, parity_after = gate.NEGATIVE_EXPANSIONS["peer-parity-mismatch"]
         self.assertEqual((parity_before.width, parity_after.width), (6, 6))
         self.assertEqual((parity_before.parity, parity_after.parity), (2, 3))
+
+    def test_storageinfo_reads_backend_inside_info_envelope(self):
+        base, added = gate.Profile(2, 4, 2), gate.Profile(1, 4, 2)
+        volumes = f"{base.pool(0)} {added.volumes(3)}"
+        document = {
+            "activePoolCount": 2,
+            "activeVolumes": volumes.split(),
+            "activePools": [
+                {"setCount": 1, "drivesPerSet": width, "parityDrives": 2, "endpointCount": width}
+                for width in (8, 4)
+            ],
+        }
+        backend = {"DrivesPerSet": [8, 4], "StandardSCParities": [2, 2]}
+        enveloped = {"info": {"backend": backend}, "backend": {"DrivesPerSet": [1], "StandardSCParity": 0}}
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.admin_ok.side_effect = [document, enveloped]
+            gate.geometry(cluster, (1,), (base, added), "expanded", volumes)
+            saved = json.loads((Path(directory) / "expanded-admin.json").read_text())
+            self.assertEqual(saved["1"]["backend"], backend)
+            cluster.admin_ok.side_effect = [document, {"info": {"disks": []}}]
+            with self.assertRaisesRegex(AssertionError, "no backend"):
+                gate.geometry(cluster, (1,), (base, added), "expanded", volumes)
+            cluster.admin_ok.side_effect = [document, {"backend": backend}]
+            gate.geometry(cluster, (1,), (base, added), "bare", volumes)
+
+    def test_placement_probe_stops_on_new_pool_and_deletes_every_object(self):
+        indexes = iter((0, 0, 1))
+        written, deleted = [], []
+
+        class Client:
+            def put_object(self, **kwargs):
+                written.append(kwargs["Key"])
+
+            def delete_object(self, **kwargs):
+                deleted.append(kwargs["Key"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            client = Client()
+            cluster.s3.return_value = type("Session", (), {
+                "__enter__": lambda _self: client, "__exit__": lambda _self, *_args: False,
+            })()
+            cluster.disk_roots.return_value = []
+            with patch.object(gate, "capture_pools", return_value=[]), patch.object(
+                gate, "capture_object", side_effect=lambda *_args, **_kwargs: {"poolIndex": next(indexes)}
+            ):
+                self.assertIsNone(gate.probe_new_pool_placement(cluster, 3, (("new-pool",),), 1, limit=8))
+            evidence = json.loads((Path(directory) / "placement-probe.json").read_text())
+        self.assertEqual(written, ["placement/000", "placement/001", "placement/002"])
+        self.assertEqual(deleted, written)
+        self.assertEqual([row["poolIndex"] for row in evidence["attempts"]], [0, 0, 1])
+        self.assertTrue(evidence["placed"])
+
+    def test_placement_probe_rejects_a_series_that_never_reaches_the_new_pool(self):
+        class Client:
+            def put_object(self, **_kwargs):
+                return None
+
+            def delete_object(self, **_kwargs):
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            client = Client()
+            cluster.s3.return_value = type("Session", (), {
+                "__enter__": lambda _self: client, "__exit__": lambda _self, *_args: False,
+            })()
+            cluster.disk_roots.return_value = []
+            with patch.object(gate, "capture_pools", return_value=[]), patch.object(
+                gate, "capture_object", return_value={"poolIndex": 0}
+            ), self.assertRaisesRegex(AssertionError, "pool 1"):
+                gate.probe_new_pool_placement(cluster, 2, (("original",),), 1, limit=4)
+            evidence = json.loads((Path(directory) / "placement-probe.json").read_text())
+        self.assertEqual(len(evidence["attempts"]), 4)
+        self.assertFalse(evidence["placed"])
+
+    def test_cutover_between_successful_calls_still_covers(self):
+        self.assertTrue(gate.cutover_covered([(1.0, 1.01), (1.03, 1.04)], 1.015, 1.025))
+        self.assertTrue(gate.cutover_covered([(1.0, 1.2)], 1.05, 1.1))
+        self.assertFalse(gate.cutover_covered([(1.0, 1.01)], 2.0, 2.1))
+        self.assertFalse(gate.cutover_covered([(2.0, 2.1)], 1.0, 1.1))
+        self.assertFalse(gate.cutover_covered([], 1.0, 1.1))
+        self.assertNotIn("wait(0.02)", inspect.getsource(gate.live_io))
+
+    def test_live_io_accepts_cutover_without_an_idle_gap(self):
+        payload = b"live-bytes"
+
+        class Body:
+            def read(self):
+                return payload
+
+            def close(self):
+                return None
+
+        class Client:
+            def get_object(self, **_kwargs):
+                return {"Body": Body()}
+
+            def put_object(self, **_kwargs):
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.s3.return_value = type("Session", (), {
+                "__enter__": lambda _self: Client(), "__exit__": lambda _self, *_args: False,
+            })()
+            with gate.live_io(cluster, (1, 2), "before/00", hashlib.sha256(payload).hexdigest()) as window:
+                window["begin"] = time.monotonic()
+                time.sleep(0.05)
+                window["end"] = time.monotonic()
+            traffic = json.loads((Path(directory) / "hot-traffic.json").read_text())
+        self.assertEqual(set(traffic["nodes"]), {"1", "2"})
+        self.assertTrue(all(
+            gate.cutover_covered(samples, traffic["cutover"]["begin"], traffic["cutover"]["end"])
+            for samples in traffic["nodes"].values()
+        ))
 
     def test_geometry_accepts_heterogeneous_pool_width_but_not_wrong_membership(self):
         base, added = gate.Profile(2, 4, 2), gate.Profile(1, 4, 2)

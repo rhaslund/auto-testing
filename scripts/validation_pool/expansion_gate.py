@@ -36,6 +36,7 @@ ADMIN = "/rustfs/admin/v3"
 CONFIG_PATH = "/etc/rustfs-gate/startup.env"
 BUCKET = "expansion-fixtures"
 VERSION_BUCKET = "expansion-versions"
+PLACEMENT_PROBE_LIMIT = 64
 BASE_IMAGE = "ubuntu:24.04"
 READY_TIMEOUT = 120
 DECOMMISSION_TIMEOUT = 240
@@ -467,6 +468,38 @@ def verify_objects(cluster, nodes, corpus):
                     body.close()
 
 
+def probe_new_pool_placement(cluster, node, pools, target_pool, limit=PLACEMENT_PROBE_LIMIT):
+    """Write objects until one is stored on target_pool, then delete every probe.
+
+    Pool selection is weighted, so a fixed series can all land on the original
+    pool. Probe keys stay out of the durable corpus and the hot/cold comparison.
+    """
+    roots = cluster.disk_roots(pools)
+    formats = capture_pools(roots)
+    observations = []
+    placed = False
+    with cluster.s3(node) as client:
+        try:
+            for number in range(limit):
+                key = f"placement/{number:03d}"
+                payload = hashlib.shake_128(key.encode()).digest(4096)
+                client.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                observations.append({"key": key, "poolIndex": None})
+                located = capture_object(roots, BUCKET, key, formats=formats)
+                pool_index = located["poolIndex"]
+                observations[-1]["poolIndex"] = pool_index
+                if pool_index == target_pool:
+                    placed = True
+                    break
+        finally:
+            for row in observations:
+                client.delete_object(Bucket=BUCKET, Key=row["key"])
+    write_json(cluster.evidence / "placement-probe.json", {
+        "targetPool": target_pool, "limit": limit, "placed": placed, "attempts": observations,
+    })
+    require(placed, f"No probed object landed on pool {target_pool} within {limit} attempts")
+
+
 def put_fixtures(cluster, node, prefix, count):
     result = {}
     with cluster.s3(node) as s3:
@@ -541,6 +574,15 @@ def verify_history(cluster, nodes, history, label):
     write_json(cluster.evidence / f"{label}-versions.json", history)
 
 
+def storage_backend(document):
+    """Return erasure backend fields from an enveloped or bare storageinfo payload."""
+    require(isinstance(document, dict), "storageinfo response is not an object")
+    payload = document["info"] if isinstance(document.get("info"), dict) else document
+    backend = payload.get("backend")
+    require(isinstance(backend, dict), "storageinfo response has no backend")
+    return backend
+
+
 def geometry(cluster, nodes, profiles, label, volumes):
     pool_count = len(profiles)
     observations = {}
@@ -555,7 +597,7 @@ def geometry(cluster, nodes, profiles, label, volumes):
                 f"node{node} {label} observed {observed!r}, expected {expected!r}")
         require(document.get("activeVolumes") == volumes.split(),
                 f"node{node} {label} active volume order does not match the candidate")
-        backend = cluster.admin_ok(node, "GET", "/storageinfo")["backend"]
+        backend = storage_backend(cluster.admin_ok(node, "GET", "/storageinfo"))
         parities = backend.get("StandardSCParities")
         if parities is None:
             parities = [backend.get("StandardSCParity")] * pool_count
@@ -565,6 +607,23 @@ def geometry(cluster, nodes, profiles, label, volumes):
         observations[node] = {"maintenance": document, "backend": backend}
     write_json(cluster.evidence / f"{label}-admin.json", observations)
     return {node: value["maintenance"] for node, value in observations.items()}
+
+
+def cutover_covered(samples, begin, end):
+    """True when a successful call overlaps cutover or consecutive calls bracket it.
+
+    A fast reload can finish between two calls. That gap is still coverage when
+    both calls succeeded and the later call started after the window opened.
+    """
+    if not samples or begin > end:
+        return False
+    for low, high in samples:
+        if low < end and high > begin:
+            return True
+    for (_, high), (next_low, _) in zip(samples, samples[1:]):
+        if high <= end and next_low >= begin:
+            return True
+    return False
 
 
 @contextmanager
@@ -587,7 +646,6 @@ def live_io(cluster, nodes, known_key, digest):
                 s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
                 recorded.append((begin, time.monotonic()))
                 sampled.set()
-                stop.wait(0.02)
         return recorded
 
     window = {}
@@ -600,10 +658,9 @@ def live_io(cluster, nodes, known_key, digest):
             stop.set()
             observed = {node: task.result() for node, task in tasks.items()}
             write_json(cluster.evidence / "hot-traffic.json", {"cutover": window, "nodes": observed})
-    require("end" in window and all(
-        any(low < window["end"] and high > window["begin"] for low, high in samples)
-        for samples in observed.values()
-    ), "Hot cutover has no overlapping successful GET/PUT sample on at least one old node")
+    require("begin" in window and "end" in window and all(
+        cutover_covered(samples, window["begin"], window["end"]) for samples in observed.values()
+    ), "Hot cutover is outside the successful GET/PUT samples on at least one old node")
 
 
 def hot_apply(cluster, coordinator, mode, candidate, prepare, traffic=None):
@@ -823,12 +880,11 @@ def positive_trial(cluster, profile, mode, inspector):
     verify_objects(cluster, nodes, corpus)
     verify_history(cluster, nodes, history, "expanded")
     geometry(cluster, nodes, (profile, addition), "expanded", target_volumes)
-    expanded_disk, expanded_objects = collect_disk_evidence(
+    expanded_disk, _ = collect_disk_evidence(
         cluster, expanded_pools, corpus, "expanded", inspector
     )
     require(before_disk[0] == expanded_disk[0], "Expansion changed existing pool format or disk IDs")
-    require({row["poolIndex"] for key, row in expanded_objects.items() if key.startswith("after/")} >= {1},
-            "No physical evidence of new-pool placement")
+    probe_new_pool_placement(cluster, joining[0], expanded_pools, 1)
 
     write_json(cluster.evidence / "expanded-boot.json", cluster.config_state(nodes))
     expansion_error = None
