@@ -149,7 +149,7 @@ fn evaluate_gate(policy: &GatePolicy, scenarios: &[ScenarioRunResult]) -> GateEv
             }
             if sc.scenario == "readiness-recovery" && evidence.recovery_verified != Some(true) {
                 violations.push(format!(
-                    "{label}: missing verified restart and post-readiness write evidence"
+                    "{label}: missing verified restart, first cold reads, or post-readiness write evidence"
                 ));
             }
             if evidence.post_ready_unexpected > 0 {
@@ -510,9 +510,14 @@ pub fn render_markdown_report(report: &StressRunReport) -> String {
             if let Some(evidence) = &st.first_attempts
                 && let Some(verified) = evidence.recovery_verified
             {
+                let cold_reads = match evidence.first_cold_reads_verified {
+                    Some(true) => "passed",
+                    Some(false) => "failed",
+                    None => "unavailable",
+                };
                 let _ = writeln!(
                     md,
-                    "\nRecovery c={}: {} cluster-only observations, {} successful writes in {} post-readiness probes, verified={verified}.",
+                    "\nRecovery c={}: {} cluster-only observations, first cold reads {cold_reads}, {} successful writes in {} post-readiness probes, verified={verified}.",
                     st.concurrency,
                     evidence.cluster_only_probes,
                     evidence.post_ready_successes,

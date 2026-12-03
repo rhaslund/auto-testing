@@ -351,6 +351,15 @@ impl ZeroRetryS3Client {
     }
 
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<RawS3Response> {
+        self.get_object_at(bucket, key, None).await
+    }
+
+    pub(crate) async fn get_object_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        endpoint_idx: Option<usize>,
+    ) -> Result<RawS3Response> {
         let path = format!("/{bucket}/{}", encode_key(key));
         self.send_signed(
             "GetObject",
@@ -359,7 +368,7 @@ impl ZeroRetryS3Client {
             HeaderMap::new(),
             Bytes::new(),
             None,
-            None,
+            endpoint_idx,
         )
         .await
     }
