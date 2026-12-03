@@ -1027,7 +1027,7 @@ class LiveAllInOneDriver:
                 self._sleep_fn(min(self.poll_interval, remaining))
         raise ProbeError(f"INV-5 failed to converge: {reason}", "FAIL")
 
-    def _rolling_restart_target(self, site_a: Any, restart_leader: bool, restarted: set[int],
+    def _rolling_restart_target(self, site_a: Any, restarted: set[int],
                                 deadline: float) -> tuple[int, Mapping[str, Any], int, int]:
         count = len(self.topology.site_a.nodes)
         if count < 2 or count != len(self.topology.site_a.admin_endpoints):
@@ -1040,6 +1040,9 @@ class LiveAllInOneDriver:
             if all(type(role) is bool for role in roles) and roles.count(True) == 1:
                 owner = roles.index(True)
                 cycle = metrics[owner].get("current_cycle")
+                # A restarted follower can become the only leader. Restart the leader first,
+                # then choose a distinct current follower after the election.
+                restart_leader = not restarted
                 candidates = [i for i, role in enumerate(roles) if role == restart_leader and i not in restarted]
                 if candidates and metrics[owner].get("current_cycle_active") is True and type(cycle) is int and cycle > 0:
                     index = candidates[0]
@@ -1436,10 +1439,10 @@ class LiveAllInOneDriver:
             if case_id == "scanner.all-in-one.restart-and-recovery":
                 restarted: set[int] = set()
                 restart_deadline = self._clock_fn() + self.convergence_timeout
-                for restart_leader in (False, True):
-                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restart_leader, restarted, restart_deadline)
+                for _ in range(2):
+                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restarted, restart_deadline)
                     node = self.topology.site_a.nodes[index]
-                    if restart_leader:
+                    if index == owner:
                         pre_restart_usage = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
                     restart_out = self._exec_ssh(
                         node,
