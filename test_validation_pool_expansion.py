@@ -254,6 +254,24 @@ class ExpansionGateTests(unittest.TestCase):
         reply = {"configCheck": {"errors": ["STANDARD parity mismatch: EC:3 versus EC:2"]}}
         self.assertIsNotNone(gate.PARITY_REJECTION.search(gate.diagnostic_messages(reply)))
 
+    def test_readiness_waits_for_an_http_listener_after_docker_publishes_its_port(self):
+        instance = Mock()
+        instance.state.return_value = {"Running": True}
+        instance.request.side_effect = [ConnectionResetError(), (503, ""), (200, "")]
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        self.assertTrue(gate.Fixture.ready(instance, 1))
+
+    def test_readiness_handles_a_container_exiting_during_port_lookup(self):
+        instance = Mock()
+        instance.endpoint.side_effect = RuntimeError("docker port failed")
+        instance.state.side_effect = [{"Running": True}, {"Running": False}]
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        instance.state.side_effect = [{"Running": True}, {"Running": True}]
+        with self.assertRaisesRegex(RuntimeError, "docker port failed"):
+            gate.Fixture.ready(instance, 1)
+        instance.request.assert_not_called()
+
     def test_unexpected_positive_readiness_is_a_startup_gate_failure(self):
         instance = Mock()
         instance.ready.return_value = True

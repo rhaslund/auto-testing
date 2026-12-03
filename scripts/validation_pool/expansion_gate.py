@@ -345,8 +345,14 @@ class Fixture:
         if not self.state(node)["Running"]:
             return False
         try:
-            return self.request(self.endpoint(node), "GET", "/health/ready")[0] == 200
-        except (urllib.error.URLError, TimeoutError):
+            endpoint = self.endpoint(node)
+        except RuntimeError:
+            if self.state(node)["Running"]:
+                raise
+            return False
+        try:
+            return self.request(endpoint, "GET", "/health/ready")[0] == 200
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
             return False
 
     def wait_ready(self, nodes):
