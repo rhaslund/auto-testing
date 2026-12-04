@@ -7661,6 +7661,32 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-1408",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
+            "A delete of notification or logging configuration returns HTTP 501 NotImplemented, the existing configuration and object bytes survive, and an empty configuration clears that subresource."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1408",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1408"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.snw-101",
           "source_status": "procedure-ready",
           "priority": "P1",
