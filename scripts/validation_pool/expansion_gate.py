@@ -794,6 +794,7 @@ class Fixture:
                 config_mount += ",readonly"
             run(
                 "docker", "run", "--detach", "--pull=never",
+                "--ulimit", "nofile=65536:65536",
                 "--name", self.name(node), "--hostname", f"node{node}",
                 "--network", self.network, "--network-alias", f"node{node}",
                 "--publish", "127.0.0.1::9000", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -1718,7 +1719,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     active_nodes = pool_nodes[0]
     active_profiles: tuple[PoolSpec, ...] = (first_pool,)
     active_allocs: tuple[tuple[int, PoolSpec], ...] = (allocations[0],)
-    active_volumes = pool_volumes[0]
+    active_volumes = first_pool.startup() if first_pool.total_drives == 1 else pool_volumes[0]
 
     cluster.stage(active_nodes, active_volumes, parity=parity)
     cluster.start_new(active_nodes)
@@ -1889,7 +1890,11 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     survivor_nodes = active_nodes[len(pool0_nodes):]
     survivor_profiles = active_profiles[1:]
     survivor_allocs = active_allocs[1:]
-    survivor_volumes = " ".join(pool_volumes[1:])
+    survivor_volumes = (
+        survivor_profiles[0].startup()
+        if len(survivor_profiles) == 1 and survivor_profiles[0].total_drives == 1
+        else " ".join(pool_volumes[1:])
+    )
     coordinator = survivor_nodes[0]
 
     drain(cluster, coordinator)

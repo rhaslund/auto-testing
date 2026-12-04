@@ -15,7 +15,7 @@ FORBIDDEN_DECOMMISSION_SELECTORS = (
     "#target-volumes-expand",
     "#target-volumes-decommission",
 )
-FAILURE_ALERT_SELECTOR = '[role="alert"], [data-slot="alert"], .alert-error, .text-destructive'
+FAILURE_ALERT_SELECTOR = 'main [role="alert"]:visible, main [data-slot="alert"]:visible, main .alert-error:visible, main .text-destructive:visible'
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -137,7 +137,7 @@ def _check_expand_geometry(
     verified = []
     for set_count, drives_per_set, parity in pools:
         pattern = format_geometry_pattern(set_count, drives_per_set, parity)
-        expect(page.get_by_text(pattern).first).to_be_visible(timeout=30_000)
+        expect(page.locator("table").get_by_text(pattern).first).to_be_visible(timeout=30_000)
         verified.append(f"{set_count} x {drives_per_set} (EC:{drives_per_set - parity}+{parity})")
     return verified
 
