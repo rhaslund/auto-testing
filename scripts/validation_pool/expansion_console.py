@@ -25,6 +25,15 @@ def _target(url: str) -> str:
     return f"{value.scheme}://{value.netloc}/rustfs/console"
 
 
+def _open_login(page, base):
+    response = page.goto(f"{base}/auth/login", wait_until="domcontentloaded")
+    if response is None:
+        raise RuntimeError("Console login page returned no HTTP response")
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if response.status != 200 or media_type != "text/html":
+        raise RuntimeError(f"Console login page returned HTTP {response.status} ({media_type or 'no content type'})")
+
+
 def _button(page, name):
     return page.get_by_role("button", name=name, exact=True)
 
@@ -80,7 +89,7 @@ def apply_via_console(
         try:
             page = browser.new_page(locale="en-US", service_workers="block")
             page.set_default_timeout(30_000)
-            page.goto(f"{base}/auth/login", wait_until="domcontentloaded")
+            _open_login(page, base)
             page.locator('input[name="accessKey"]').fill(access_key)
             page.locator('input[name="secretKey"]').fill(secret_key)
             _button(page, "Login").click()
