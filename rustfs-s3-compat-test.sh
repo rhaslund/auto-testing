@@ -1123,7 +1123,7 @@ run_all_tests() {
   run_test S3C-1405 "CreateBucketUnderLoad"  test_s3c1405
   run_test S3C-1406 "BucketDeletableAfterEmpty" test_s3c1406
   run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407
-  run_test S3C-1408 "UnsupportedBucketConfigDelete" test_s3c1408
+  run_test S3C-1408 "BucketConfigurationDelete" test_s3c1408
   run_test SNW-101 "BasicTarExtract"         test_snw101
   run_test SNW-102 "PrefixNormalization"     test_snw102
   run_test SNW-103 "IgnoreDirs"              test_snw103
@@ -1315,7 +1315,7 @@ test_s3c1407() {
 }
 
 test_s3c1408() (
-  local bucket status subresource root marker configuration replacement
+  local bucket status subresource root marker configuration replacement delete_status
   local xml="${TEST_TMP}/s3c1408-config.xml" payload="${TEST_TMP}/s3c1408-object"
   bucket="s3c1408-$(openssl rand -hex 8)" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
@@ -1328,13 +1328,16 @@ test_s3c1408() (
 
   for subresource in notification logging requestPayment accelerate; do
     replacement=''
+    delete_status=501
     case "${subresource}" in
       notification)
+        delete_status=204
         root=NotificationConfiguration
         marker='<EventBridgeConfiguration'
         configuration='<EventBridgeConfiguration/>'
         ;;
       logging)
+        delete_status=204
         root=BucketLoggingStatus
         marker='<LoggingEnabled'
         configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
@@ -1357,12 +1360,22 @@ test_s3c1408() (
     [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
 
     status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 501 ] || ! grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out"; then
-      echo "unsupported ${subresource} operation returned HTTP ${status}, expected 501 NotImplemented"
-      exit 1
+    [ "${status}" = "${delete_status}" ] || { echo "delete ${subresource} returned HTTP ${status}, expected ${delete_status}"; exit 1; }
+    if [ "${delete_status}" = 204 ]; then
+      [ ! -s "${TEST_TMP}/curl.out" ] || { echo "delete ${subresource} returned a body"; exit 1; }
+    else
+      grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out" || { echo "incorrect refusal for ${subresource}"; exit 1; }
     fi
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 200 ] || ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
+    [ "${status}" = 200 ] || { echo "read ${subresource} returned HTTP ${status}"; exit 1; }
+    if [ "${delete_status}" = 204 ]; then
+      if grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
+        echo "${subresource} configuration remained after deletion"
+        exit 1
+      fi
+      status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+      [ "${status}" = 200 ] || { echo "restore ${subresource} for PUT reset returned HTTP ${status}"; exit 1; }
+    elif ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
       echo "${subresource} configuration did not survive the refusal"
       exit 1
     fi
