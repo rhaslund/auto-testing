@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -859,7 +860,7 @@ class Fixture:
             return False
         try:
             return self.request(endpoint, "GET", "/health/ready")[0] == 200
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException, OSError):
             return False
 
     def wait_ready(self, nodes) -> None:
