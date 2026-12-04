@@ -1,0 +1,103 @@
+# Live admission gate 4x4-all-volumes-full-and-restart-while-full.
+# Manual only. Does not create or bill cloud instances.
+# DST, Jepsen disk-full, fuzz, and bounded-volume-enospc do not satisfy it.
+# A missing cluster is blocked, not a pass. Do not target the shared functional fleet.
+
+name: RustFS 4x4 All Volumes Full Restart Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      billing_mode:
+        description: Must be on-demand. Spot preemption invalidates this gate.
+        required: true
+        default: on-demand
+        type: choice
+        options:
+          - on-demand
+      allow_partition:
+        description: Partition dedicated data disks larger than 8 GiB down to a 5 GiB volume. Refuses the root filesystem.
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+      acknowledge_not_substitutable:
+        description: Confirm DST, Jepsen, fuzz, and bounded-volume-enospc do not satisfy this live gate.
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+      runner:
+        description: Runner label that can reach the dedicated cluster. Do not use smoke-testing or pf-testing.
+        required: true
+        default: ubuntu-latest
+        type: string
+
+concurrency:
+  group: rustfs-4x4-all-volumes-full-restart
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refuse-unacknowledged:
+    name: Refuse waived or shared-fleet dispatch
+    if: ${{ inputs.acknowledge_not_substitutable != 'yes' || inputs.billing_mode != 'on-demand' || inputs.runner == 'smoke-testing' || inputs.runner == 'pf-testing' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: This dispatch is not an admission pass
+        run: |
+          echo "4x4-all-volumes-full-and-restart-while-full was not admitted."
+          echo "DST S5, Jepsen disk-full, fuzz, and bounded-volume-enospc are not substitutes."
+          echo "Use on-demand billing, acknowledge the live gate, and do not select the shared fleet."
+          exit 1
+
+  live-gate:
+    name: 4x4 all volumes full and restart while full
+    if: ${{ inputs.acknowledge_not_substitutable == 'yes' && inputs.billing_mode == 'on-demand' && inputs.runner != 'smoke-testing' && inputs.runner != 'pf-testing' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    env:
+      RUSTFS_DISKFULL_NODES: ${{ vars.RUSTFS_DISKFULL_NODES }}
+      RUSTFS_DISKFULL_ENDPOINTS: ${{ vars.RUSTFS_DISKFULL_ENDPOINTS }}
+      RUSTFS_DISKFULL_SSH_USER: ${{ vars.RUSTFS_DISKFULL_SSH_USER }}
+      RUSTFS_DISKFULL_MOUNTS: ${{ vars.RUSTFS_DISKFULL_MOUNTS }}
+      RUSTFS_DISKFULL_BILLING: ${{ inputs.billing_mode }}
+      RUSTFS_DISKFULL_ALLOW_PARTITION: ${{ inputs.allow_partition }}
+      RUSTFS_DISKFULL_CONFIRM_PARTITION: ${{ inputs.allow_partition }}
+      RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_DISKFULL_ACCESS_KEY }}
+      RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_DISKFULL_SECRET_KEY }}
+      RUSTFS_DISKFULL_SSH_PRIVATE_KEY: ${{ secrets.RUSTFS_DISKFULL_SSH_PRIVATE_KEY }}
+    steps:
+      - name: Checkout auto-testing
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Run the live 4x4 gate
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "${RUSTFS_DISKFULL_SSH_PRIVATE_KEY}" ]]; then
+            keyfile="${RUNNER_TEMP}/diskfull-ssh-key"
+            printf '%s\n' "${RUSTFS_DISKFULL_SSH_PRIVATE_KEY}" > "${keyfile}"
+            chmod 600 "${keyfile}"
+            export RUSTFS_DISKFULL_SSH_KEY_PATH="${keyfile}"
+          fi
+          unset RUSTFS_DISKFULL_SSH_PRIVATE_KEY
+          chmod +x ./rustfs-4x4-all-volumes-full-restart.sh
+          ./rustfs-4x4-all-volumes-full-restart.sh --evidence-dir "${RUNNER_TEMP}/diskfull-evidence"
+
+      - name: Upload redacted gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: 4x4-all-volumes-full-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diskfull-evidence
+          if-no-files-found: warn
+          retention-days: 14
