@@ -345,6 +345,40 @@ bash -n rustfs-fault-tolerance-test.sh
 python3 -B -m unittest -v test_rustfs_fault_tolerance.py
 ```
 
+## 4x4 all-volumes-full restart gate
+
+`4x4-all-volumes-full-and-restart-while-full` is a live-cluster admission gate. It fills a real 4-node by 4-volume cluster through S3, records the client error and the health snapshot once large PUTs fail, cold-restarts while the volumes are still full, and rewrites a tiny object and a 16 MiB object after S3 deletes. The full procedure is [the admission document](docs/4x4-all-volumes-full-and-restart-while-full.md).
+
+### 1. Background
+
+A 2026-12-04 on-demand 4x4 run (EC 12+4, one xl set, 5 GiB volumes partitioned from larger cloud disks) filled about 57.478 GiB, stayed up, and returned HTTP 503 `ServiceUnavailable` rather than a client-visible ENOSPC. Health still reported `ready=true`, `writeQuorum=true`, and `degradedReasons=[]`. Existing objects matched their latest SHA-256. A cold restart succeeded without deleting data. After 40 S3 deletes, 80-byte and 16 MiB PUT/GET succeeded even while `df` Avail stayed 0. DST S5 `scanner-delete-recovery-and-enospc` / `DriveEnospc` are simulation only. Jepsen `disk-full` is a bounded single-drive balloon. `bounded-volume-enospc` is a heal fixture. Current fuzz targets do not cover ENOSPC. None of those can replace this gate.
+
+### 2. Approach / handling plan
+
+Supply four SSH nodes and four endpoints yourself. The runner does not launch instances. Billing must be on-demand. Default mounts are `/data/disk01` through `/data/disk04`. Filesystems of 1–8 GiB are already bounded. Larger dedicated data disks can be partitioned to exactly 5 GiB with `--allow-partition --yes`; the root disk is refused. Fill uses 32 MiB objects and stops after 12 consecutive observable HTTP failures. Restart is stop-all then start-all via systemd, or an explicit argv, with SIGTERM then SIGKILL. It does not use `pkill -f`. Reclaim is S3 `DeleteObject` only.
+
+### 3. Test cases
+
+0. Topology admission for a 4x4 one-set cluster. 1. Fill until large PUTs fail. 2. Record the HTTP status and S3 code; do not fail only because the code is 503. 3. The process stays up. 4. Capture `/ready` and `/health`, including `ready`, `writeQuorum`, and `degradedReasons`, and record a writable claim while PUTs are failing instead of requiring `writeQuorum=false`. 5. Reads match the latest SHA-256. 6. Cold restart while full, without deleting user data. 7. After S3 delete, tiny and 16 MiB PUT/GET match.
+
+### 4. Gate / admission requirements
+
+The live combination is mandatory. Reviewers must not waive it by pointing at DST, Jepsen, fuzz, or `bounded-volume-enospc`. The manual workflow fails unless the dispatch acknowledges that and selects on-demand capacity outside `smoke-testing` and `pf-testing`. Harness unit tests and `--check-config` do not set `live_gate_pass`. A missing environment is exit 2, blocked, and is not a pass.
+
+### 5. Test objectives
+
+A pass means this cluster stayed up while every data volume filled, client errors and the health snapshot were recorded, committed objects still matched their latest digest, a full-disk cold restart reached ready without deleting data or skipping a disk, and S3 reclaim allowed a tiny and a 16 MiB rewrite.
+
+### 6. Failure situations
+
+Failures include a process crash during fill, no observable client error, a missing health snapshot, an unreadable object or a SHA mismatch against the latest digest, a cluster that cannot become ready after the full-disk restart, a skipped disk or a changed format, user data deleted before that restart, a filesystem wipe used instead of S3 delete, and a failed tiny or 16 MiB rewrite. Spot billing and a non-4x4 target also fail. HTTP 503 alone, `writeQuorum=true` while full, and `df` Avail remaining 0 after a successful delete do not fail the gate.
+
+```bash
+bash -n rustfs-4x4-all-volumes-full-restart.sh
+python3 -B -m unittest -v test_4x4_all_volumes_full_restart.py
+python3 -B scripts/live_cluster_diskfull.py --check-config
+```
+
 ## XFS node replacement regression
 
 `scripts/node_replacement.py` exercises the XFS data-directory layout from

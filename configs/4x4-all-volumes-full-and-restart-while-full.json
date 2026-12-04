@@ -1,0 +1,53 @@
+{
+  "gate": "4x4-all-volumes-full-and-restart-while-full",
+  "documentation": "docs/4x4-all-volumes-full-and-restart-while-full.md",
+  "topology": {
+    "nodes": 4,
+    "volumes_per_node": 4,
+    "sets": 1,
+    "drives": 16
+  },
+  "billing": {
+    "require": "on-demand",
+    "reject": ["spot", "preemptible", "preemptive", "spot-as-price-go"]
+  },
+  "volumes": {
+    "mounts": ["/data/disk01", "/data/disk02", "/data/disk03", "/data/disk04"],
+    "target_partition_bytes": 5368709120,
+    "partition_start_byte": 1048576,
+    "bounded_min_bytes": 1073741824,
+    "bounded_max_bytes": 8589934592,
+    "partition_larger_backing_disk": false
+  },
+  "fill": {
+    "object_bytes": 33554432,
+    "stop_after_consecutive_failures": 12,
+    "max_objects": 8000,
+    "overwrite_keys": 3,
+    "liveness_every": 25,
+    "transport_error_budget": 12
+  },
+  "samples": {
+    "while_full": 24,
+    "after_restart": 16
+  },
+  "reclaim": {
+    "delete_objects": 40,
+    "tiny_bytes": 80,
+    "medium_bytes": 16777216,
+    "method": "s3-delete"
+  },
+  "restart": {
+    "service": "rustfs",
+    "pidfile": "/var/run/rustfs.pid",
+    "term_grace_seconds": 10,
+    "ready_timeout_seconds": 180
+  },
+  "health_paths": ["/ready", "/health", "/health/ready", "/minio/health/cluster"],
+  "not_substitutes": [
+    "DST S5 scanner-delete-recovery-and-enospc and DriveEnospc are simulation only",
+    "Jepsen disk-full is a bounded single-drive ENOSPC balloon plus ENOSPC DeleteObject, not 4x4 all-volumes-full plus restart-while-full",
+    "auto-testing bounded-volume-enospc is a heal/capacity fixture only",
+    "existing fuzz targets have no ENOSPC or all-volumes-full coverage"
+  ]
+}

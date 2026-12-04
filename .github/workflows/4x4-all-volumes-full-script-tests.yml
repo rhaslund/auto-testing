@@ -1,0 +1,41 @@
+name: 4x4 all-volumes-full script tests
+
+on:
+  pull_request:
+    paths:
+      - rustfs-4x4-all-volumes-full-restart.sh
+      - scripts/live_cluster_diskfull.py
+      - test_4x4_all_volumes_full_restart.py
+      - configs/4x4-all-volumes-full-and-restart-while-full.json
+      - docs/4x4-all-volumes-full-and-restart-while-full.md
+      - .github/workflows/rustfs-4x4-all-volumes-full-restart.yml
+      - .github/workflows/4x4-all-volumes-full-script-tests.yml
+  push:
+    branches: [main]
+    paths:
+      - rustfs-4x4-all-volumes-full-restart.sh
+      - scripts/live_cluster_diskfull.py
+      - test_4x4_all_volumes_full_restart.py
+      - configs/4x4-all-volumes-full-and-restart-while-full.json
+      - docs/4x4-all-volumes-full-and-restart-while-full.md
+      - .github/workflows/rustfs-4x4-all-volumes-full-restart.yml
+      - .github/workflows/4x4-all-volumes-full-script-tests.yml
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Harness contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Check shell syntax
+        run: bash -n rustfs-4x4-all-volumes-full-restart.sh
+      - name: Validate gate config without claiming a live pass
+        run: python3 -B scripts/live_cluster_diskfull.py --check-config
+      - name: Run admission contract tests
+        run: python3 -B -m unittest -v test_4x4_all_volumes_full_restart.py
