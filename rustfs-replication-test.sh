@@ -706,11 +706,13 @@ rm_bucket_force() {
   return 0
 }
 
+# register_replication_target <src_bucket> <dst_bucket> [bandwidth_bytes_per_sec]
 register_replication_target() {
-  local src="$1" dst="$2" body arn
+  local src="$1" dst="$2" bandwidth="${3:-0}" body arn
   body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" \
-    --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${dst}" \
-    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
+    --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${dst}" --argjson bw "${bandwidth}" \
+    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}
+     + (if $bw > 0 then {bandwidthlimit:$bw} else {} end)')"
   arn="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
   if [ "$(signed_code)" != "200" ]; then
     echo "set-remote-target HTTP $(signed_code): ${arn}" >&2
@@ -766,6 +768,7 @@ run_all_bucket_tests() {
   run_test REP-109 "PeerTargetVisibility"               test_rep109
   run_test REP-110 "DeleteReplicatedEndState"           test_rep110
   run_test REP-111 "ExistingObjectsLateVersioning"      test_rep111
+  run_test REP-112 "ResyncOutlivesWalkBudget"           test_rep112
 }
 
 test_rep101() {
@@ -1070,6 +1073,85 @@ test_rep111() {
     || { rm_bucket_force main rep111-src; rm_bucket_force site2 rep111-dst; return 1; }
   rm_bucket_force main rep111-src
   rm_bucket_force site2 rep111-dst
+}
+
+# resync_status <src_bucket> — the first target's resync status document.
+resync_status() {
+  node1_admin_api GET "/$1" "replication-reset-status" | jq -c '.target[0] // {}'
+}
+
+test_rep112() {
+  # rustfs#9670: the bucket walk behind a resync carried a 60 second total
+  # budget. The walk hands entries to the replication workers through bounded
+  # buffers, so once a bucket holds more entries than those buffers absorb the
+  # walk lasts as long as the resync, and every resync slower than a minute
+  # ended as Failed with only part of the bucket copied. REP-107/111 resync a
+  # couple of objects that fit in the buffers and finish in seconds, so they
+  # never reach the budget.
+  #
+  # The buffers between the walk and the workers absorbed about 1100 entries
+  # on a single-drive node, so 3000 objects keep the walk blocked on the
+  # workers for most of the run. The target bandwidth limit is cluster-wide
+  # and split evenly across nodes; scaling it by the node count gives the
+  # node running the resync 320 KiB/s, about 10 objects a second, on any
+  # cluster size, for a resync of roughly five minutes. min_seconds is set so
+  # that a pass means the walk itself stayed blocked well past the old budget
+  # even if the buffers held half the bucket.
+  local objects=3000 object_bytes=32768 min_seconds=240 wait_seconds=1800
+  local bandwidth=$((327680 * ${#NODES[@]}))
+  new_versioned_bucket main rep112-src || return 1
+  new_versioned_bucket site2 rep112-dst \
+    || { rm_bucket_force main rep112-src; return 1; }
+  local seed="${TEST_TMP}/rep112-seed" i
+  mkdir -p "${seed}"
+  make_test_file "${seed}/slow-1.bin" "${object_bytes}"
+  for i in $(seq 2 "${objects}"); do cp "${seed}/slow-1.bin" "${seed}/slow-${i}.bin"; done
+  aws_run s3 cp "${seed}" s3://rep112-src/ --recursive --only-show-errors
+  rm -rf "${seed}"
+  assert_aws_ok "upload ${objects} objects" \
+    || { rm_bucket_force main rep112-src; rm_bucket_force site2 rep112-dst; return 1; }
+  local arn body
+  arn="$(register_replication_target rep112-src rep112-dst "${bandwidth}")" \
+    || { rm_bucket_force main rep112-src; rm_bucket_force site2 rep112-dst; return 1; }
+  put_replication_rule rep112-src "${arn}" \
+    || { rm_bucket_force main rep112-src; rm_bucket_force site2 rep112-dst; return 1; }
+  body="$(node1_admin_api PUT "/rep112-src" "replication-reset")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "replication-reset HTTP $(signed_code): ${body}"; rm_bucket_force main rep112-src; rm_bucket_force site2 rep112-dst; return 1; }
+
+  local deadline=$((SECONDS + wait_seconds)) status="" state=""
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    status="$(resync_status rep112-src)"
+    state="$(printf '%s' "${status}" | jq -r '.resyncStatus // empty')"
+    case "${state}" in Completed|Failed|Canceled) break ;; esac
+    sleep "${CONVERGE_INTERVAL}"
+  done
+  local rc=0 seconds copied
+  seconds="$(printf '%s' "${status}" | jq -r '
+    def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    if .startTime and .endTime then ((.endTime | epoch) - (.startTime | epoch)) else -1 end')"
+  if [ "${state}" != "Completed" ]; then
+    echo "resync did not complete (state=${state:-none}) after ${seconds}s: ${status}"
+    rc=1
+  elif [ "$(printf '%s' "${status}" | jq -r '.replicationCount // 0')" -lt "${objects}" ]; then
+    echo "resync completed with fewer than ${objects} objects: ${status}"
+    rc=1
+  elif [ "${seconds}" -lt "${min_seconds}" ]; then
+    # The limiter is what makes the resync slow. If it ran faster than the
+    # old budget, a pass would say nothing about the budget, so report none.
+    echo "resync finished in ${seconds}s, under the ${min_seconds}s it must outlive; the bandwidth limit did not hold: ${status}"
+    rc=2
+  else
+    aws_run_site2 s3 ls s3://rep112-dst/ --recursive
+    copied="$(printf '%s\n' "${AWS_OUT}" | grep -c 'slow-[0-9]*\.bin$')"
+    if [ "${AWS_CODE}" -ne 0 ] || [ "${copied}" != "${objects}" ]; then
+      echo "target holds ${copied} of ${objects} objects after a completed resync"
+      rc=1
+    fi
+  fi
+  rm_bucket_force main rep112-src
+  rm_bucket_force site2 rep112-dst
+  return "${rc}"
 }
 
 # ==================== Site replication test cases ====================
