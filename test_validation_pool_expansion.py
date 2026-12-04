@@ -129,7 +129,7 @@ class ExpansionGateTests(unittest.TestCase):
         self.assertEqual(gate.Profile(1, 2, 1).startup(), "/data/rustfs{1...2}")
         self.assertEqual(gate.Profile(3, 1, 1).startup(), "http://node{1...3}:9000/data/rustfs1")
         self.assertEqual(gate.Profile(1, 1, 0).startup(), "/data/rustfs1")
-        self.assertEqual(gate.Profile(1, 1, 0).pool(0), "http://node1:9000/data/rustfs1")
+        self.assertEqual(gate.Profile(1, 1, 0).pool(0), "http://node1:9000/data/rustfs{1...1}")
 
     def test_geometry_and_storageinfo_support_multi_set_uniform_width_and_single_disk(self):
         base, added = gate.PoolSpec(4, 4, 4, set_count=1), gate.PoolSpec(4, 8, 4, set_count=2)
@@ -418,7 +418,7 @@ class ExpansionGateTests(unittest.TestCase):
                     self.assertEqual(len(console_calls), 1)
                     self.assertEqual(console_calls[0][1]["initial_pools"], ((1, 4, 2),))
                     self.assertEqual(console_calls[0][1]["expanded_pools"], ((1, 4, 2), (1, 4, 2)))
-                    self.assertIn("node99", console_calls[0][1]["invalid_volumes"])
+                    self.assertIn("198.51.100.99", console_calls[0][1]["invalid_volumes"])
 
                 # Verify require_boot for (1, 2) ran IMMEDIATELY after expand cutover and BEFORE rolling_restart!
                 idx_expand_boot = next(

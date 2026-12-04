@@ -177,7 +177,13 @@ class PoolSpec:
     def volumes(self, start: int) -> str:
         stop = start + self.nodes - 1
         host = f"node{start}" if start == stop else f"node{{{start}...{stop}}}"
-        return f"http://{host}:9000{self.drive_path}"
+        drive_stop = self.first_drive + self.drives - 1
+        drive = (
+            f"/data/rustfs{{{self.first_drive}...{drive_stop}}}"
+            if (start == stop and self.first_drive == drive_stop)
+            else self.drive_path
+        )
+        return f"http://{host}:9000{drive}"
 
     def startup(self) -> str:
         return self.drive_path if self.nodes == 1 else self.pool(0)
@@ -1706,7 +1712,8 @@ def verify_2x2_quorum(cluster, initial, history) -> None:
 
 def _invalid_mixed_width_candidate(source_volumes: str, stripe_width: int) -> str:
     mismatched_drives = 2 if stripe_width != 2 else 4
-    return f"{source_volumes} http://node99:9000/data/rustfs{{1...{mismatched_drives}}}"
+    # Use an RFC 5737 literal IPv4 so config/check hits stripe-width validation immediately without NXDOMAIN DNS retries.
+    return f"{source_volumes} http://198.51.100.99:9000/data/rustfs{{1...{mismatched_drives}}}"
 
 
 def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -> dict:
@@ -1971,7 +1978,7 @@ def begin_negative(cluster, mismatch: str, mode: str) -> None:
     profile, addition = case.existing, case.joining
     start = tuple(range(1, profile.nodes + 1))
     joining = cluster.nodes[profile.nodes:]
-    initial_volumes = profile.startup() if addition is None else profile.pool(0)
+    initial_volumes = profile.startup() if (addition is None or profile.total_drives == 1) else profile.pool(0)
     original_parity = None if profile.stripe_width == 1 else profile.parity
     original_width = case.existing_width_override
 
