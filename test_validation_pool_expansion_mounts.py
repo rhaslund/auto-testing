@@ -37,9 +37,9 @@ class ExpansionMountTests(TestCase):
                 drives.close()
                 self.assertEqual(
                     [item.args for item in run.call_args_list],
-                    [("losetup", "--detach", "--", "/dev/loop13"),
+                    [("losetup", "--detach", "/dev/loop13"),
                      ("umount", "--", str(mounted.path)),
-                     ("losetup", "--detach", "--", "/dev/loop12")],
+                     ("losetup", "--detach", "/dev/loop12")],
                 )
 
     def test_failed_unmount_keeps_its_loop_attached_and_fails_gate(self):

@@ -254,6 +254,53 @@ class ExpansionGateTests(unittest.TestCase):
         reply = {"configCheck": {"errors": ["STANDARD parity mismatch: EC:3 versus EC:2"]}}
         self.assertIsNotNone(gate.PARITY_REJECTION.search(gate.diagnostic_messages(reply)))
 
+    def test_pool_nodes_mount_the_runner_or_sdk_trust_bundle_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_bundle, sdk_bundle = root / "system.pem", root / "sdk.pem"
+            system_bundle.touch()
+            sdk_bundle.touch()
+            fixture = gate.Fixture(root, root / "rustfs", "image", root, (1, 2), False)
+            for system, expected in ((str(system_bundle), system_bundle), (None, sdk_bundle)):
+                with self.subTest(system=system), patch("ssl.get_default_verify_paths", return_value=Mock(cafile=system)), patch(
+                    "botocore.httpsession.get_cert_path", return_value=str(sdk_bundle)
+                ), patch.object(gate, "run") as invoke:
+                    fixture.start_new((1, 2))
+                    mounts = [
+                        flag for flag in invoke.call_args_list[0].args
+                        if isinstance(flag, str) and "target=/etc/ssl/certs/ca-certificates.crt" in flag
+                    ]
+                    self.assertEqual(mounts, [f"type=bind,source={expected.resolve()},target=/etc/ssl/certs/ca-certificates.crt,readonly"])
+                    self.assertIn(mounts[0], invoke.call_args_list[1].args)
+
+    def test_s3_fixture_closes_a_real_boto3_client_when_a_case_fails(self):
+        fixture = Mock(secret="test-only", credentials=gate.Credentials("fixture", "test-only"))
+        fixture.endpoint.return_value = "http://127.0.0.1:9"
+        with patch("botocore.client.BaseClient.close", autospec=True) as close:
+            with self.assertRaisesRegex(ValueError, "case failed"):
+                with gate.Fixture.s3(fixture, 1) as client:
+                    self.assertEqual(client.meta.service_model.service_name, "s3")
+                    raise ValueError("case failed")
+            close.assert_called_once_with(client)
+
+    def test_readiness_waits_for_an_http_listener_after_docker_publishes_its_port(self):
+        instance = Mock()
+        instance.state.return_value = {"Running": True}
+        instance.request.side_effect = [ConnectionResetError(), (503, ""), (200, "")]
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        self.assertTrue(gate.Fixture.ready(instance, 1))
+
+    def test_readiness_handles_a_container_exiting_during_port_lookup(self):
+        instance = Mock()
+        instance.endpoint.side_effect = RuntimeError("docker port failed")
+        instance.state.side_effect = [{"Running": True}, {"Running": False}]
+        self.assertFalse(gate.Fixture.ready(instance, 1))
+        instance.state.side_effect = [{"Running": True}, {"Running": True}]
+        with self.assertRaisesRegex(RuntimeError, "docker port failed"):
+            gate.Fixture.ready(instance, 1)
+        instance.request.assert_not_called()
+
     def test_unexpected_positive_readiness_is_a_startup_gate_failure(self):
         instance = Mock()
         instance.ready.return_value = True

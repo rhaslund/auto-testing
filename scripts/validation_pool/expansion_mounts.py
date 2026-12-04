@@ -76,7 +76,7 @@ class FixtureDrives:
                 if drive.mounted:
                     _run("umount", "--", str(drive.path))
                     drive.mounted = False
-                _run("losetup", "--detach", "--", drive.device)
+                _run("losetup", "--detach", drive.device)
             except (OSError, subprocess.SubprocessError) as error:
                 errors.append(f"{drive.device}: {error}")
         if errors:

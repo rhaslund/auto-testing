@@ -556,6 +556,38 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver._wait_site_a_ready(object(), 1)
             self.assertEqual(peers, [1, 1])
 
+    def test_fleet_waits_for_a_published_root_before_reporting_a_scanner_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            observed = {"scanner_epoch": 9, "scanner_cycle": 90, "usage_snapshot_observational": True}
+            root = {"scanner_epoch": 2, "scanner_cycle": 5}
+            samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
+
+            def admin(_client, _method, path, endpoint_index=0):
+                if path.endswith("datausageinfo"):
+                    return samples()
+                return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
+
+            driver._admin_request = admin
+            status = driver._fleet_scanner_status(object())
+            self.assertEqual((status["leader_epoch"], status["scanner_cycle"]), (2, 5))
+            self.assertEqual(samples.call_count, 2)
+
+    def test_rolling_restart_refuses_an_observation_only_sample_before_touching_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(return_value={"scanner_epoch": 1, "scanner_cycle": 5,
+                                                        "usage_snapshot_observational": True})
+            with self.assertRaisesRegex(ProbeError, "No published Scanner epoch and cycle"):
+                driver._wait_for_published_usage(object(), 2.0)
+            self.assertEqual(ticks[0], 2.0)
+
     def test_restart_fence_waits_for_a_new_epoch_at_or_beyond_the_previous_cycle(self):
         previous = {"scanner_epoch": 4, "scanner_cycle": 16}
         current = {"scanner_epoch": 5, "scanner_cycle": 18}
@@ -620,18 +652,21 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 return {"metrics": {"leader_lock_held_by_this_process": roles[endpoint_index],
                                     "current_cycle_active": active[0], "current_cycle": 27}}
             driver._admin_request = status
-            follower, _, owner, cycle = driver._rolling_restart_target(object(), False, set(), 4)
-            self.assertNotEqual(follower, 3)
+            leader, _, owner, cycle = driver._rolling_restart_target(object(), set(), 4)
+            self.assertEqual(leader, 3)
             self.assertEqual((owner, cycle), (3, 27))
-            self.assertEqual(driver._rolling_restart_target(object(), True, {follower}, 4)[0], 3)
+            roles = [True, False, False, False]
+            follower, _, owner, cycle = driver._rolling_restart_target(object(), {leader}, 4)
+            self.assertNotIn(follower, (leader, owner))
+            self.assertEqual((owner, cycle), (0, 27))
             for leaders, busy in [([True, False, False, True], True), (roles, False), ([None] * 4, True)]:
                 with self.subTest(leaders=leaders, busy=busy):
                     roles, active[0], clock[0] = leaders, busy, 0
                     with self.assertRaises(ProbeError):
-                        driver._rolling_restart_target(object(), True, set(), 2)
+                        driver._rolling_restart_target(object(), set(), 2)
             single = LiveAllInOneDriver(build_topology("smoke", run_prefix="single"), Evidence(Path(tmp)))
             with self.assertRaisesRegex(ProbeError, "distinct leader and follower"):
-                single._rolling_restart_target(object(), True, set(), 2)
+                single._rolling_restart_target(object(), set(), 2)
 
     def test_teardown_cleans_both_mirrors_before_releasing_the_tier(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1661,6 +1696,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 lease_outcomes: list[str] = []
                 damaged_drives = set()
                 restarted_pids = {}
+                restarted_epochs = {}
 
                 def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
                     if eps[0] not in cluster.sites:
@@ -1677,7 +1713,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         if not any(m["VersionId"] == "late-ilm" for m in markers):
                             markers.append({"Key": "exp/worm-comp.bin", "VersionId": "late-ilm", "IsLatest": True})
                         positions = _checkpoint_events(topo.buckets.usage_ilm_bucket, restarted_pids[_node],
-                                                       (site_a.epoch - 1, site_a.epoch)) if _node in restarted_pids else []
+                                                       restarted_epochs[_node]) if _node in restarted_pids else []
                         extra = [json.dumps({"_PID": str(ev["journal_pid"]), "MESSAGE": json.dumps(ev)}) for ev in positions]
                         if case_id == "scanner.all-in-one.cross-feature-races":
                             failures = _failed_shard_heal(topo.buckets.bitrot_heal_bucket, "unrecoverable/corrupt.bin", utc_now())
@@ -1685,6 +1721,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         return {"exit_code": 0, "timed_out": False, "stdout": "\n".join([journal_lines, *extra])}
                     if "systemctl restart rustfs" in cmd:
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
+                        restarted_epochs[_node] = (site_a.epoch, site_a.epoch + 1)
                         site_a.epoch += 1
                         restarted_pids[_node] = (100, 100 + site_a.epoch)
                         site_a.cycle += 1

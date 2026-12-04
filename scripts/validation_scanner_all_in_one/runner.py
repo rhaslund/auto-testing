@@ -1027,7 +1027,7 @@ class LiveAllInOneDriver:
                 self._sleep_fn(min(self.poll_interval, remaining))
         raise ProbeError(f"INV-5 failed to converge: {reason}", "FAIL")
 
-    def _rolling_restart_target(self, site_a: Any, restart_leader: bool, restarted: set[int],
+    def _rolling_restart_target(self, site_a: Any, restarted: set[int],
                                 deadline: float) -> tuple[int, Mapping[str, Any], int, int]:
         count = len(self.topology.site_a.nodes)
         if count < 2 or count != len(self.topology.site_a.admin_endpoints):
@@ -1040,6 +1040,9 @@ class LiveAllInOneDriver:
             if all(type(role) is bool for role in roles) and roles.count(True) == 1:
                 owner = roles.index(True)
                 cycle = metrics[owner].get("current_cycle")
+                # A restarted follower can become the only leader. Restart the leader first,
+                # then choose a distinct current follower after the election.
+                restart_leader = not restarted
                 candidates = [i for i, role in enumerate(roles) if role == restart_leader and i not in restarted]
                 if candidates and metrics[owner].get("current_cycle_active") is True and type(cycle) is int and cycle > 0:
                     index = candidates[0]
@@ -1057,6 +1060,17 @@ class LiveAllInOneDriver:
             return snapshot
         baseline = snapshot.get("usage_snapshot_authoritative_baseline")
         return baseline if observational is True and isinstance(baseline, Mapping) else {}
+
+    def _wait_for_published_usage(self, site_a: Any, deadline: float) -> dict[str, Any]:
+        while True:
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            root = self._published_usage_identity(snapshot)
+            if all(type(value) is int and value > 0 for value in (root.get("scanner_epoch"), root.get("scanner_cycle"))):
+                return snapshot
+            remaining = deadline - self._clock_fn()
+            if remaining <= 0:
+                raise ProbeError("No published Scanner epoch and cycle in Admin data usage", "FAIL")
+            self._sleep_fn(min(self.poll_interval, remaining))
 
     def _restart_usage_fence(self, site_a: Any, previous: Mapping[str, Any], deadline: float) -> dict[str, Any]:
         prior = self._published_usage_identity(previous)
@@ -1094,16 +1108,9 @@ class LiveAllInOneDriver:
                     field: sum(sample[source][field] for sample in sources)
                     for field in ("checked", "queued", "executed", "failed", "skipped", "missed")
                 }
-        # All peers expose the last durably published usage epoch and cycle, including followers.
-        deadline = self._clock_fn() + self.convergence_timeout
-        while True:
-            usage = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
-            epoch, cycle = usage.get("scanner_epoch"), usage.get("scanner_cycle")
-            if all(type(value) is int and value > 0 for value in (epoch, cycle)):
-                break
-            if self._clock_fn() >= deadline:
-                raise ProbeError("No published Scanner epoch and cycle in Admin data usage", "FAIL")
-            self._sleep_fn(self.poll_interval)
+        usage = self._wait_for_published_usage(site_a, self._clock_fn() + self.convergence_timeout)
+        root = self._published_usage_identity(usage)
+        epoch, cycle = root["scanner_epoch"], root["scanner_cycle"]
         leader = next((node for node in nodes if node.get("metrics", {}).get("leader_lock_held_by_this_process")), first)
         return {**leader, "leader_epoch": epoch, "scanner_cycle": cycle, "fleet_source_work": totals,
                 "source_work_endpoints": list(self.topology.site_a.admin_endpoints)}
@@ -1436,11 +1443,10 @@ class LiveAllInOneDriver:
             if case_id == "scanner.all-in-one.restart-and-recovery":
                 restarted: set[int] = set()
                 restart_deadline = self._clock_fn() + self.convergence_timeout
-                for restart_leader in (False, True):
-                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restart_leader, restarted, restart_deadline)
+                pre_restart_usage = self._wait_for_published_usage(site_a, restart_deadline)
+                for _ in range(2):
+                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restarted, restart_deadline)
                     node = self.topology.site_a.nodes[index]
-                    if restart_leader:
-                        pre_restart_usage = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
                     restart_out = self._exec_ssh(
                         node,
                         "set -eu; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "

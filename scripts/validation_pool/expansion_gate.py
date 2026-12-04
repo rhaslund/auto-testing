@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -16,11 +17,12 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import boto3
+from botocore import httpsession
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
@@ -276,6 +278,8 @@ class Fixture:
         return snapshot
 
     def start_new(self, nodes):
+        # The minimal Ubuntu image has no CA bundle for the internode HTTP client.
+        ca_bundle = Path(ssl.get_default_verify_paths().cafile or httpsession.get_cert_path(True)).resolve(strict=True)
         console_args = (
             ("--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
              "--env", "RUSTFS_CONSOLE_ENABLE=true")
@@ -293,6 +297,7 @@ class Fixture:
                 "--network", self.network, "--network-alias", f"node{node}",
                 "--publish", "127.0.0.1::9000", "--user", f"{os.getuid()}:{os.getgid()}",
                 "--tmpfs", "/tmp",
+                "--mount", f"type=bind,source={ca_bundle},target=/etc/ssl/certs/ca-certificates.crt,readonly",
                 "--mount", f"type=bind,source={self.binary},target=/opt/rustfs,readonly",
                 "--mount", f"type=bind,source={self.data(node)},target=/data",
                 "--mount", f"type=bind,source={self.config(node).parent},target=/etc/rustfs-gate",
@@ -345,8 +350,14 @@ class Fixture:
         if not self.state(node)["Running"]:
             return False
         try:
-            return self.request(self.endpoint(node), "GET", "/health/ready")[0] == 200
-        except (urllib.error.URLError, TimeoutError):
+            endpoint = self.endpoint(node)
+        except RuntimeError:
+            if self.state(node)["Running"]:
+                raise
+            return False
+        try:
+            return self.request(endpoint, "GET", "/health/ready")[0] == 200
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
             return False
 
     def wait_ready(self, nodes):
@@ -372,7 +383,7 @@ class Fixture:
         return document
 
     def s3(self, node):
-        return boto3.client(
+        client = boto3.client(
             "s3", endpoint_url=self.endpoint(node), region_name="us-east-1",
             aws_access_key_id=self.credentials.access_key, aws_secret_access_key=self.secret,
             config=Config(
@@ -381,6 +392,7 @@ class Fixture:
                 proxies={},
             ),
         )
+        return closing(client)
 
     def disk_roots(self, pools):
         return [
