@@ -1198,12 +1198,14 @@ def cutover_covered(samples, begin: float, end: float) -> bool:
 @contextmanager
 def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traffic"):
     stop = threading.Event()
+    stop_at: list[float] = []
     ready = [threading.Event() for _ in nodes]
 
     def exercise(node: int, sampled: threading.Event):
         recorded = []
+        fenced = []
         with cluster.s3(node) as s3:
-            while not stop.is_set():
+            while True:
                 begin = time.monotonic()
                 body = s3.get_object(Bucket=BUCKET, Key=known_key)["Body"]
                 try:
@@ -1212,10 +1214,27 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
                     body.close()
                 key = f"live/node{node}"
                 payload = f"node{node} live mutation".encode()
-                s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                try:
+                    s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                except ClientError as error:
+                    err = error.response.get("Error", {})
+                    is_cutover_fence = (
+                        err.get("Code") == "ServiceUnavailable"
+                        and "write traffic is fenced" in err.get("Message", "")
+                    )
+                    if not is_cutover_fence:
+                        raise
+                    now = time.monotonic()
+                    fenced.append((begin, now))
+                    if stop.is_set() and stop_at and now - stop_at[0] > 15.0:
+                        raise
+                    time.sleep(0.05)
+                    continue
                 recorded.append((begin, time.monotonic()))
                 sampled.set()
-        return recorded
+                if stop.is_set():
+                    break
+        return recorded, fenced
 
     window: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=len(nodes)) as workers:
@@ -1224,9 +1243,15 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
             require(all(signal.wait(10) for signal in ready), "Live IO failed to establish before hot reload")
             yield window
         finally:
+            stop_at.append(time.monotonic())
             stop.set()
-            observed = {node: task.result() for node, task in tasks.items()}
-            write_json(cluster.evidence / f"{label}.json", {"cutover": window, "nodes": observed})
+            results = {node: task.result() for node, task in tasks.items()}
+            observed = {node: samples for node, (samples, _) in results.items()}
+            fenced_observed = {node: fenced for node, (_, fenced) in results.items()}
+            write_json(
+                cluster.evidence / f"{label}.json",
+                {"cutover": window, "nodes": observed, "fencedWrites": fenced_observed},
+            )
     require(
         "begin" in window and "end" in window and all(
             cutover_covered(samples, window["begin"], window["end"]) for samples in observed.values()
