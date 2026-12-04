@@ -1045,11 +1045,14 @@ def probe_new_pool_placement(
 
 
 def put_fixtures(cluster, node: int, prefix: str, count: int) -> dict[str, str]:
+    # Must exceed DEFAULT_INLINE_BLOCK (128 KiB) * max data_blocks (16) = 2 MiB
+    # so even W=16 sets write external part.1 shards rather than inlining into xl.meta.
+    fixture_bytes = 2 * 1024 * 1024 + 65536
     result = {}
     with cluster.s3(node) as s3:
         for number in range(count):
             key = f"{prefix}/{number:02d}"
-            payload = hashlib.shake_128(key.encode()).digest(1024 * 1024)
+            payload = hashlib.shake_128(key.encode()).digest(fixture_bytes)
             s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
             result[key] = hashlib.sha256(payload).hexdigest()
     return result
