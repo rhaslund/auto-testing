@@ -1897,11 +1897,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     survivor_nodes = active_nodes[len(pool0_nodes):]
     survivor_profiles = active_profiles[1:]
     survivor_allocs = active_allocs[1:]
-    survivor_volumes = (
-        survivor_profiles[0].startup()
-        if len(survivor_profiles) == 1 and survivor_profiles[0].total_drives == 1
-        else " ".join(pool_volumes[1:])
-    )
+    survivor_volumes = " ".join(pool_volumes[1:])
     coordinator = survivor_nodes[0]
 
     drain(cluster, coordinator)
