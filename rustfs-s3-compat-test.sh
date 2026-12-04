@@ -1315,7 +1315,7 @@ test_s3c1407() {
 }
 
 test_s3c1408() (
-  local bucket status subresource root marker configuration
+  local bucket status subresource root marker configuration replacement
   local xml="${TEST_TMP}/s3c1408-config.xml" payload="${TEST_TMP}/s3c1408-object"
   bucket="s3c1408-$(openssl rand -hex 8)" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
@@ -1326,17 +1326,30 @@ test_s3c1408() (
   status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
   [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
 
-  for subresource in notification logging; do
+  for subresource in notification logging requestPayment accelerate; do
+    replacement=''
     case "${subresource}" in
       notification)
         root=NotificationConfiguration
-        marker=EventBridgeConfiguration
+        marker='<EventBridgeConfiguration'
         configuration='<EventBridgeConfiguration/>'
         ;;
       logging)
         root=BucketLoggingStatus
-        marker=LoggingEnabled
+        marker='<LoggingEnabled'
         configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
+        ;;
+      requestPayment)
+        root=RequestPaymentConfiguration
+        configuration='<Payer>Requester</Payer>'
+        marker="${configuration}"
+        replacement='<Payer>BucketOwner</Payer>'
+        ;;
+      accelerate)
+        root=AccelerateConfiguration
+        configuration='<Status>Enabled</Status>'
+        marker="${configuration}"
+        replacement='<Status>Suspended</Status>'
         ;;
     esac
     printf '<%s>%s</%s>' "${root}" "${configuration}" "${root}" > "${xml}" || exit 1
@@ -1349,18 +1362,19 @@ test_s3c1408() (
       exit 1
     fi
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 200 ] || ! grep -Fq "<${marker}" "${TEST_TMP}/curl.out"; then
+    if [ "${status}" != 200 ] || ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
       echo "${subresource} configuration did not survive the refusal"
       exit 1
     fi
 
-    printf '<%s/>' "${root}" > "${xml}" || exit 1
+    printf '<%s>%s</%s>' "${root}" "${replacement}" "${root}" > "${xml}" || exit 1
     status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
-    [ "${status}" = 200 ] || { echo "clear ${subresource} returned HTTP ${status}"; exit 1; }
+    [ "${status}" = 200 ] || { echo "reset ${subresource} returned HTTP ${status}"; exit 1; }
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
     if [ "${status}" != 200 ] || ! grep -Fq "<${root}" "${TEST_TMP}/curl.out" \
-      || grep -Fq "<${marker}" "${TEST_TMP}/curl.out"; then
-      echo "${subresource} configuration was not cleared"
+      || grep -Fq "${marker}" "${TEST_TMP}/curl.out" \
+      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${TEST_TMP}/curl.out"; }; then
+      echo "${subresource} configuration was not reset by PUT"
       exit 1
     fi
   done
