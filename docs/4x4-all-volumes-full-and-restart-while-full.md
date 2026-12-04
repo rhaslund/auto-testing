@@ -43,7 +43,7 @@ Topology:
 Volume size:
 
 - A filesystem from 1 GiB through 8 GiB is already a bounded data volume. The 5 GiB experiment landed near 4.84 GiB of ext4, which is inside that window.
-- A larger dedicated data disk may be partitioned down to exactly 5 GiB (`5368709120` bytes, starting at 1 MiB) only when `--allow-partition` and `--yes` are both set. The partition step refuses the root filesystem and any disk that backs `/`. It runs `umount`, `parted`, `mkfs.ext4`, and `mount` on that data disk only, and only before the fill. That setup wipe is not the reclaim step.
+- A larger dedicated data disk may be partitioned down to exactly 5 GiB (`5368709120` bytes, starting at 1 MiB) only when `--allow-partition` and `--yes` are both set. The partition step refuses the root filesystem, any disk that backs `/`, and any data disk whose sysfs ancestry intersects the root disk. LVM, device-mapper, and RAID are resolved to whole disks. If that ancestry cannot be proved, partitioning is refused. It runs `umount`, `parted`, `mkfs.ext4`, and `mount` on that data disk only, and only before the fill. That setup wipe is not the reclaim step.
 - Without the opt-in, an oversized volume fails admission. The gate will not silently fill a large shared disk.
 - Partition setup stops RustFS on that node first. If `parted` or `mkfs` fails, the gate does not start the service on a partially reformatted disk. Admission fails and the node stays stopped for an operator.
 
@@ -58,15 +58,15 @@ Fill:
 - Objects are 32 MiB by default, generated from a short header plus a repeated block so hashing does not dominate the run.
 - The first three keys are overwritten once before the disk is full. Later reads must use the latest SHA-256.
 - Writes go to one endpoint, with no client retry. A 503 is recorded, not retried.
-- The fill stops after 12 consecutive observable HTTP failures, or fails if it hits the object cap or the transport-error budget first.
+- The fill stops after 12 consecutive observable HTTP failures. Only that current streak counts; a success or a transport error clears it. `RUSTFS_DISKFULL_STOP_AFTER` must be at least 1. Each failure in the streak must carry an S3 code or a response body. Before restart, every mount must be near capacity: bytes still free, including ext4 reserved blocks, must be at most the larger of 64 MiB and 5% of the filesystem. A 503 from a quota or overload on empty disks does not admit the restart. Hitting the object cap or the transport-error budget fails the fill.
 - Process liveness is `comm == rustfs` under `/proc`. The gate does not use `pkill -f`, because that pattern can match the SSH command line.
 
 Restart:
 
 - Stop every node, then start every node. Do not delete objects, format files, or mount contents.
 - Prefer `systemctl stop/start rustfs`. If the unit is absent, an optional `RUSTFS_DISKFULL_START_ARGV` JSON list is executed without a shell. `rm`, `mkfs`, `wipefs`, `shred`, `dd`, and `parted` are refused there.
-- Remaining `rustfs` processes get SIGTERM, then SIGKILL after 10 seconds. A SIGKILL is recorded and is not by itself a failure.
-- Readiness is the first time every endpoint returns HTTP 200 from `/ready` or `/health/ready`, within 180 seconds. Transient RPC 500 responses during the stagger are not a failure unless readiness never arrives.
+- `systemctl stop` uses `--timeout` equal to the grace period, then remaining `rustfs` processes get SIGTERM and, if needed, SIGKILL. The stop fails if any `rustfs` process is still alive. A SIGKILL that actually exits the process is recorded and is not by itself a failure.
+- Readiness probes only `/ready` and `/health/ready`, and each request is bounded by the time still left in the 180 second deadline. A probe that returns after the deadline is a failure. Restart logs are the journal since the stop began, plus any bytes appended to the argv launch log. A missing current-restart log is `restart-log-unavailable`, not a clean log. Transient RPC 500 responses during the stagger are not a failure unless readiness never arrives.
 
 Reclaim:
 
@@ -148,7 +148,13 @@ Any of these fails the gate (`verdict=fail`, exit 1), unless the row says blocke
 | Billing is spot or preemptible | `spot-billing-refused` | fail |
 | Billing is present but not on-demand | `billing-not-on-demand` | fail |
 | Not exactly 4 nodes x 4 volumes, or not one 16-drive xl set | `topology-not-4x4` | fail |
-| Volumes are larger than 8 GiB and partition opt-in is off, or a volume is the root filesystem, or partition setup fails | `volumes-not-bounded` | fail |
+| Volumes are larger than 8 GiB and partition opt-in is off, a volume is the root filesystem, partition ancestry cannot be proved, or partition setup fails | `volumes-not-bounded` | fail |
+| The failure streak is nonpositive, or the terminal streak is not the current consecutive run | `invalid-gate-settings`, `fill-did-not-reach-full` | fail |
+| HTTP errors occurred but the 16 volumes still have more free space than 64 MiB or 5% | `volumes-not-full` | fail |
+| A terminal failure has neither an S3 code nor a response body | `no-observable-client-error` | fail |
+| `/ready` or `/health` had no HTTP status, or the request timed out | `health-snapshot-missing` | fail |
+| RustFS is still running after the bounded stop | `process-still-running-after-stop` | fail |
+| The current restart log interval could not be read | `restart-log-unavailable` | fail |
 | RustFS is already down, or does not start on the new bounded volumes | `process-not-running` | fail |
 | The process crashes or exits while the volumes are filling | `process-exited-during-fill` | fail |
 | The fill never produces a streak of observable HTTP errors (including a transport-only failure or an object-cap stop) | `no-observable-client-error`, `fill-did-not-reach-full` | fail |

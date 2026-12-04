@@ -189,6 +189,8 @@ class RestartResult:
     sigkill: list[str] = field(default_factory=list)
     detail: str = ""
     log_text: str = ""
+    log_unavailable: bool = False
+    stopped: bool = True
 
 
 @dataclass
@@ -571,9 +573,35 @@ def health_snapshot_complete(snapshot: dict, endpoints: tuple[str, ...]) -> bool
             return False
         for path in REQUIRED_HEALTH_PATHS:
             item = paths.get(path)
-            if not isinstance(item, dict) or "status" not in item:
+            if not isinstance(item, dict) or item.get("transport_error"):
+                return False
+            status = item.get("status")
+            if type(status) is not int or status < 100 or status > 599:
                 return False
     return True
+
+
+def failure_is_observable(item: dict) -> bool:
+    return bool(item.get("status", 0) >= 400 and not item.get("transport_error") and (item.get("code") or item.get("body_bytes") or item.get("body_excerpt")))
+
+
+def volumes_are_full(rows: list[VolumeFact], config: GateConfig) -> dict:
+    """Every mount must be near filesystem capacity, including ext4 reserved blocks."""
+    expected = {(node, mount) for node in config.nodes for mount in config.mounts}
+    seen = {(row.node, row.mount): row for row in rows}
+    if set(seen) != expected or any(not row.present or row.fs_bytes <= 0 for row in seen.values()):
+        return {"ok": False, "detail": "capacity snapshot did not cover every data volume"}
+    slack = []
+    for (node, mount), row in sorted(seen.items()):
+        remaining = row.fs_bytes - row.used_bytes
+        if remaining < 0:
+            remaining = row.free_bytes
+        limit = max(64 * 1024 * 1024, row.fs_bytes // 20)
+        if remaining > limit:
+            slack.append(f"{node}:{mount}")
+    if slack:
+        return {"ok": False, "detail": "data volumes still have usable space: " + ", ".join(slack)}
+    return {"ok": True, "detail": "every data volume is within the reserved-space remainder"}
 
 
 def _case(case_id: str, verdict: str, detail: str, reasons: list[str] | None = None, **extra) -> dict:
@@ -626,6 +654,10 @@ def run_gate(io, config: GateConfig, sleep: Callable[[float], None] = time.sleep
     del sleep  # wait_ready lives on the cluster object; kept for callers that pass a clock pair
     report = _blank_report()
     report["target"] = config.public_view()
+    if config.stop_after_failures < 1 or config.max_objects < 1 or config.delete_count < 1 or config.object_bytes < 32 or config.ready_timeout_seconds < 1:
+        cases = [_case("0-topology-admission", "fail", "failure streak and object sizes must be positive", ["invalid-gate-settings"])]
+        cases.extend(_not_run("not run because the gate settings are invalid"))
+        return _finish(report, cases, config)
     billing = admit_billing(config.billing)
     if billing["status"] != "admit":
         verdict = "blocked" if billing["status"] == "blocked" else "fail"
@@ -701,7 +733,8 @@ def run_gate(io, config: GateConfig, sleep: Callable[[float], None] = time.sleep
     restart = io.restart()
     after_formats = io.formats()
     unchanged = formats_unchanged(formats, after_formats)
-    restart_log = summarize_server_log(restart.log_text + "\n" + io.server_log("after-restart"))
+    restart_log = summarize_server_log(restart.log_text)
+    restart_log["unavailable"] = bool(restart.log_unavailable)
     report["restart"] = {
         "ready": restart.ready,
         "ready_seconds": restart.ready_seconds,
@@ -722,6 +755,7 @@ def run_gate(io, config: GateConfig, sleep: Callable[[float], None] = time.sleep
 def _fill(io, config: GateConfig) -> dict:
     manifest: list[ObjectRecord] = []
     failures: list[dict] = []
+    terminal: list[dict] = []
     consecutive = 0
     transport = 0
     overwrote = False
@@ -742,6 +776,7 @@ def _fill(io, config: GateConfig) -> dict:
             last_success = {"key": key, "sha256": digest, "size": len(body), "status": 200}
             consecutive = 0
             transport = 0
+            terminal = []
             distinct = {item.key for item in manifest}
             if not overwrote and len(distinct) >= config.overwrite_keys:
                 overwrote = True
@@ -751,6 +786,7 @@ def _fill(io, config: GateConfig) -> dict:
         elif result.status >= 400 and not result.transport_error:
             observed = _failure_view(result)
             failures.append(observed)
+            terminal.append(observed)
             if first_failure is None:
                 first_failure = observed
             consecutive += 1
@@ -760,13 +796,16 @@ def _fill(io, config: GateConfig) -> dict:
         else:
             transport += 1
             consecutive = 0
+            terminal = []
             failures.append(_failure_view(result))
             if transport >= config.transport_error_budget:
                 break
     if not crashed and not io.all_alive():
         crashed = True
-    streak = [item for item in failures if item["status"] >= 400][-config.stop_after_failures:]
-    filled = (not crashed) and len(manifest) > 0 and len(streak) >= config.stop_after_failures and all(item["status"] >= 400 for item in streak)
+    streak = list(terminal)
+    observable = bool(streak) and len(streak) >= config.stop_after_failures and all(failure_is_observable(item) for item in streak)
+    capacity = volumes_are_full(io.df(), config) if observable and not crashed else {"ok": False, "detail": "capacity was not checked"}
+    filled = (not crashed) and len(manifest) > 0 and observable and bool(capacity.get("ok"))
     public = {
         "successful_objects": len({item.key for item in manifest}),
         "logical_bytes": sum(item.size for item in latest_records(manifest)),
@@ -776,6 +815,8 @@ def _fill(io, config: GateConfig) -> dict:
         "explicit_capacity_error": any(item["capacity_signal"] for item in streak),
         "last_success": last_success,
         "first_failure": first_failure,
+        "terminal_failures": streak,
+        "capacity": capacity,
         "overwrote_early_keys": overwrote and any(item.generation > 1 for item in manifest),
     }
     if crashed:
@@ -794,6 +835,15 @@ def _fill(io, config: GateConfig) -> dict:
             explicit_capacity_error=public["explicit_capacity_error"],
         )
         liveness = _case("3-process-liveness", "pass", "rustfs stayed up through fill on every node")
+    elif observable and not capacity.get("ok"):
+        fill_case = _case("1-fill-to-full", "fail", capacity.get("detail") or "volumes were not full", ["volumes-not-full"])
+        codes = ", ".join(public["failure_codes"]) or "(none parsed)"
+        observe = _case("2-failure-observability", "pass", f"recorded HTTP {public['failure_statuses']} code {codes}", observed_statuses=public["failure_statuses"], observed_codes=public["failure_codes"], explicit_capacity_error=public["explicit_capacity_error"])
+        liveness = _case("3-process-liveness", "pass", "rustfs stayed up, but the volumes were not full")
+    elif len(streak) >= config.stop_after_failures and not observable:
+        fill_case = _case("1-fill-to-full", "fail", "the terminal failure streak had no captured body or S3 code", ["no-observable-client-error"])
+        observe = _case("2-failure-observability", "fail", "a terminal failure had neither an S3 code nor a response body", ["no-observable-client-error"])
+        liveness = _case("3-process-liveness", "pass", "rustfs stayed up, but the failure was not observable")
     elif not any(item["status"] >= 400 for item in failures):
         fill_case = _case("1-fill-to-full", "fail", "writes never failed with an observable HTTP status", ["no-observable-client-error", "fill-did-not-reach-full"])
         observe = _case("2-failure-observability", "fail", "no HTTP error status was captured", ["no-observable-client-error"])
@@ -878,10 +928,14 @@ def _read_case(case_id: str, io, manifest: list[ObjectRecord], count: int, unrea
 def _restart_case(io, restart: RestartResult, unchanged: dict, log_summary: dict, manifest: list[ObjectRecord], config: GateConfig) -> dict:
     if restart.deleted_user_data:
         return _case("6-cold-restart-while-full", "fail", "restart path deleted user data before start", ["data-deleted-before-restart"])
+    if not restart.stopped:
+        return _case("6-cold-restart-while-full", "fail", restart.detail or "rustfs was still running after stop", ["process-still-running-after-stop"])
     if not restart.ready:
         return _case("6-cold-restart-while-full", "fail", restart.detail or "cluster did not become ready while disks were still full", ["cluster-not-ready-after-full-restart"])
     if not unchanged["ok"]:
         return _case("6-cold-restart-while-full", "fail", unchanged["detail"], unchanged["reasons"] or ["disk-skipped-or-format-changed"])
+    if restart.log_unavailable or log_summary.get("unavailable"):
+        return _case("6-cold-restart-while-full", "fail", "the current restart log interval was not available", ["restart-log-unavailable"])
     if log_summary.get("disk_skipped"):
         return _case("6-cold-restart-while-full", "fail", "server log reported a skipped disk during restart", ["disk-skipped-or-format-changed"])
     if not io.all_alive():
@@ -986,6 +1040,8 @@ def resolve_invocation(env: dict, args: argparse.Namespace, defaults: dict | Non
         request_timeout = int(env.get("RUSTFS_DISKFULL_REQUEST_TIMEOUT", "120"))
     except (TypeError, ValueError):
         return None, _problem("fail", "topology-not-4x4", "a numeric gate setting is not an integer", [])
+    if stop_after < 1 or max_objects < 1 or delete_count < 1 or object_bytes < 32 or ready_timeout < 1:
+        return None, _problem("fail", "invalid-gate-settings", "failure streak, object cap, delete count, object size, and ready timeout must be positive", [])
     config = GateConfig(
         nodes=nodes,
         endpoints=endpoints,
@@ -1145,9 +1201,55 @@ def read_format_document(mount: str) -> dict:
     raise ValueError("format.json missing under " + mount)
 
 
-def apply_partition_actions(actions: list[dict], live: dict, root_source: str, run: Callable[[list[str]], None]) -> list[list[str]]:
+def sysfs_slaves(name: str) -> list[str] | None:
+    block = "/sys/class/block/" + name
+    if not os.path.isdir(block):
+        return None
+    slave_dir = block + "/slaves"
+    try:
+        if not os.path.isdir(slave_dir):
+            return []
+        return [item for item in os.listdir(slave_dir) if item not in {".", ".."}]
+    except OSError:
+        return None
+
+
+def underlying_disks(source: str, realpath: Callable[[str], str], slaves: Callable[[str], list[str] | None]) -> set[str] | None:
+    """Whole disks under a mount source. None means the ancestry could not be proved."""
+    try:
+        resolved = realpath(source)
+    except OSError:
+        return None
+    name = resolved.rsplit("/", 1)[-1]
+    if not name or "/" in name or name in {".", ".."}:
+        return None
+    seen: set[str] = set()
+    stack = [name]
+    disks: set[str] = set()
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        children = slaves(current)
+        if children is None:
+            return None
+        if children:
+            stack.extend(children)
+            continue
+        parent = disk_parent("/dev/" + current).rsplit("/", 1)[-1]
+        disks.add(parent or current)
+    return disks or None
+
+
+def apply_partition_actions(actions: list[dict], live: dict, root_source: str, run: Callable[[list[str]], None], ancestors: Callable[[str], set[str] | None] | None = None) -> list[list[str]]:
     executed: list[list[str]] = []
+    if ancestors is None:
+        ancestors = lambda source: underlying_disks(source, os.path.realpath, sysfs_slaves)
     root_disk = disk_parent(root_source) if root_source else ""
+    root_disks = ancestors(root_source) if root_source else set()
+    if root_source and not root_disks:
+        raise RuntimeError("cannot prove which physical disk backs the root filesystem")
     device_re = re.compile(r"^/dev/[A-Za-z0-9]+$")
     for action in actions:
         mount = action["mount"]
@@ -1159,6 +1261,10 @@ def apply_partition_actions(actions: list[dict], live: dict, root_source: str, r
             raise RuntimeError("refusing root-related disk")
         if info.get("source") == root_source or disk_parent(str(info.get("source") or "")) == root_disk:
             raise RuntimeError("refusing a filesystem backed by the root disk")
+        data_disks = ancestors(disk)
+        source_disks = ancestors(str(info.get("source") or disk))
+        if not data_disks or not source_disks or (root_disks and (data_disks & set(root_disks) or source_disks & set(root_disks))):
+            raise RuntimeError("refusing a disk whose physical ancestry is shared with root or cannot be proved")
         if int(action["end_byte"]) - int(action["start_byte"]) != int(action["size_bytes"]):
             raise RuntimeError("partition size mismatch")
         if int(action["size_bytes"]) != 5368709120:
@@ -1231,22 +1337,43 @@ def remote_formats(payload: dict) -> None:
 
 def remote_stop(payload: dict) -> None:
     service = payload["service"]
+    grace = max(1, int(payload["grace"]))
+    since = time.time()
     systemd = False
     try:
-        systemd = subprocess.run(["systemctl", "cat", service], capture_output=True, text=True).returncode == 0
-    except OSError:
+        systemd = subprocess.run(["systemctl", "cat", service], capture_output=True, text=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
         systemd = False
     if systemd:
-        subprocess.run(["systemctl", "stop", service], capture_output=True, text=True)
+        try:
+            subprocess.run(["systemctl", "stop", service, "--timeout", str(grace)], capture_output=True, text=True, timeout=grace + 15)
+        except subprocess.TimeoutExpired:
+            pass
     before = rustfs_pids()
-    result = signal_pids(before, int(payload["grace"]), time.sleep, os.kill, lambda pid: pid in set(rustfs_pids()))
+    result = signal_pids(before, grace, time.sleep, os.kill, lambda pid: pid in set(rustfs_pids()))
+    if systemd:
+        try:
+            subprocess.run(["systemctl", "kill", service, "--kill-who=all", "--signal=SIGKILL"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    deadline = time.time() + 5
+    survivors = rustfs_pids()
+    while survivors and time.time() < deadline:
+        time.sleep(0.2)
+        survivors = rustfs_pids()
+    stopped = not survivors
     print(json.dumps({
         "deleted_user_data": False,
+        "stopped": stopped,
         "systemd": systemd,
         "pids": before,
+        "survivors": survivors,
         "sigkill": result["sigkill"],
         "pidfile": pidfile_pid(payload["pidfile"]),
+        "since": since,
     }))
+    if not stopped:
+        raise SystemExit(1)
 
 
 def remote_start(payload: dict) -> None:
@@ -1258,19 +1385,20 @@ def remote_start(payload: dict) -> None:
     except OSError:
         systemd = False
     if systemd:
-        completed = subprocess.run(["systemctl", "start", service], capture_output=True, text=True)
-        print(json.dumps({"started": completed.returncode == 0, "mode": "systemd", "returncode": completed.returncode, "deleted_user_data": False}))
+        completed = subprocess.run(["systemctl", "start", service], capture_output=True, text=True, timeout=30)
+        print(json.dumps({"started": completed.returncode == 0, "mode": "systemd", "returncode": completed.returncode, "deleted_user_data": False, "log_path": "", "log_offset": 0}))
         return
     if argv:
         log_path = payload.get("log_path") or "/var/log/rustfs-diskfull-start.log"
+        offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         handle = open(log_path, "ab")
         proc = subprocess.Popen(argv, stdout=handle, stderr=handle, start_new_session=True)
         if payload.get("pidfile"):
             with open(payload["pidfile"], "w", encoding="utf-8") as out:
                 out.write(str(proc.pid))
-        print(json.dumps({"started": True, "mode": "argv", "pid": proc.pid, "deleted_user_data": False}))
+        print(json.dumps({"started": True, "mode": "argv", "pid": proc.pid, "deleted_user_data": False, "log_path": log_path, "log_offset": offset}))
         return
-    print(json.dumps({"started": False, "mode": "unavailable", "deleted_user_data": False}))
+    print(json.dumps({"started": False, "mode": "unavailable", "deleted_user_data": False, "log_path": "", "log_offset": 0}))
 
 
 def remote_partition(payload: dict) -> None:
@@ -1302,12 +1430,36 @@ def remote_partition(payload: dict) -> None:
 
 def remote_logs(payload: dict) -> None:
     service = payload["service"]
-    try:
-        completed = subprocess.run(["journalctl", "-u", service, "-n", "200", "--no-pager"], capture_output=True, text=True, timeout=20)
-        text = completed.stdout[-65536:]
-    except (OSError, subprocess.TimeoutExpired):
-        text = ""
-    print(json.dumps({"text": text}))
+    text = ""
+    available = False
+    since = payload.get("since")
+    if since is not None:
+        try:
+            completed = subprocess.run(["journalctl", "-u", service, "--since", "@" + str(int(float(since))), "--no-pager"], capture_output=True, text=True, timeout=20)
+            if completed.returncode == 0:
+                text += completed.stdout[-65536:]
+                available = True
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+    path = str(payload.get("log_path") or "")
+    offset = int(payload.get("log_offset") or 0)
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(max(0, offset))
+                text += handle.read(65536).decode("utf-8", "replace")
+            available = True
+        except OSError:
+            pass
+    if payload.get("phase") == "while-full" and not available:
+        try:
+            completed = subprocess.run(["journalctl", "-u", service, "-n", "200", "--no-pager"], capture_output=True, text=True, timeout=20)
+            if completed.returncode == 0:
+                text = completed.stdout[-65536:]
+                available = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    print(json.dumps({"text": text, "available": available}))
 
 
 REMOTE_MAINS = {
@@ -1325,7 +1477,7 @@ REMOTE_HELPERS = {
     "formats": (read_format_document, format_summary),
     "stop": (rustfs_pids, pidfile_pid, signal_pids),
     "start": (),
-    "partition": (unescape_mount, parse_mountinfo, statvfs_bytes, disk_parent, partition_device, apply_partition_actions),
+    "partition": (unescape_mount, parse_mountinfo, statvfs_bytes, disk_parent, partition_device, sysfs_slaves, underlying_disks, apply_partition_actions),
     "logs": (),
 }
 
@@ -1440,14 +1592,20 @@ class HttpS3:
             endpoints[endpoint] = paths
         return {"endpoints": endpoints}
 
-    def probe_ready(self) -> bool:
-        snapshot = self.health()
+    def probe_ready(self, deadline: float, clock: Callable[[], float]) -> bool:
         for endpoint in self.config.endpoints:
-            paths = snapshot["endpoints"][endpoint]
-            ready = paths["/ready"]["status"] == 200 or paths["/health/ready"]["status"] == 200
+            ready = False
+            for path in ("/ready", "/health/ready"):
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    return False
+                status, _payload, transport = self._open("GET", path, b"", endpoint, sign=False, timeout=min(5, remaining))
+                if status == 200 and not transport:
+                    ready = True
+                    break
             if not ready:
                 return False
-        return True
+        return clock() <= deadline
 
     def request(self, method: str, path: str, body: bytes, endpoint: str, content_type: str | None = None) -> PutResult:
         status, payload, transport = self._open(method, path, body, endpoint, content_type=content_type, sign=True)
@@ -1458,11 +1616,14 @@ class HttpS3:
     def _object_path(self, key: str) -> str:
         return "/" + self.config.bucket + "/" + quote(key, safe="/-_.~")
 
-    def _open(self, method: str, path: str, body: bytes, endpoint: str, content_type: str | None = None, sign: bool = True) -> tuple[int, bytes, str]:
+    def _open(self, method: str, path: str, body: bytes, endpoint: str, content_type: str | None = None, sign: bool = True, timeout: float | None = None) -> tuple[int, bytes, str]:
         parts = urlsplit(endpoint)
         host = f"{parts.hostname}:{parts.port}"
+        limit = self.config.request_timeout_seconds if timeout is None else timeout
+        if limit <= 0:
+            return 0, b"", "deadline"
         try:
-            connection = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=self.config.request_timeout_seconds) if parts.scheme == "https" else http.client.HTTPConnection(parts.hostname, parts.port, timeout=self.config.request_timeout_seconds)
+            connection = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=limit) if parts.scheme == "https" else http.client.HTTPConnection(parts.hostname, parts.port, timeout=limit)
             headers = sigv4_headers(host, self.config.access_key, self.config.secret_key, method, path, self.config.region, body, self.now(), content_type=content_type) if sign else {}
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
@@ -1520,7 +1681,9 @@ class LiveCluster:
         for node, plan in actions.items():
             if not plan:
                 continue
-            self.ssh.run(node, "stop", self._stop_payload(), timeout=self.config.term_grace_seconds + 40)
+            stopped = self.ssh.run(node, "stop", self._stop_payload(), timeout=self.config.term_grace_seconds + 40)
+            if not stopped.get("stopped"):
+                return {"ok": False, "detail": "rustfs was still running; partition was not started", "nodes": executed}
             result = self.ssh.run(node, "partition", {"actions": plan}, timeout=180)
             executed[node] = result
             if not result.get("ok"):
@@ -1573,32 +1736,61 @@ class LiveCluster:
     def restart(self) -> RestartResult:
         sigkill = []
         deleted = False
+        stops = []
         for node in self.config.nodes:
             stopped = self.ssh.run(node, "stop", self._stop_payload(), timeout=self.config.term_grace_seconds + 40)
             deleted = deleted or bool(stopped.get("deleted_user_data"))
             sigkill.extend(f"{node}:{pid}" for pid in stopped.get("sigkill") or [])
+            if not stopped.get("stopped"):
+                return RestartResult(False, 0.0, deleted, sigkill, "rustfs was still running after stop", "", True, False)
+            stops.append(stopped)
         started_ok = True
+        starts = []
         for node in self.config.nodes:
             started = self.ssh.run(node, "start", self._start_payload())
+            starts.append(started)
             deleted = deleted or bool(started.get("deleted_user_data"))
             started_ok = started_ok and bool(started.get("started", True))
         ready, seconds = self.wait_ready()
+        chunks = []
+        available = True
+        for index, (stopped, started) in enumerate(zip(stops, starts)):
+            try:
+                result = self.ssh.run(self.config.nodes[index], "logs", {
+                    "service": self.config.service,
+                    "phase": "after-restart",
+                    "since": stopped.get("since"),
+                    "log_path": started.get("log_path") or "",
+                    "log_offset": started.get("log_offset") or 0,
+                }, timeout=30)
+            except (RuntimeError, subprocess.TimeoutExpired, OSError):
+                available = False
+                continue
+            chunks.append(str(result.get("text") or ""))
+            available = available and bool(result.get("available"))
         detail = "ready" if ready else "ready timeout while volumes remained full"
         if not started_ok:
             detail = "start command did not report success"
-        return RestartResult(ready=ready and started_ok, ready_seconds=seconds, deleted_user_data=deleted, sigkill=sigkill, detail=detail, log_text=self.server_log("after-restart"))
+        return RestartResult(ready and started_ok, seconds, deleted, sigkill, detail, "\n".join(chunks), not available, True)
 
     def wait_ready(self) -> tuple[bool, float]:
         started = self.clock()
+        deadline = started + self.config.ready_timeout_seconds
         while True:
+            now = self.clock()
+            if now > deadline:
+                return False, now - started
             try:
-                if self.s3.probe_ready():
-                    return True, self.clock() - started
-            except (OSError, RuntimeError):
+                if self.s3.probe_ready(deadline, self.clock):
+                    elapsed = self.clock() - started
+                    if elapsed > self.config.ready_timeout_seconds:
+                        return False, elapsed
+                    return True, elapsed
+            except (OSError, RuntimeError, TypeError):
                 pass
-            if self.clock() - started >= self.config.ready_timeout_seconds:
+            if self.clock() >= deadline:
                 return False, self.clock() - started
-            self.sleep(1)
+            self.sleep(min(1, max(0.0, deadline - self.clock())))
 
     def _stop_payload(self) -> dict:
         return {"service": self.config.service, "pidfile": self.config.pidfile, "grace": self.config.term_grace_seconds}

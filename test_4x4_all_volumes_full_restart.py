@@ -172,6 +172,8 @@ class Cluster:
         self.return_first = False
         self.delete_method = "s3-delete"
         self.avail_zero = True
+        self.free_bytes = 16 * 1024 * 1024
+        self.log_unavailable = False
         self.crash_after = 0
         self.puts = 0
 
@@ -232,10 +234,18 @@ class Cluster:
         self.calls.append("restart")
         if self.delete_on_restart:
             self.objects.clear()
-        return RestartResult(self.restart_ready, 3.0, self.delete_on_restart, ["n0:11"], "ready" if self.restart_ready else "timeout", self.restart_log)
+        text = self.restart_log or self.logs.get("after-restart", "")
+        detail = "ready" if self.restart_ready else "timeout"
+        return RestartResult(self.restart_ready, 3.0, self.delete_on_restart, ["n0:11"], detail, text, self.log_unavailable, True)
 
     def df(self) -> list[VolumeFact]:
-        return volumes(self.fs, avail=0 if self.avail_zero else 4096)
+        free = 0 if self.avail_zero else self.free_bytes
+        used = max(0, self.fs - free)
+        rows = []
+        for node in NODES:
+            for index, mount in enumerate(MOUNTS):
+                rows.append(VolumeFact(node, mount, self.fs, used, 0, free, f"/dev/vd{chr(ord('b') + index)}1", "/dev/vda1", False, True))
+        return rows
 
     def server_log(self, phase: str) -> str:
         return self.logs.get(phase, "")
@@ -306,11 +316,28 @@ class DecisionTests(unittest.TestCase):
             plan_partition_actions(volumes(20 * 1024 ** 3, rootish=True)[:4], BOUNDED_MAX_BYTES)
         executed: list[list[str]] = []
         live = {"/data/disk01": {"source": "/dev/vdb1", "fs_bytes": 20 * 1024 ** 3, "is_root": False}}
-        apply_partition_actions(planned[:1], live, "/dev/vda1", executed.append)
+
+        def ancestors(source: str) -> set[str]:
+            return {"vda"} if "vda" in source else {"vdb"}
+
+        apply_partition_actions(planned[:1], live, "/dev/vda1", executed.append, ancestors)
         self.assertEqual(executed[0], ["umount", "/data/disk01"])
         self.assertIn(["mkfs.ext4", "-F", "-L", "RF01", "/dev/vdb1"], executed)
         with self.assertRaises(RuntimeError):
-            apply_partition_actions(planned[:1], {"/data/disk01": {"source": "/dev/vda1", "fs_bytes": 20 * 1024 ** 3, "is_root": True}}, "/dev/vda1", executed.append)
+            apply_partition_actions(planned[:1], {"/data/disk01": {"source": "/dev/vda1", "fs_bytes": 20 * 1024 ** 3, "is_root": True}}, "/dev/vda1", executed.append, ancestors)
+        shared = dict(planned[0])
+        shared.update(disk="/dev/sda", partition="/dev/sda1", mount="/data/disk01")
+        mapper_live = {"/data/disk01": {"source": "/dev/sda3", "fs_bytes": 20 * 1024 ** 3, "is_root": False}}
+
+        def shared_ancestors(_source: str) -> set[str]:
+            return {"sda"}
+
+        with self.assertRaises(RuntimeError):
+            apply_partition_actions([shared], mapper_live, "/dev/mapper/vg-root", executed.append, shared_ancestors)
+        from scripts.live_cluster_diskfull import underlying_disks
+        disks = underlying_disks("/dev/mapper/vg-root", lambda source: "/dev/dm-0" if "mapper" in source else source, lambda name: ["sda2"] if name == "dm-0" else [])
+        self.assertEqual(disks, {"sda"})
+        self.assertIsNone(underlying_disks("/dev/sda3", lambda source: source, lambda _name: None))
 
     def test_format_identity_and_latest_digest(self):
         admitted = admit_formats(format_rows())
@@ -349,6 +376,8 @@ class DecisionTests(unittest.TestCase):
         self.assertNotIn("os.remove", stop)
         self.assertIn("SIGTERM", stop)
         self.assertIn("SIGKILL", stop)
+        self.assertIn("--timeout", stop)
+        self.assertIn('"stopped": stopped', stop)
         self.assertIn('"deleted_user_data": False', stop)
         partition = build_remote("partition", {"actions": []})
         compile(partition, "partition.py", "exec")
@@ -457,6 +486,58 @@ class DecisionTests(unittest.TestCase):
         report = run_gate(explicit, config())
         self.assertEqual(report["verdict"], "pass", report["failure_reasons"])
         self.assertTrue(case(report, "2-failure-observability")["explicit_capacity_error"])
+
+        roomy = Cluster()
+        roomy.avail_zero = False
+        roomy.free_bytes = roomy.fs // 2
+        report = run_gate(roomy, config())
+        self.assertIn("volumes-not-full", report["failure_reasons"])
+        self.assertNotIn("restart", roomy.calls)
+
+        flaky = Cluster()
+
+        def alternating(key: str, body: bytes) -> PutResult:
+            if key.startswith("large/") and flaky.puts % 2 == 0:
+                flaky.puts += 1
+                return PutResult(status=503, code="ServiceUnavailable", message="retry", body_bytes=4, body_excerpt="503")
+            flaky.puts += 1
+            flaky.history.setdefault(key, []).append(body)
+            flaky.objects[key] = body
+            return PutResult(status=200)
+
+        flaky.put = alternating
+        report = run_gate(flaky, config())
+        self.assertIn("fill-did-not-reach-full", report["failure_reasons"])
+        self.assertNotEqual(report["verdict"], "pass")
+
+        empty = Cluster()
+        empty.failure = PutResult(status=503)
+        report = run_gate(empty, config())
+        self.assertIn("no-observable-client-error", report["failure_reasons"])
+
+        timed = Cluster()
+
+        def timed_out() -> dict:
+            snap = Cluster.health(timed)
+            for paths in snap["endpoints"].values():
+                for path in ("/ready", "/health"):
+                    paths[path]["status"] = 0
+                    paths[path]["transport_error"] = "timeout"
+            return snap
+
+        timed.health = timed_out
+        report = run_gate(timed, config())
+        self.assertIn("health-snapshot-missing", report["failure_reasons"])
+
+        missing_log = Cluster()
+        missing_log.log_unavailable = True
+        missing_log.restart_log = ""
+        missing_log.logs["after-restart"] = ""
+        report = run_gate(missing_log, config())
+        self.assertIn("restart-log-unavailable", report["failure_reasons"])
+
+        report = run_gate(Cluster(), config(stop_after_failures=0))
+        self.assertIn("invalid-gate-settings", report["failure_reasons"])
 
         spot = Cluster()
         report = run_gate(spot, config(billing="spot"))
