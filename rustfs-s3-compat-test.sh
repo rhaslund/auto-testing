@@ -1123,6 +1123,7 @@ run_all_tests() {
   run_test S3C-1405 "CreateBucketUnderLoad"  test_s3c1405
   run_test S3C-1406 "BucketDeletableAfterEmpty" test_s3c1406
   run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407
+  run_test S3C-1408 "UnsupportedBucketConfigDelete" test_s3c1408
   run_test SNW-101 "BasicTarExtract"         test_snw101
   run_test SNW-102 "PrefixNormalization"     test_snw102
   run_test SNW-103 "IgnoreDirs"              test_snw103
@@ -1312,6 +1313,69 @@ test_s3c1407() {
   [ "${cleanup_rc}" -eq 0 ] || echo "version-only bucket cleanup failed"
   [ "${case_rc}" -eq 0 ] && [ "${cleanup_rc}" -eq 0 ]
 }
+
+test_s3c1408() (
+  local bucket status subresource root marker configuration
+  local xml="${TEST_TMP}/s3c1408-config.xml" payload="${TEST_TMP}/s3c1408-object"
+  bucket="s3c1408-$(openssl rand -hex 8)" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture bucket creation returned HTTP ${status}"; exit 1; }
+  trap 's3_signed_curl DELETE "/${bucket}/fixture" >/dev/null; s3_signed_curl DELETE "/${bucket}" >/dev/null' EXIT
+
+  printf 'objects must survive refused configuration operations\n' > "${payload}" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
+
+  for subresource in notification logging; do
+    case "${subresource}" in
+      notification)
+        root=NotificationConfiguration
+        marker=EventBridgeConfiguration
+        configuration='<EventBridgeConfiguration/>'
+        ;;
+      logging)
+        root=BucketLoggingStatus
+        marker=LoggingEnabled
+        configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
+        ;;
+    esac
+    printf '<%s>%s</%s>' "${root}" "${configuration}" "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
+
+    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 501 ] || ! grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out"; then
+      echo "unsupported ${subresource} operation returned HTTP ${status}, expected 501 NotImplemented"
+      exit 1
+    fi
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Fq "<${marker}" "${TEST_TMP}/curl.out"; then
+      echo "${subresource} configuration did not survive the refusal"
+      exit 1
+    fi
+
+    printf '<%s/>' "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "clear ${subresource} returned HTTP ${status}"; exit 1; }
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Fq "<${root}" "${TEST_TMP}/curl.out" \
+      || grep -Fq "<${marker}" "${TEST_TMP}/curl.out"; then
+      echo "${subresource} configuration was not cleared"
+      exit 1
+    fi
+  done
+
+  status="$(s3_signed_curl GET "/${bucket}/fixture")" || exit 1
+  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${TEST_TMP}/curl.out"; then
+    echo "configuration operations changed object bytes"
+    exit 1
+  fi
+  status="$(s3_signed_curl DELETE "/${bucket}/fixture")" || exit 1
+  [ "${status}" = 204 ] || { echo "fixture object cleanup returned HTTP ${status}"; exit 1; }
+  status="$(s3_signed_curl DELETE "/${bucket}")" || exit 1
+  [ "${status}" = 204 ] || { echo "ordinary bucket deletion returned HTTP ${status}"; exit 1; }
+  trap - EXIT
+)
 
 test_s3c104() {
   new_bucket "s3c104-b1" || return 1
