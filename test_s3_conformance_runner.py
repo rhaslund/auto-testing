@@ -56,7 +56,8 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             def pytest_result(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 self.assertEqual(cmd[-2:], [str(file) for file in selected])
                 self.assertNotIn(str(root), cmd)
-                (root / "ceph-s3-tests-junit.xml").write_text(
+                junit_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
+                Path(junit_arg.split("=", 1)[1]).write_text(
                     '<testsuite><testcase classname="s3tests.functional.test_s3" name="test_bucket_list_empty">'
                     '<failure message="fixture regression"/></testcase></testsuite>'
                 )
@@ -70,6 +71,50 @@ class S3ConformanceRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConformanceConfigError, "test_headers.py"):
                     execute_ceph_s3_tests(**arguments)
                 pytest.assert_called_once()
+
+    def test_ceph_requires_fresh_results_from_a_completed_pytest_run(self) -> None:
+        passing_xml = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"/></testsuite>'
+        )
+        scenarios = (
+            ("stale report", 0, None, "did not produce JUnit"),
+            ("interrupted report", 2, passing_xml, "pytest exited with status 2"),
+            ("inconsistent test failure", 1, passing_xml, "no failure or error results"),
+            ("successful execution", 0, passing_xml, None),
+        )
+        for name, status, result_xml, error in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                suite = root / "s3tests" / "functional"
+                suite.mkdir(parents=True)
+                for module in ("test_s3.py", "test_headers.py"):
+                    (suite / module).touch()
+
+                output = root / "out"
+                output.mkdir()
+                junit_report = output / "ceph-s3-tests-junit.xml"
+                junit_report.write_text(passing_xml, encoding="utf-8")
+
+                def pytest_result(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    if result_xml is not None:
+                        junit_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
+                        Path(junit_arg.split("=", 1)[1]).write_text(result_xml, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, status, "", "")
+
+                with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=pytest_result):
+                    options = dict(mode=SUITE_CEPH, profile_path=DEFAULT_PROFILE_PATH,
+                                   s3_tests_dir=root, output_dir=output)
+                    if error:
+                        with self.assertRaisesRegex(ConformanceConfigError, error):
+                            run_conformance(**options)
+                    else:
+                        exit_code, summary = run_conformance(**options)
+                        self.assertEqual(exit_code, 0)
+                        self.assertEqual(summary["counts"][CATEGORY_PASS], 1)
+                self.assertIn(
+                    f"exit_code={status}", (output / "ceph-s3-tests-execution.log").read_text(encoding="utf-8")
+                )
 
     def test_profile_excludes_ceph_rgw_proprietary_markers_and_patterns(self) -> None:
         vendor_cases = [
@@ -297,6 +342,60 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             self.assertEqual(summary["counts"][CATEGORY_KNOWN_UNSUPPORTED], 1)
             self.assertTrue((out_dir / "conformance-summary.json").is_file())
             self.assertTrue((out_dir / "conformance-report.md").is_file())
+
+    def test_each_selected_suite_requires_a_passing_conformance_case(self) -> None:
+        ceph_empty = '<testsuite tests="0"/>'
+        ceph_skipped = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" name="test_rgw_multisite_sync">'
+            '<skipped/></testcase></testsuite>'
+        )
+        ceph_passing = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"/></testsuite>'
+        )
+        mint_skipped = '{"name":"kes: CreateKey","function":"CreateKey","status":"SKIPPED"}'
+        mint_passing = '{"name":"aws-sdk-go: PutObject","function":"PutObject","status":"PASS"}'
+        mint_unsupported = (
+            '{"name":"aws-sdk-ruby: PutBucketAclGrantEmail",'
+            '"function":"PutBucketAclGrantEmail","status":"SKIPPED"}'
+        )
+
+        scenarios = (
+            ("empty Ceph report", SUITE_CEPH, ceph_empty, None, [SUITE_CEPH]),
+            ("excluded Ceph skip", SUITE_CEPH, ceph_skipped, None, [SUITE_CEPH]),
+            ("Ceph only passes", SUITE_CEPH, ceph_passing, None, []),
+            ("empty Mint report", SUITE_MINT, None, "", [SUITE_MINT]),
+            ("excluded Mint skip", SUITE_MINT, None, mint_skipped, [SUITE_MINT]),
+            ("known unsupported Mint skip", SUITE_MINT, None, mint_unsupported, [SUITE_MINT]),
+            ("Mint only passes", SUITE_MINT, None, mint_passing, []),
+            ("Mint cannot cover missing Ceph", "all", ceph_empty, mint_passing, [SUITE_CEPH]),
+            ("Ceph cannot cover skipped Mint", "all", ceph_passing, mint_skipped, [SUITE_MINT]),
+            ("both suites pass", "all", ceph_passing, mint_passing, []),
+            ("planning needs no results", "plan", None, None, []),
+        )
+        for name, mode, ceph, mint, missing_suites in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                junit_file = root / "ceph.xml" if ceph is not None else None
+                if junit_file is not None:
+                    junit_file.write_text(ceph, encoding="utf-8")
+                mint_file = root / "mint.jsonl" if mint is not None else None
+                if mint_file is not None:
+                    mint_file.write_text(mint, encoding="utf-8")
+
+                exit_code, summary = run_conformance(
+                    mode=mode,
+                    profile_path=DEFAULT_PROFILE_PATH,
+                    junit_xml=junit_file,
+                    mint_jsonl=mint_file,
+                    output_dir=root / "out",
+                )
+
+                self.assertEqual(exit_code, 1 if missing_suites else 0)
+                self.assertEqual(summary["gate_passed"], not missing_suites)
+                self.assertEqual(summary["suites_without_passing_cases"], missing_suites)
+                report = (root / "out" / "conformance-report.md").read_text(encoding="utf-8")
+                self.assertEqual("**No passing conformance cases**" in report, bool(missing_suites))
 
     def test_secret_redaction_and_temporary_conf_permissions(self) -> None:
         ak = "AKIAIOSFODNN7EXAMPLE"

@@ -658,7 +658,7 @@ def execute_ceph_s3_tests(
     if not s3_tests_dir.is_dir():
         raise ConformanceConfigError(f"--s3-tests-dir does not exist: {s3_tests_dir}")
 
-    junit_out = output_dir / "ceph-s3-tests-junit.xml"
+    junit_out = output_dir.resolve() / "ceph-s3-tests-junit.xml"
     pytest_bin = shutil.which("pytest")
     cmd_prefix = [pytest_bin] if pytest_bin else [sys.executable, "-m", "pytest"]
 
@@ -678,11 +678,12 @@ def execute_ceph_s3_tests(
         secret_key=secret_key,
         region=region,
         tls_ca_bundle=tls_ca_bundle,
-    ) as conf_path:
+    ) as conf_path, tempfile.TemporaryDirectory(dir=junit_out.parent) as result_dir:
+        current_junit = Path(result_dir) / junit_out.name
         cmd = [
             *cmd_prefix,
             "-q",
-            f"--junitxml={junit_out}",
+            f"--junitxml={current_junit}",
         ]
         if profile.pytest_marker_expression:
             cmd.extend(["-m", profile.pytest_marker_expression])
@@ -711,11 +712,23 @@ def execute_ceph_s3_tests(
         )
         (output_dir / "ceph-s3-tests-execution.log").write_text(log_text, encoding="utf-8")
 
-    if not junit_out.is_file():
+        if not current_junit.is_file():
+            raise ConformanceConfigError(
+                "pytest did not produce JUnit XML output. Inspect ceph-s3-tests-execution.log."
+            )
+        cases = parse_junit_xml(current_junit, secrets=secrets)
+        current_junit.replace(junit_out)
+
+    if completed.returncode not in (0, 1):
         raise ConformanceConfigError(
-            "pytest did not produce JUnit XML output; inspect ceph-s3-tests-execution.log"
+            f"pytest exited with status {completed.returncode}. Inspect ceph-s3-tests-execution.log."
         )
-    return parse_junit_xml(junit_out, secrets=secrets)
+    if completed.returncode == 1 and not any(case.raw_status in ("fail", "error") for case in cases):
+        raise ConformanceConfigError(
+            "pytest exited with status 1 but reported no failure or error results. "
+            "Inspect ceph-s3-tests-execution.log."
+        )
+    return cases
 
 
 def execute_minio_mint(
@@ -867,7 +880,16 @@ def summarize_results(
     for item in classified:
         counts[item.category] = counts.get(item.category, 0) + 1
 
-    gate_passed = (counts[CATEGORY_FAIL] == 0) and (counts[CATEGORY_REGRESSION] == 0)
+    passing_suites = {item.suite for item in classified if item.category == CATEGORY_PASS}
+    suites_without_passing_cases = [
+        suite for suite in (SUITE_CEPH, SUITE_MINT)
+        if mode in ("all", suite) and suite not in passing_suites
+    ]
+    gate_passed = (
+        not suites_without_passing_cases
+        and counts[CATEGORY_FAIL] == 0
+        and counts[CATEGORY_REGRESSION] == 0
+    )
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
@@ -876,6 +898,7 @@ def summarize_results(
         "exit_code": 0 if gate_passed else 1,
         "counts": counts,
         "total_cases": len(classified),
+        "suites_without_passing_cases": suites_without_passing_cases,
         "plan": build_execution_plan(
             profile=profile,
             endpoint=endpoint,
@@ -918,6 +941,11 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Excluded proprietary `mint` targets**: {', '.join(f'`{t}`' for t in summary['plan'][SUITE_MINT]['excluded_targets'])}",
         "",
     ]
+
+    suites_without_passing_cases = summary.get("suites_without_passing_cases", [])
+    if suites_without_passing_cases:
+        suites = ", ".join(f"`{suite}`" for suite in suites_without_passing_cases)
+        lines.extend([f"- **No passing conformance cases**: {suites}", ""])
 
     cases = summary.get("cases") or []
     if cases:
