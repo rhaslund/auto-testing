@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustfs-spot"
+version = "0.2.0"
+description = "Alibaba Cloud Spot planning and test runs for RustFS deployments"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6,<7"]
+
+[project.scripts]
+rustfs-spot = "rustfs_spot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rustfs_spot = ["deploy.sh"]
