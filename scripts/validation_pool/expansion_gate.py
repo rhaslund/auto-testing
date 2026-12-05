@@ -132,6 +132,58 @@ MOVEMENT_GATE_STARVATION_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_DELETE_BUCKET_MAX_SECONDS = 10.0
+# Bug #22 (A/B/C/D): delete-recovery runtime regressions fixed in rustfs/rustfs#9942 (04a97e686):
+#   - 22A: stale delete_recovery_runtime hints for deleted/retired buckets spinning on BucketNotFound
+#          instead of dropping cleanly (pending_keys leak / failed spin)
+#   - 22B: returning partitioned remote peers failing to wake MissingQuorum waiters across sets
+#          via zero-RPC runtime_state polling
+#   - 22C: ordinary DeleteBucket immediately after deleting objects across a partition heal
+#          spuriously returning 409 BucketNotEmpty on pending orphan_directory / stale xl.meta residue
+#   - 22D: AdoptCommit looping on OutdatedXLMeta or failing to classify witness-only null conflicts
+DELETE_RECOVERY_BUG22_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "22A-stale-bucket-spin",
+        re.compile(
+            r"(?:delete_recovery(?:_runtime)?).{0,140}"
+            r"(?:BucketNotFound.{0,80}(?:fail(?:ed|ure)?|retry(?:ing)?|requeue(?:d)?|spin(?:ning)?|stuck|loop(?:ing)?|leak(?:ed|ing)?)|"
+            r"(?:fail(?:ed|ure)?|retry(?:ing)?|requeue(?:d)?|spin(?:ning)?|stuck|loop(?:ing)?|leak(?:ed|ing)?).{0,80}BucketNotFound)|"
+            r"BucketNotFound.{0,100}(?:pending_keys\s*=\s*[1-9]|delete_recovery_runtime.{0,60}(?:fail(?:ed|ure)?|spin|retry|requeue))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "22B-missing-quorum-stall",
+        re.compile(
+            r"MissingQuorum.{0,120}(?:stall(?:ed|ing)?|timed?\s*out|timeout|stuck|starv(?:ed|ation)|failed\s+to\s+wake|never\s+woke|spin(?:ning)?)|"
+            r"(?:stall(?:ed|ing)?|timed?\s*out|timeout|stuck).{0,120}MissingQuorum",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "22C-delete-bucket-residue-409",
+        re.compile(
+            r"(?:DeleteBucket|delete_bucket).{0,120}BucketNotEmpty.{0,120}"
+            r"(?:orphan_directory|delete_recovery|stale.{0,30}xl\.meta)|"
+            r"(?:orphan_directory|stale.{0,30}xl\.meta).{0,120}BucketNotEmpty",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "22D-adopt-commit-outdated-xlmeta",
+        re.compile(
+            r"AdoptCommit.{0,120}(?:OutdatedXLMeta|(?:witness.only|null\s+conflict).{0,60}"
+            r"(?:fail(?:ed|ure)?|loop(?:ing)?|retry(?:ing)?|unresolved|ambiguous|error))|"
+            r"OutdatedXLMeta.{0,120}AdoptCommit",
+            re.IGNORECASE,
+        ),
+    ),
+)
+DELETE_RECOVERY_STATUS_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("POST", "/background-heal/status"),
+    ("GET", "/delete-recovery/status"),
+    ("GET", "/info"),
+)
+DEFAULT_DELETE_RECOVERY_SETTLE_SECONDS = 15.0
 
 
 admission_policy_commit = "7aac2a2c5b7c882e68c1ce017d8256be2feea27f"
@@ -1869,7 +1921,7 @@ def verify_2x2_quorum(cluster, initial, history) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Ephemeral Spot RSI regression helpers (Bugs #15-#21)
+# Ephemeral Spot RSI regression helpers (Bugs #15-#22)
 # ---------------------------------------------------------------------------
 
 
@@ -2842,6 +2894,809 @@ def verify_delete_bucket_under_concurrent_scanner_activity(
         log_audit["clean"],
         f"{label}: detected Bug #21 movement-gate lock-starvation markers in node logs: "
         f"{log_audit['findings']}",
+    )
+    return evidence
+
+
+def audit_delete_recovery_bug22_logs(logs_by_node: Mapping[int, str]) -> dict[str, object]:
+    """Bug #22 (A/B/C/D) and Bug #15/#18 node log audit for delete-recovery runtime regressions."""
+    findings: list[dict[str, object]] = []
+    for node in sorted(logs_by_node):
+        text = logs_by_node[node] or ""
+        for line in text.splitlines():
+            matched_categories: set[str] = set()
+            for category, pattern in DELETE_RECOVERY_BUG22_PATTERNS:
+                match = pattern.search(line)
+                if match is not None and category not in matched_categories:
+                    matched_categories.add(category)
+                    findings.append({
+                        "node": node,
+                        "category": category,
+                        "token": match.group(0),
+                        "line": line.strip()[:300],
+                    })
+            legacy_match = DELETE_RECOVERY_FAULT_RE.search(line)
+            if legacy_match is not None and "15-18-delete-recovery-fault" not in matched_categories:
+                findings.append({
+                    "node": node,
+                    "category": "15-18-delete-recovery-fault",
+                    "token": legacy_match.group(0),
+                    "line": line.strip()[:300],
+                })
+    return {
+        "clean": len(findings) == 0,
+        "checkedNodes": sorted(logs_by_node),
+        "categories": sorted({str(row["category"]) for row in findings}),
+        "findings": findings,
+    }
+
+
+def _require_non_negative_int(value: object, field: str) -> int:
+    require(
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0,
+        f"delete_recovery_status field {field!r} must be a non-negative integer, got {value!r}",
+    )
+    return int(value)
+
+
+def _find_delete_recovery_section(payload: Mapping[str, object]) -> Mapping[str, object] | None:
+    nested_keys = ("delete_recovery_status", "deleteRecoveryStatus", "delete_recovery", "deleteRecovery")
+    containers: list[Mapping[str, object]] = [payload]
+    for envelope in ("healOperations", "heal_operations", "info", "background"):
+        candidate = payload.get(envelope)
+        if isinstance(candidate, Mapping):
+            containers.append(candidate)
+    for container in containers:
+        for key in nested_keys:
+            section = container.get(key)
+            if isinstance(section, Mapping):
+                return section
+    direct_markers = ("pending_keys", "pendingKeys", "failed", "failed_count", "failedCount")
+    if any(marker in payload for marker in direct_markers):
+        return payload
+    return None
+
+
+def extract_delete_recovery_status(snapshot: Mapping[str, object]) -> dict[str, object]:
+    """Normalize delete_recovery_status counters from top-level or nested Admin JSON snapshots."""
+    require(isinstance(snapshot, Mapping), "delete_recovery_status snapshot must be a JSON object")
+    section = _find_delete_recovery_section(snapshot)
+    require(
+        isinstance(section, Mapping),
+        f"snapshot does not contain a delete_recovery_status section: {sorted(snapshot.keys())!r}",
+    )
+
+    def _first_present(aliases: tuple[str, ...]) -> tuple[bool, object]:
+        for alias in aliases:
+            if alias in section:
+                return True, section[alias]
+        return False, None
+
+    has_pending, raw_pending = _first_present(("pending_keys", "pendingKeys"))
+    require(has_pending, f"delete_recovery_status missing 'pending_keys' field: {sorted(section.keys())!r}")
+    has_failed, raw_failed = _first_present(("failed", "failed_count", "failedCount"))
+    require(has_failed, f"delete_recovery_status missing 'failed' field: {sorted(section.keys())!r}")
+
+    normalized: dict[str, object] = {
+        "pending_keys": _require_non_negative_int(raw_pending, "pending_keys"),
+        "failed": _require_non_negative_int(raw_failed, "failed"),
+    }
+    optional_fields: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("waiting_quorum", ("waiting_quorum", "waitingQuorum", "missing_quorum", "missingQuorum")),
+        ("active", ("active", "active_keys", "activeKeys", "in_flight", "inFlight")),
+        ("completed", ("completed", "recovered", "settled", "succeeded")),
+        (
+            "dropped_stale_bucket",
+            ("dropped_stale_bucket", "droppedStaleBucket", "dropped_bucket_not_found", "dropped"),
+        ),
+        ("blocked", ("blocked", "blocked_keys", "blockedKeys")),
+    )
+    for canonical, aliases in optional_fields:
+        present, raw_value = _first_present(aliases)
+        normalized[canonical] = (
+            _require_non_negative_int(raw_value, canonical)
+            if present and raw_value is not None
+            else None
+        )
+    return normalized
+
+
+def probe_delete_recovery_status(
+    cluster,
+    node: int,
+    *,
+    status_probe: Callable[[int], Mapping[str, object]] | None = None,
+) -> dict[str, object]:
+    """Query a node's delete_recovery_status via status_probe or Admin endpoints."""
+    if status_probe is not None:
+        return extract_delete_recovery_status(status_probe(node))
+
+    admin_fn = getattr(cluster, "admin", None)
+    if callable(admin_fn):
+        attempts: list[dict[str, object]] = []
+        for method, path in DELETE_RECOVERY_STATUS_ENDPOINTS:
+            code, document = admin_fn(node, method, path)
+            if code == 200 and isinstance(document, Mapping) and _find_delete_recovery_section(document) is not None:
+                return extract_delete_recovery_status(document)
+            attempts.append({
+                "method": method,
+                "path": path,
+                "httpStatus": code,
+                "detail": (
+                    "missing delete_recovery_status section"
+                    if code == 200 and isinstance(document, Mapping)
+                    else str(document)[:160]
+                ),
+            })
+        raise AssertionError(
+            f"node{node}: unable to retrieve delete_recovery_status from admin endpoints: {attempts}"
+        )
+
+    return extract_delete_recovery_status(cluster.admin_ok(node, "POST", "/background-heal/status"))
+
+
+def _assert_delete_recovery_settlement(report: Mapping[str, object], label: str) -> None:
+    pending_leaks = report.get("pendingLeaks") or []
+    quorum_stalls = report.get("quorumStalls") or []
+    failed_leaks = report.get("failedLeaks") or []
+    stability_regressions = report.get("stabilityRegressions") or []
+    timeout_seconds = report.get("timeoutSeconds")
+
+    require(
+        not quorum_stalls,
+        f"{label}: MissingQuorum delete-recovery waiters stalled after returning peer online "
+        f"(Bug #22B): {quorum_stalls}",
+    )
+    require(
+        not pending_leaks,
+        f"{label}: delete_recovery_status.pending_keys failed to drain to 0 within {timeout_seconds}s "
+        f"(Bug #22A/Bug #22B pending_keys leak): {pending_leaks}",
+    )
+    require(
+        not failed_leaks,
+        f"{label}: delete_recovery_status.failed incremented during/after bucket deletion or partition recovery "
+        f"(Bug #22A BucketNotFound spin / Bug #22D AdoptCommit loop): {failed_leaks}",
+    )
+    require(
+        not stability_regressions,
+        f"{label}: delete_recovery_status regressed after settlement during stability re-check "
+        f"(Bug #22A stale bucket spin): {stability_regressions}",
+    )
+
+
+def verify_delete_recovery_settled(
+    cluster,
+    nodes: Sequence[int],
+    *,
+    baseline: Mapping[int, Mapping[str, object]] | None = None,
+    restarted_nodes: Collection[int] = (),
+    timeout: float = DEFAULT_DELETE_RECOVERY_SETTLE_SECONDS,
+    poll_interval: float = 0.25,
+    stability_checks: int = 1,
+    label: str = "delete-recovery-settled",
+    status_probe: Callable[[int], Mapping[str, object]] | None = None,
+    write_evidence: bool = True,
+    raise_on_failure: bool = True,
+) -> dict[str, object]:
+    """Verify delete_recovery_status converges cleanly across all nodes (Bug #22A, #22B, #22D).
+
+    Asserts:
+      1. Every node drains pending_keys to 0 (and waiting_quorum to 0 when reported) within timeout.
+      2. No node increments failed above its effective baseline (0 for restarted nodes whose in-memory
+         counters reset on restart; baseline.failed for surviving nodes).
+      3. Stability re-checks confirm zero post-settlement pending_keys or failed growth.
+    """
+    node_list = tuple(nodes)
+    require(len(node_list) >= 1, f"{label}: nodes must not be empty")
+    require(timeout > 0, f"{label}: timeout must be > 0, got {timeout}")
+    require(poll_interval > 0, f"{label}: poll_interval must be > 0, got {poll_interval}")
+    require(stability_checks >= 0, f"{label}: stability_checks must be >= 0, got {stability_checks}")
+
+    restarted = frozenset(restarted_nodes)
+    effective_baseline_failed: dict[int, int] = {}
+    baseline_out: dict[str, dict[str, object]] = {}
+    for node in node_list:
+        if baseline is not None and node in baseline:
+            norm = extract_delete_recovery_status(baseline[node])
+            baseline_out[str(node)] = norm
+            effective_baseline_failed[node] = 0 if node in restarted else int(norm["failed"])
+        else:
+            effective_baseline_failed[node] = 0
+
+    started = time.monotonic()
+    deadline = started + timeout
+    poll_count = 0
+    latest: dict[int, dict[str, object]] = {}
+    settled = False
+
+    while True:
+        poll_count += 1
+        latest = {
+            node: probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+            for node in node_list
+        }
+        all_drained = all(
+            int(latest[node]["pending_keys"]) == 0
+            and (latest[node]["waiting_quorum"] is None or int(latest[node]["waiting_quorum"]) == 0)
+            for node in node_list
+        )
+        if all_drained:
+            settled = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll_interval)
+
+    elapsed = round(time.monotonic() - started, 6)
+
+    stability_samples: list[dict[str, dict[str, object]]] = []
+    stability_regressions: list[dict[str, object]] = []
+    if settled and stability_checks > 0:
+        reference = {node: dict(latest[node]) for node in node_list}
+        for check_index in range(stability_checks):
+            time.sleep(poll_interval)
+            sample = {
+                node: probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+                for node in node_list
+            }
+            stability_samples.append({str(node): sample[node] for node in node_list})
+            for node in node_list:
+                ref = reference[node]
+                cur = sample[node]
+                if (
+                    int(cur["pending_keys"]) != 0
+                    or (cur["waiting_quorum"] is not None and int(cur["waiting_quorum"]) != 0)
+                    or int(cur["failed"]) > int(ref["failed"])
+                ):
+                    stability_regressions.append({
+                        "checkIndex": check_index,
+                        "node": node,
+                        "reference": ref,
+                        "observed": cur,
+                    })
+            latest = sample
+
+    quorum_stalls = [
+        {
+            "node": node,
+            "waitingQuorum": int(latest[node]["waiting_quorum"]),
+            "pendingKeys": int(latest[node]["pending_keys"]),
+        }
+        for node in node_list
+        if latest[node]["waiting_quorum"] is not None and int(latest[node]["waiting_quorum"]) > 0
+    ]
+    pending_leaks = [
+        {"node": node, "pendingKeys": int(latest[node]["pending_keys"])}
+        for node in node_list
+        if int(latest[node]["pending_keys"]) > 0
+    ]
+    failed_leaks = [
+        {
+            "node": node,
+            "baselineFailed": effective_baseline_failed[node],
+            "observedFailed": int(latest[node]["failed"]),
+            "delta": int(latest[node]["failed"]) - effective_baseline_failed[node],
+            "restarted": node in restarted,
+        }
+        for node in node_list
+        if int(latest[node]["failed"]) > effective_baseline_failed[node]
+    ]
+
+    report: dict[str, object] = {
+        "nodes": list(node_list),
+        "restartedNodes": sorted(restarted),
+        "settled": settled and not quorum_stalls and not pending_leaks and not failed_leaks and not stability_regressions,
+        "elapsedSeconds": elapsed,
+        "timeoutSeconds": timeout,
+        "pollCount": poll_count,
+        "baseline": baseline_out,
+        "effectiveBaselineFailed": {str(node): effective_baseline_failed[node] for node in node_list},
+        "after": {str(node): latest[node] for node in node_list},
+        "stabilitySamples": stability_samples,
+        "quorumStalls": quorum_stalls,
+        "pendingLeaks": pending_leaks,
+        "failedLeaks": failed_leaks,
+        "stabilityRegressions": stability_regressions,
+    }
+    if write_evidence and hasattr(cluster, "evidence"):
+        write_json(cluster.evidence / f"{label}.json", report)
+    if raise_on_failure:
+        _assert_delete_recovery_settlement(report, label)
+    return report
+
+
+def verify_delete_bucket_preserves_raw_metadata_less_residue(
+    cluster,
+    node: int,
+    bucket: str,
+    *,
+    residue_injector: Callable[[str], Mapping[str, object]],
+    residue_verifier: Callable[[str, Mapping[str, object]], bool],
+    cleanup: Callable[[str, Mapping[str, object]], None] | None = None,
+    label: str = "bug22c-raw-residue-preservation",
+    write_evidence: bool = True,
+) -> dict[str, object]:
+    """Bug #22C non-destructive contract: ordinary DeleteBucket must reject a bucket containing
+    raw metadata-less residue with HTTP 409 BucketNotEmpty and leave the raw residue untouched."""
+    require(bool(bucket), f"{label}: bucket name must not be empty")
+    with cluster.s3(node) as s3:
+        s3.create_bucket(Bucket=bucket)
+
+    residue_info = dict(residue_injector(bucket))
+    rejected_status: int | None = None
+    rejected_code: str | None = None
+    rejected_message: str | None = None
+    bucket_deleted_destructively = False
+    residue_preserved = False
+    cleaned_up = False
+    cleanup_delete_error: str | None = None
+
+    with cluster.s3(node) as s3:
+        try:
+            s3.delete_bucket(Bucket=bucket)
+            bucket_deleted_destructively = True
+        except ClientError as error:
+            err = error.response.get("Error", {})
+            rejected_status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            rejected_code = str(err.get("Code", "ClientError"))
+            rejected_message = str(err.get("Message", ""))
+
+    residue_preserved = bool(residue_verifier(bucket, residue_info))
+
+    if cleanup is not None and not bucket_deleted_destructively:
+        cleanup(bucket, residue_info)
+        with cluster.s3(node) as s3:
+            try:
+                s3.delete_bucket(Bucket=bucket)
+                cleaned_up = True
+            except ClientError as error:
+                err = error.response.get("Error", {})
+                cleanup_delete_error = f"{err.get('Code', 'ClientError')}: {err.get('Message', '')}"
+            if cleaned_up:
+                try:
+                    s3.head_bucket(Bucket=bucket)
+                except ClientError as error:
+                    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    if status != 404:
+                        cleaned_up = False
+                        cleanup_delete_error = f"HEAD deleted bucket returned HTTP {status} instead of 404"
+                else:
+                    cleaned_up = False
+                    cleanup_delete_error = f"bucket {bucket!r} still existed after post-cleanup DeleteBucket"
+
+    report: dict[str, object] = {
+        "node": node,
+        "bucket": bucket,
+        "residue": residue_info,
+        "rejectedHttpStatus": rejected_status,
+        "rejectedErrorCode": rejected_code,
+        "rejectedMessage": rejected_message,
+        "bucketDeletedDestructively": bucket_deleted_destructively,
+        "residuePreserved": residue_preserved,
+        "cleanedUp": cleaned_up,
+        "cleanupDeleteError": cleanup_delete_error,
+    }
+    if write_evidence and hasattr(cluster, "evidence"):
+        write_json(cluster.evidence / f"{label}.json", report)
+
+    require(
+        not bucket_deleted_destructively,
+        f"{label}: DeleteBucket destructively removed bucket {bucket!r} containing raw metadata-less residue "
+        f"(Bug #22C non-destructive contract violation)",
+    )
+    require(
+        rejected_status == 409 and rejected_code == "BucketNotEmpty",
+        f"{label}: expected HTTP 409 BucketNotEmpty on raw metadata-less residue bucket {bucket!r}, "
+        f"got HTTP {rejected_status} {rejected_code!r}: {rejected_message!r} (Bug #22C)",
+    )
+    require(
+        residue_preserved,
+        f"{label}: DeleteBucket mutated or removed raw metadata-less residue in bucket {bucket!r} "
+        f"(Bug #22C non-destructive contract violation): {residue_info}",
+    )
+    if cleanup is not None:
+        require(
+            cleaned_up and cleanup_delete_error is None,
+            f"{label}: DeleteBucket failed after removing raw metadata-less residue: {cleanup_delete_error}",
+        )
+    return report
+
+
+def verify_burst_overwrite_delete_partition_recovery_cleanup(
+    cluster,
+    active_nodes: Sequence[int],
+    fault_node: int | Sequence[int],
+    *,
+    storm_bucket: str = "regression-bug22-storm",
+    nonempty_bucket: str = "regression-bug22-nonempty",
+    raw_residue_bucket: str | None = None,
+    object_count: int = 8,
+    overwrite_rounds: int = 3,
+    concurrency: int = 4,
+    max_delete_bucket_seconds: float = DEFAULT_DELETE_BUCKET_MAX_SECONDS,
+    max_recovery_settle_seconds: float = DEFAULT_DELETE_RECOVERY_SETTLE_SECONDS,
+    poll_interval: float = 0.25,
+    stability_checks: int = 1,
+    label: str = "bug22-delete-recovery-partition-cleanup",
+    status_probe: Callable[[int], Mapping[str, object]] | None = None,
+    logs_provider: Callable[[Sequence[int]], Mapping[int, str]] | None = None,
+    raw_residue_injector: Callable[[str], Mapping[str, object]] | None = None,
+    raw_residue_verifier: Callable[[str, Mapping[str, object]], bool] | None = None,
+    raw_residue_cleanup: Callable[[str, Mapping[str, object]], None] | None = None,
+) -> dict[str, object]:
+    """Bug #22 (A/B/C/D) live integration & contract gate guarding rustfs/rustfs#9942 (04a97e686).
+
+    Exercises a concurrent burst overwrite+delete storm across a remote-peer partition and heal,
+    immediately followed (with zero sleep and no manual heal) by ordinary DeleteBucket:
+      - Bug #22A: stale delete_recovery_runtime hints for the deleted storm bucket drop cleanly on
+        BucketNotFound instead of leaking pending_keys or spinning failed.
+      - Bug #22B: returning partitioned remote peer(s) wake MissingQuorum waiters across sets via
+        zero-RPC runtime_state polling within max_recovery_settle_seconds.
+      - Bug #22C: immediate ordinary DeleteBucket settles pending delete-recovery residue
+        (orphan_directory / stale peer xl.meta) non-destructively (HTTP 204, zero spurious 409
+        BucketNotEmpty) while real non-empty buckets and raw metadata-less residue buckets still
+        return HTTP 409 BucketNotEmpty and preserve their data untouched.
+      - Bug #22D: multi-generation overwrite+delete across partition heal converges via per-copy
+        receipt peer selection and clean witness-only null conflict classification with zero
+        AdoptCommit OutdatedXLMeta retry loops and zero zombie resurrection.
+    """
+    nodes = tuple(active_nodes)
+    if isinstance(fault_node, int) and not isinstance(fault_node, bool):
+        fault_nodes: tuple[int, ...] = (fault_node,)
+    else:
+        fault_nodes = tuple(fault_node)
+    require(
+        len(fault_nodes) >= 1 and all(isinstance(n, int) and not isinstance(n, bool) and n in nodes for n in fault_nodes),
+        f"{label}: fault_node {fault_node!r} must be a non-empty subset of active_nodes {nodes!r}",
+    )
+    surviving_nodes = tuple(node for node in nodes if node not in fault_nodes)
+    require(len(surviving_nodes) >= 1, f"{label}: need at least one surviving node outside fault_nodes={fault_nodes!r}")
+    coordinator = surviving_nodes[0]
+    require(storm_bucket != nonempty_bucket, f"{label}: storm_bucket and nonempty_bucket must differ")
+    require(object_count >= 2, f"{label}: object_count must be >= 2, got {object_count}")
+    require(overwrite_rounds >= 2, f"{label}: overwrite_rounds must be >= 2, got {overwrite_rounds}")
+    require(concurrency >= 1, f"{label}: concurrency must be >= 1, got {concurrency}")
+    require(max_delete_bucket_seconds > 0, f"{label}: max_delete_bucket_seconds must be > 0")
+    require(max_recovery_settle_seconds > 0, f"{label}: max_recovery_settle_seconds must be > 0")
+    require(poll_interval > 0, f"{label}: poll_interval must be > 0")
+    if raw_residue_bucket is not None:
+        require(
+            raw_residue_injector is not None and raw_residue_verifier is not None,
+            f"{label}: raw_residue_bucket requires both raw_residue_injector and raw_residue_verifier",
+        )
+
+    baseline_status = {
+        node: probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+        for node in nodes
+    }
+
+    keys = tuple(f"storm/obj-{idx:03d}.bin" for idx in range(object_count))
+    split = object_count // 2
+    during_fault_keys = keys[:split]
+    after_rejoin_keys = keys[split:]
+
+    preserved_key = "live/must-survive.bin"
+    preserved_body = hashlib.shake_128(f"bug22-preserved-{nonempty_bucket}".encode()).digest(20480)
+    preserved_sha256 = hashlib.sha256(preserved_body).hexdigest()
+    transient_key = "transient/deleted-during-partition.bin"
+
+    # Seed initial generation-0 corpus on all peers before partition injection.
+    with cluster.s3(coordinator) as s3:
+        s3.create_bucket(Bucket=storm_bucket)
+        for key in keys:
+            s3.put_object(
+                Bucket=storm_bucket,
+                Key=key,
+                Body=hashlib.shake_128(f"bug22-{storm_bucket}-{key}-gen0".encode()).digest(12288),
+            )
+        s3.create_bucket(Bucket=nonempty_bucket)
+        s3.put_object(Bucket=nonempty_bucket, Key=preserved_key, Body=preserved_body)
+        s3.put_object(
+            Bucket=nonempty_bucket,
+            Key=transient_key,
+            Body=hashlib.shake_128(b"bug22-transient-gen0").digest(8192),
+        )
+
+    worker_count = min(concurrency, max(len(keys), 1))
+
+    def _burst_overwrite_key(key: str) -> None:
+        with cluster.s3(coordinator) as client:
+            for round_idx in range(1, overwrite_rounds + 1):
+                body = hashlib.shake_128(
+                    f"bug22-{storm_bucket}-{key}-gen{round_idx}".encode()
+                ).digest(12288 + round_idx * 4096)
+                client.put_object(Bucket=storm_bucket, Key=key, Body=body)
+
+    def _delete_key(bucket_name: str, key: str) -> None:
+        with cluster.s3(coordinator) as client:
+            client.delete_object(Bucket=bucket_name, Key=key)
+
+    # Inject remote peer partition/outage, run multi-generation overwrite+delete burst,
+    # then immediately heal the partition.
+    cluster.stop(fault_nodes)
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            for future in [pool.submit(_burst_overwrite_key, key) for key in keys]:
+                future.result()
+            for future in [pool.submit(_delete_key, storm_bucket, key) for key in during_fault_keys]:
+                future.result()
+        with cluster.s3(coordinator) as s3:
+            s3.put_object(
+                Bucket=nonempty_bucket,
+                Key=transient_key,
+                Body=hashlib.shake_128(b"bug22-transient-gen1").digest(16384),
+            )
+            s3.delete_object(Bucket=nonempty_bucket, Key=transient_key)
+    finally:
+        cluster.start(fault_nodes)
+        cluster.wait_ready(nodes)
+
+    # Immediately delete remaining keys post-rejoin (divergent gen-0 on returning peers vs
+    # gen-N on surviving peers -> exercises Bug #22D AdoptCommit + Bug #22C residue settlement).
+    with ThreadPoolExecutor(max_workers=min(concurrency, len(after_rejoin_keys))) as pool:
+        for future in [pool.submit(_delete_key, storm_bucket, key) for key in after_rejoin_keys]:
+            future.result()
+
+    # Immediate ordinary DeleteBucket with ZERO sleep and NO manual heal (Bug #22C).
+    storm_delete: dict[str, object] = {
+        "bucket": storm_bucket,
+        "deleted": False,
+        "httpStatus": None,
+        "errorCode": None,
+        "error": None,
+        "elapsedSeconds": None,
+        "maxAllowedSeconds": max_delete_bucket_seconds,
+        "headBucketStatuses": {},
+    }
+    delete_started = time.monotonic()
+    with cluster.s3(coordinator) as s3:
+        try:
+            s3.delete_bucket(Bucket=storm_bucket)
+            storm_delete["elapsedSeconds"] = round(time.monotonic() - delete_started, 6)
+            storm_delete["httpStatus"] = 204
+            storm_delete["deleted"] = True
+        except ClientError as error:
+            storm_delete["elapsedSeconds"] = round(time.monotonic() - delete_started, 6)
+            err = error.response.get("Error", {})
+            storm_delete["httpStatus"] = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            storm_delete["errorCode"] = str(err.get("Code", "ClientError"))
+            storm_delete["error"] = f"{storm_delete['errorCode']}: {err.get('Message', '')}"
+        except (ReadTimeoutError, EndpointConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+            storm_delete["elapsedSeconds"] = round(time.monotonic() - delete_started, 6)
+            storm_delete["errorCode"] = type(error).__name__
+            storm_delete["error"] = str(error)
+
+    if storm_delete["deleted"]:
+        head_statuses: dict[str, object] = {}
+        for node in nodes:
+            with cluster.s3(node) as s3:
+                try:
+                    s3.head_bucket(Bucket=storm_bucket)
+                    head_statuses[str(node)] = 200
+                except ClientError as error:
+                    head_statuses[str(node)] = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                except (ReadTimeoutError, EndpointConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+                    head_statuses[str(node)] = f"{type(error).__name__}: {error}"
+        storm_delete["headBucketStatuses"] = head_statuses
+    else:
+        # Capture immediate diagnostic telemetry and logs before failing loudly on Bug #22C.
+        diag_status: dict[str, object] = {}
+        for node in nodes:
+            try:
+                diag_status[str(node)] = probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+            except Exception as exc:
+                diag_status[str(node)] = {"error": str(exc)}
+        logs = logs_provider(nodes) if logs_provider is not None else cluster.node_logs(nodes)
+        log_audit = audit_delete_recovery_bug22_logs(logs)
+        evidence = {
+            "nodes": list(nodes),
+            "coordinator": coordinator,
+            "faultNodes": list(fault_nodes),
+            "objectCount": object_count,
+            "overwriteRounds": overwrite_rounds,
+            "stormDelete": storm_delete,
+            "diagnosticDeleteRecoveryStatus": diag_status,
+            "logAudit": log_audit,
+        }
+        write_json(cluster.evidence / f"{label}.json", evidence)
+        if storm_delete["errorCode"] == "BucketNotEmpty" or storm_delete["httpStatus"] == 409:
+            raise AssertionError(
+                f"{label}: immediate ordinary DeleteBucket({storm_bucket!r}) after burst overwrite+delete "
+                f"storm and partition recovery spuriously returned HTTP {storm_delete['httpStatus']} "
+                f"BucketNotEmpty (Bug #22C): {storm_delete['error']}; status={diag_status}"
+            )
+        raise AssertionError(
+            f"{label}: immediate ordinary DeleteBucket({storm_bucket!r}) failed unexpectedly (Bug #22): "
+            f"{storm_delete['error']}"
+        )
+
+    # Non-destructive contract on real non-empty bucket (Bug #22C): must reject with 409 BucketNotEmpty
+    # while preserving the live object intact and keeping transient_key deleted across every peer.
+    nonempty_report: dict[str, object] = {
+        "bucket": nonempty_bucket,
+        "preservedKey": preserved_key,
+        "preservedSha256": preserved_sha256,
+        "transientKey": transient_key,
+        "rejectedHttpStatus": None,
+        "rejectedErrorCode": None,
+        "rejectedMessage": None,
+        "deletedDestructively": False,
+        "preservedVerifiedNodes": [],
+        "resurrectionFindings": [],
+        "cleanedUp": False,
+        "cleanupError": None,
+    }
+    with cluster.s3(coordinator) as s3:
+        try:
+            s3.delete_bucket(Bucket=nonempty_bucket)
+            nonempty_report["deletedDestructively"] = True
+        except ClientError as error:
+            err = error.response.get("Error", {})
+            nonempty_report["rejectedHttpStatus"] = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            nonempty_report["rejectedErrorCode"] = str(err.get("Code", "ClientError"))
+            nonempty_report["rejectedMessage"] = str(err.get("Message", ""))
+
+    if not nonempty_report["deletedDestructively"]:
+        for node in nodes:
+            with cluster.s3(node) as s3:
+                try:
+                    obj = s3.get_object(Bucket=nonempty_bucket, Key=preserved_key)["Body"]
+                    try:
+                        actual_sha256 = hashlib.sha256(obj.read()).hexdigest()
+                    finally:
+                        obj.close()
+                    if actual_sha256 == preserved_sha256:
+                        nonempty_report["preservedVerifiedNodes"].append(node)
+                    else:
+                        nonempty_report["resurrectionFindings"].append({
+                            "node": node,
+                            "key": preserved_key,
+                            "reason": f"preserved object SHA-256 mismatch: {actual_sha256} != {preserved_sha256}",
+                        })
+                except ClientError as error:
+                    err = error.response.get("Error", {})
+                    nonempty_report["resurrectionFindings"].append({
+                        "node": node,
+                        "key": preserved_key,
+                        "reason": f"GET preserved object failed: {err.get('Code', 'ClientError')}: {err.get('Message', '')}",
+                    })
+                try:
+                    s3.head_object(Bucket=nonempty_bucket, Key=transient_key)
+                except ClientError as error:
+                    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    if status != 404:
+                        nonempty_report["resurrectionFindings"].append({
+                            "node": node,
+                            "key": transient_key,
+                            "reason": f"HEAD deleted transient key returned HTTP {status} instead of 404",
+                        })
+                else:
+                    nonempty_report["resurrectionFindings"].append({
+                        "node": node,
+                        "key": transient_key,
+                        "reason": "resurrected deleted transient key after partition rejoin (Bug #22D)",
+                    })
+                listed = [item["Key"] for item in s3.list_objects_v2(Bucket=nonempty_bucket).get("Contents", [])]
+                if listed != [preserved_key]:
+                    nonempty_report["resurrectionFindings"].append({
+                        "node": node,
+                        "key": transient_key,
+                        "reason": f"LIST returned {listed!r} instead of {[preserved_key]!r}",
+                    })
+
+        # Now delete the live object and confirm ordinary DeleteBucket succeeds cleanly.
+        with cluster.s3(coordinator) as s3:
+            s3.delete_object(Bucket=nonempty_bucket, Key=preserved_key)
+            try:
+                s3.delete_bucket(Bucket=nonempty_bucket)
+                nonempty_report["cleanedUp"] = True
+            except ClientError as error:
+                err = error.response.get("Error", {})
+                nonempty_report["cleanupError"] = f"{err.get('Code', 'ClientError')}: {err.get('Message', '')}"
+            if nonempty_report["cleanedUp"]:
+                try:
+                    s3.head_bucket(Bucket=nonempty_bucket)
+                except ClientError as error:
+                    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    if status != 404:
+                        nonempty_report["cleanedUp"] = False
+                        nonempty_report["cleanupError"] = f"HEAD deleted nonempty_bucket returned HTTP {status}"
+                else:
+                    nonempty_report["cleanedUp"] = False
+                    nonempty_report["cleanupError"] = f"{nonempty_bucket!r} still existed after DeleteBucket"
+
+    raw_residue_report: dict[str, object] | None = None
+    raw_residue_error: AssertionError | None = None
+    if raw_residue_bucket is not None:
+        try:
+            raw_residue_report = verify_delete_bucket_preserves_raw_metadata_less_residue(
+                cluster,
+                coordinator,
+                raw_residue_bucket,
+                residue_injector=raw_residue_injector,
+                residue_verifier=raw_residue_verifier,
+                cleanup=raw_residue_cleanup,
+                label=f"{label}-raw-residue",
+                write_evidence=False,
+            )
+        except AssertionError as error:
+            raw_residue_error = error
+            raw_residue_report = {"bucket": raw_residue_bucket, "error": str(error)}
+
+    recovery_settlement = verify_delete_recovery_settled(
+        cluster,
+        nodes,
+        baseline=baseline_status,
+        restarted_nodes=fault_nodes,
+        timeout=max_recovery_settle_seconds,
+        poll_interval=poll_interval,
+        stability_checks=stability_checks,
+        label=f"{label}-recovery-status",
+        status_probe=status_probe,
+        write_evidence=False,
+        raise_on_failure=False,
+    )
+    logs = logs_provider(nodes) if logs_provider is not None else cluster.node_logs(nodes)
+    log_audit = audit_delete_recovery_bug22_logs(logs)
+
+    evidence = {
+        "nodes": list(nodes),
+        "coordinator": coordinator,
+        "faultNodes": list(fault_nodes),
+        "objectCount": object_count,
+        "overwriteRounds": overwrite_rounds,
+        "duringFaultKeys": list(during_fault_keys),
+        "afterRejoinKeys": list(after_rejoin_keys),
+        "stormDelete": storm_delete,
+        "nonEmptyBucket": nonempty_report,
+        "rawResidueBucket": raw_residue_report,
+        "recoverySettlement": recovery_settlement,
+        "logAudit": log_audit,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+
+    require(
+        float(storm_delete["elapsedSeconds"]) <= max_delete_bucket_seconds,
+        f"{label}: immediate DeleteBucket({storm_bucket!r}) took {storm_delete['elapsedSeconds']}s, "
+        f"exceeding bound {max_delete_bucket_seconds:.3f}s (Bug #22B/Bug #22C/Bug #22D)",
+    )
+    lingering_storm_nodes = {
+        node: status
+        for node, status in storm_delete["headBucketStatuses"].items()
+        if status != 404
+    }
+    require(
+        not lingering_storm_nodes,
+        f"{label}: deleted storm bucket {storm_bucket!r} still existed on node(s) {lingering_storm_nodes} (Bug #22C/Bug #22D)",
+    )
+    require(
+        not nonempty_report["deletedDestructively"],
+        f"{label}: DeleteBucket destructively deleted real non-empty bucket {nonempty_bucket!r} "
+        f"(Bug #22C non-destructive contract violation)",
+    )
+    require(
+        nonempty_report["rejectedHttpStatus"] == 409 and nonempty_report["rejectedErrorCode"] == "BucketNotEmpty",
+        f"{label}: real non-empty bucket {nonempty_bucket!r} returned HTTP {nonempty_report['rejectedHttpStatus']} "
+        f"{nonempty_report['rejectedErrorCode']!r} instead of 409 BucketNotEmpty (Bug #22C)",
+    )
+    require(
+        not nonempty_report["resurrectionFindings"]
+        and len(nonempty_report["preservedVerifiedNodes"]) == len(nodes),
+        f"{label}: non-empty bucket preservation or anti-resurrection check failed (Bug #22C/Bug #22D): "
+        f"{nonempty_report['resurrectionFindings']}",
+    )
+    require(
+        nonempty_report["cleanedUp"] and nonempty_report["cleanupError"] is None,
+        f"{label}: DeleteBucket({nonempty_bucket!r}) failed after deleting last live object (Bug #22C): "
+        f"{nonempty_report['cleanupError']}",
+    )
+    if raw_residue_error is not None:
+        raise raw_residue_error
+    _assert_delete_recovery_settlement(recovery_settlement, label)
+    require(
+        log_audit["clean"],
+        f"{label}: detected Bug #22 delete-recovery regression markers in node logs "
+        f"({log_audit['categories']}): {log_audit['findings']}",
     )
     return evidence
 

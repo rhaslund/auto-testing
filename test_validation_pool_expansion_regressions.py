@@ -1,6 +1,6 @@
-"""Regression tests for RustFS pool-expansion production bugs #15-#21.
+"""Regression tests for RustFS pool-expansion production bugs #15-#22.
 
-Covers the seven production defects uncovered during the ephemeral Aliyun Spot
+Covers the eight production defects uncovered during the ephemeral Aliyun Spot
 RSI validation campaign:
   - Bug #15 & #18: Unversioned overwrite-then-delete under partition/lagging-disk
     fault followed by mandatory DeleteBucket cleanup (detecting BucketNotEmpty,
@@ -22,11 +22,26 @@ RSI validation campaign:
     and ScannerActivity RPCs (usage_persist_task_timed_out) while a 60s
     scanner_publication_lease read guard is held (fixed in rustfs/rustfs commit
     4791d5cbe via non-blocking try_refresh_pool_status_meta()).
+  - Bug #22 (A/B/C/D): Delete-recovery runtime and immediate DeleteBucket cleanup
+    after burst overwrite+delete storms and partition recovery (fixed in
+    rustfs/rustfs#9942 commit 04a97e686):
+      * 22A: stale delete_recovery_runtime hints for deleted/retired buckets drop
+        cleanly on BucketNotFound instead of leaking pending_keys or spinning failed.
+      * 22B: returning partitioned remote peers immediately wake MissingQuorum
+        delete-recovery waiters across sets via zero-RPC runtime_state polling.
+      * 22C: ordinary DeleteBucket immediately after deleting objects across a
+        partition heal settles pending delete-recovery residue (orphan_directory /
+        stale peer xl.meta) non-destructively instead of spuriously returning 409
+        BucketNotEmpty, while real non-empty buckets and raw metadata-less residue
+        still return 409 BucketNotEmpty untouched.
+      * 22D: AdoptCommit selects a per-copy matching receipt peer and classifies
+        witness-only null conflicts cleanly instead of looping on OutdatedXLMeta.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import socket
@@ -435,6 +450,277 @@ class _ConcurrentScannerDeleteCluster:
                     parent.buckets.pop(Bucket, None)
                     parent.events.append(("delete_bucket", node, Bucket))
                 return {}
+
+            def head_bucket(self, Bucket):
+                with parent._lock:
+                    exists = Bucket in parent.buckets
+                if not exists:
+                    raise _client_error(404, "NoSuchBucket")
+                return {}
+
+        return type("Session", (), {
+            "__enter__": lambda _self: _Client(),
+            "__exit__": lambda _self, *_args: False,
+        })()
+
+
+class _PartitionDeleteRecoveryCluster:
+    """Thread-safe multi-node/multi-set S3 + Admin simulator for Bug #22 (A/B/C/D) testing."""
+
+    def __init__(
+        self,
+        evidence: Path,
+        nodes: tuple[int, ...],
+        *,
+        baseline_failed_by_node: dict[int, int] | None = None,
+        spurious_409_on_storm_delete: bool = False,
+        delete_bucket_delay_seconds: float = 0.0,
+        allow_destructive_nonempty_delete: bool = False,
+        corrupt_preserved_key: bool = False,
+        allow_destructive_raw_residue_delete: bool = False,
+        wipe_raw_residue_on_409: bool = False,
+        leak_pending_keys_by_node: dict[int, int] | None = None,
+        stall_missing_quorum_by_node: dict[int, int] | None = None,
+        spin_failed_on_delete_by_node: dict[int, int] | None = None,
+        spin_failed_after_settle_by_node: dict[int, int] | None = None,
+        resurrect_transient_on_nodes: tuple[int, ...] = (),
+        settle_polls_required: int = 2,
+        status_endpoint: str = "/background-heal/status",
+        logs_by_node: dict[int, str] | None = None,
+    ):
+        self.evidence = evidence
+        self.nodes = nodes
+        self._lock = threading.Lock()
+        self.stopped: set[int] = set()
+        self.healed_once = False
+        self.storm_deleted = False
+        self.events: list[tuple] = []
+        self.buckets: dict[str, dict[str, bytes]] = {}
+        self.pending_residue: dict[str, set[str]] = {}
+        self.raw_residue_dirs: dict[str, Path] = {}
+        self.spurious_409_on_storm_delete = spurious_409_on_storm_delete
+        self.delete_bucket_delay_seconds = delete_bucket_delay_seconds
+        self.allow_destructive_nonempty_delete = allow_destructive_nonempty_delete
+        self.corrupt_preserved_key = corrupt_preserved_key
+        self.allow_destructive_raw_residue_delete = allow_destructive_raw_residue_delete
+        self.wipe_raw_residue_on_409 = wipe_raw_residue_on_409
+        self.leak_pending_keys_by_node = leak_pending_keys_by_node or {}
+        self.stall_missing_quorum_by_node = stall_missing_quorum_by_node or {}
+        self.spin_failed_on_delete_by_node = spin_failed_on_delete_by_node or {}
+        self.spin_failed_after_settle_by_node = spin_failed_after_settle_by_node or {}
+        self.resurrect_transient_on_nodes = frozenset(resurrect_transient_on_nodes)
+        self.settle_polls_required = settle_polls_required
+        self.status_endpoint = status_endpoint
+        self._post_heal_polls: dict[int, int] = {node: 0 for node in nodes}
+        self._settled_nodes: set[int] = set()
+        self._logs = logs_by_node or {
+            node: (
+                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime dropped stale hint on BucketNotFound\n"
+                "DEBUG rustfs::ecstore::delete_recovery: runtime_state peer online, waking MissingQuorum waiters\n"
+                "INFO rustfs::ecstore: DeleteBucket settled pending delete_recovery orphan_directory residue\n"
+                "DEBUG rustfs::ecstore::delete_recovery: AdoptCommit selected per-copy matching receipt peer; "
+                "classified witness-only null conflict cleanly\n"
+            )
+            for node in nodes
+        }
+        base_failed = baseline_failed_by_node or {}
+        self.status_by_node: dict[int, dict[str, int]] = {
+            node: {
+                "pending_keys": 0,
+                "failed": base_failed.get(node, 0),
+                "waiting_quorum": 0,
+                "completed": 0,
+                "dropped_stale_bucket": 0,
+            }
+            for node in nodes
+        }
+
+    def register_raw_residue_dir(self, bucket: str, directory: Path) -> None:
+        with self._lock:
+            self.raw_residue_dirs[bucket] = directory
+
+    def stop(self, nodes):
+        with self._lock:
+            for node in nodes:
+                self.stopped.add(node)
+                self.events.append(("stop", node))
+
+    def start(self, nodes):
+        with self._lock:
+            for node in nodes:
+                self.stopped.discard(node)
+                # Process restart resets in-memory delete_recovery_runtime counters to 0.
+                self.status_by_node[node]["failed"] = 0
+                self.status_by_node[node]["pending_keys"] = 0
+                self.status_by_node[node]["waiting_quorum"] = 0
+                self.events.append(("start", node))
+
+    def wait_ready(self, nodes):
+        with self._lock:
+            self.healed_once = True
+            self.events.append(("wait_ready", tuple(nodes)))
+            # Bug #22B: returning remote peers immediately wake MissingQuorum waiters across sets
+            # unless a stall is explicitly injected.
+            for node in self.nodes:
+                if node in self.stall_missing_quorum_by_node:
+                    self.status_by_node[node]["waiting_quorum"] = self.stall_missing_quorum_by_node[node]
+                    self.status_by_node[node]["pending_keys"] = max(
+                        self.status_by_node[node]["pending_keys"],
+                        self.stall_missing_quorum_by_node[node],
+                    )
+                else:
+                    self.status_by_node[node]["waiting_quorum"] = 0
+
+    def node_logs(self, nodes):
+        return {node: self._logs.get(node, "") for node in nodes}
+
+    def admin(self, node: int, method: str, path: str, _body=None):
+        with self._lock:
+            if path != self.status_endpoint:
+                return 404, {"error": f"endpoint {method} {path} not configured"}
+            st = self.status_by_node[node]
+            if self.healed_once and self.storm_deleted:
+                self._post_heal_polls[node] += 1
+                poll_no = self._post_heal_polls[node]
+                if node in self.spin_failed_on_delete_by_node and poll_no == 1:
+                    st["failed"] += self.spin_failed_on_delete_by_node[node]
+                if node in self.stall_missing_quorum_by_node:
+                    st["waiting_quorum"] = self.stall_missing_quorum_by_node[node]
+                    st["pending_keys"] = max(st["pending_keys"], self.stall_missing_quorum_by_node[node])
+                elif node in self.leak_pending_keys_by_node:
+                    st["pending_keys"] = self.leak_pending_keys_by_node[node]
+                elif poll_no >= self.settle_polls_required:
+                    if node in self._settled_nodes and node in self.spin_failed_after_settle_by_node:
+                        st["failed"] += self.spin_failed_after_settle_by_node[node]
+                    st["completed"] += st["pending_keys"]
+                    st["pending_keys"] = 0
+                    st["waiting_quorum"] = 0
+                    self._settled_nodes.add(node)
+            snapshot = dict(st)
+
+        if path == "/background-heal/status":
+            return 200, {"state": "idle", "delete_recovery_status": snapshot}
+        if path == "/delete-recovery/status":
+            return 200, snapshot
+        if path == "/info":
+            return 200, {"info": {"deleteRecoveryStatus": {
+                "pendingKeys": snapshot["pending_keys"],
+                "failedCount": snapshot["failed"],
+                "waitingQuorum": snapshot["waiting_quorum"],
+                "completed": snapshot["completed"],
+                "droppedStaleBucket": snapshot["dropped_stale_bucket"],
+            }}}
+        return 200, snapshot
+
+    def s3(self, node: int):
+        parent = self
+
+        class _Client:
+            def create_bucket(self, Bucket):
+                with parent._lock:
+                    parent.buckets[Bucket] = {}
+                    parent.pending_residue[Bucket] = set()
+                    parent.events.append(("create_bucket", node, Bucket))
+                return {}
+
+            def put_object(self, Bucket, Key, Body):
+                with parent._lock:
+                    parent.buckets.setdefault(Bucket, {})[Key] = Body
+                    parent.events.append(("put_object", node, Bucket, Key, len(Body), sorted(parent.stopped)))
+                return {}
+
+            def delete_object(self, Bucket, Key):
+                with parent._lock:
+                    parent.buckets.setdefault(Bucket, {}).pop(Key, None)
+                    if parent.stopped or parent.healed_once:
+                        parent.pending_residue.setdefault(Bucket, set()).add(Key)
+                        for peer in parent.nodes:
+                            if peer not in parent.stopped:
+                                parent.status_by_node[peer]["pending_keys"] += 1
+                                if parent.stopped:
+                                    parent.status_by_node[peer]["waiting_quorum"] += 1
+                    parent.events.append(("delete_object", node, Bucket, Key, sorted(parent.stopped)))
+                return {}
+
+            def get_object(self, Bucket, Key):
+                with parent._lock:
+                    data = parent.buckets.get(Bucket, {}).get(Key)
+                if data is None:
+                    raise _client_error(404, "NoSuchKey")
+                return {"Body": io.BytesIO(data)}
+
+            def head_object(self, Bucket, Key):
+                with parent._lock:
+                    if (
+                        parent.healed_once
+                        and node in parent.resurrect_transient_on_nodes
+                        and Key.startswith("transient/")
+                    ):
+                        return {"ContentLength": 8192}
+                    data = parent.buckets.get(Bucket, {}).get(Key)
+                if data is None:
+                    raise _client_error(404, "NotFound")
+                return {"ContentLength": len(data)}
+
+            def list_objects_v2(self, Bucket):
+                with parent._lock:
+                    keys = sorted(parent.buckets.get(Bucket, {}))
+                    if (
+                        parent.healed_once
+                        and node in parent.resurrect_transient_on_nodes
+                        and Bucket != "regression-bug22-storm"
+                        and "transient/deleted-during-partition.bin" not in keys
+                    ):
+                        keys = sorted(keys + ["transient/deleted-during-partition.bin"])
+                return {"Contents": [{"Key": key} for key in keys]} if keys else {}
+
+            def delete_bucket(self, Bucket):
+                if parent.delete_bucket_delay_seconds > 0 and Bucket.endswith("storm"):
+                    time.sleep(parent.delete_bucket_delay_seconds)
+                with parent._lock:
+                    parent.events.append(("delete_bucket", node, Bucket))
+                    live_objects = parent.buckets.get(Bucket, {})
+                    if live_objects:
+                        if parent.allow_destructive_nonempty_delete:
+                            parent.buckets.pop(Bucket, None)
+                            parent.pending_residue.pop(Bucket, None)
+                            return {}
+                        if parent.corrupt_preserved_key:
+                            for live_key in list(live_objects):
+                                live_objects[live_key] = b"corrupted-by-delete-bucket"
+                        raise _client_error(409, "BucketNotEmpty", "The bucket you tried to delete is not empty")
+
+                    raw_dir = parent.raw_residue_dirs.get(Bucket)
+                    if raw_dir is not None and raw_dir.exists():
+                        raw_files = [path for path in raw_dir.rglob("*") if path.is_file()]
+                        if raw_files:
+                            if parent.allow_destructive_raw_residue_delete:
+                                for path in raw_files:
+                                    path.unlink()
+                                parent.buckets.pop(Bucket, None)
+                                parent.pending_residue.pop(Bucket, None)
+                                return {}
+                            if parent.wipe_raw_residue_on_409:
+                                for path in raw_files:
+                                    path.unlink()
+                            raise _client_error(409, "BucketNotEmpty", "Bucket contains raw non-object files")
+
+                    residue = parent.pending_residue.get(Bucket, set())
+                    if residue and parent.spurious_409_on_storm_delete:
+                        raise _client_error(
+                            409,
+                            "BucketNotEmpty",
+                            "The bucket you tried to delete is not empty (orphan_directory residue)",
+                        )
+
+                    # Bug #22C + #22A: settle delete-recovery residue non-destructively and drop stale hints.
+                    if residue:
+                        for peer in parent.nodes:
+                            parent.status_by_node[peer]["dropped_stale_bucket"] += len(residue)
+                    parent.pending_residue.pop(Bucket, None)
+                    parent.buckets.pop(Bucket, None)
+                    parent.storm_deleted = True
+                    return {}
 
             def head_bucket(self, Bucket):
                 with parent._lock:
@@ -1219,6 +1505,508 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
             saved = json.loads((root / "bug21-scanner-error.json").read_text())
             self.assertGreaterEqual(len(saved["scannerErrors"]), 1)
             self.assertIn("503", saved["scannerErrors"][0]["error"])
+
+    # ------------------------------------------------------------------
+    # Bug #22 (A/B/C/D): Delete-recovery runtime & immediate DeleteBucket
+    # ------------------------------------------------------------------
+
+    def test_bug22_clean_logs_and_log_audit_catches_22a_22b_22c_22d_and_15_18_markers(self):
+        # Healthy post-04a97e686 logs — including expected BucketNotFound hint drops,
+        # runtime_state MissingQuorum wakeups, non-destructive orphan_directory settlement,
+        # legitimate 409 BucketNotEmpty on non-empty/raw-residue buckets, and clean AdoptCommit
+        # witness-only null conflict classification — must audit clean without false positives.
+        healthy_logs = {
+            1: (
+                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime dropped stale hint on BucketNotFound\n"
+                "DEBUG rustfs::ecstore::delete_recovery: BucketNotFound for retired bucket; discarded cleanly pending_keys=0\n"
+                "DEBUG rustfs::ecstore::delete_recovery: remote peer online via runtime_state; waking MissingQuorum waiters\n"
+            ),
+            2: (
+                "INFO rustfs::ecstore: DeleteBucket settled pending delete_recovery orphan_directory residue non-destructively\n"
+                "INFO rustfs::s3: DeleteBucket rejected non-empty bucket regression-bug22-nonempty with 409 BucketNotEmpty\n"
+                "INFO rustfs::s3: DeleteBucket returned 409 BucketNotEmpty preserving raw metadata-less residue\n"
+            ),
+            4: (
+                "DEBUG rustfs::ecstore::delete_recovery: AdoptCommit selected per-copy matching receipt peer; "
+                "classified witness-only null conflict cleanly\n"
+                "INFO rustfs::ecstore::delete_recovery: MissingQuorum waiter resumed cleanly across sets\n"
+            ),
+        }
+        clean_audit = gate.audit_delete_recovery_bug22_logs(healthy_logs)
+        self.assertTrue(clean_audit["clean"])
+        self.assertEqual(clean_audit["checkedNodes"], [1, 2, 4])
+        self.assertEqual(clean_audit["categories"], [])
+        self.assertEqual(clean_audit["findings"], [])
+
+        regression_cases = (
+            (
+                "22A-stale-bucket-spin",
+                1,
+                "WARN rustfs::ecstore::delete_recovery: delete_recovery_runtime failed on BucketNotFound pending_keys=4",
+            ),
+            (
+                "22A-stale-bucket-spin",
+                2,
+                "ERROR rustfs::ecstore::delete_recovery: delete_recovery requeued hint after BucketNotFound",
+            ),
+            (
+                "22B-missing-quorum-stall",
+                5,
+                "WARN rustfs::ecstore::delete_recovery: MissingQuorum waiter stalled across sets after peer rejoin",
+            ),
+            (
+                "22C-delete-bucket-residue-409",
+                1,
+                "WARN rustfs::s3: DeleteBucket returned 409 BucketNotEmpty due to orphan_directory residue",
+            ),
+            (
+                "22C-delete-bucket-residue-409",
+                3,
+                "ERROR rustfs::ecstore: delete_bucket rejected with BucketNotEmpty: stale peer xl.meta",
+            ),
+            (
+                "22D-adopt-commit-outdated-xlmeta",
+                4,
+                "WARN rustfs::ecstore::delete_recovery: AdoptCommit failed with OutdatedXLMeta; retrying",
+            ),
+            (
+                "22D-adopt-commit-outdated-xlmeta",
+                8,
+                "ERROR rustfs::ecstore::delete_recovery: AdoptCommit witness-only null conflict unresolved",
+            ),
+            (
+                "15-18-delete-recovery-fault",
+                4,
+                "WARN rustfs::ecstore: blocked_delete_generation_conflict on lagging peer",
+            ),
+        )
+        for expected_category, offending_node, log_line in regression_cases:
+            with self.subTest(category=expected_category, node=offending_node):
+                logs = {n: "INFO healthy\n" for n in (1, 2, 3, 4, 5, 8)}
+                logs[offending_node] = f"{log_line}\n"
+                audit = gate.audit_delete_recovery_bug22_logs(logs)
+                self.assertFalse(audit["clean"])
+                self.assertIn(expected_category, audit["categories"])
+                self.assertTrue(
+                    any(row["node"] == offending_node and row["category"] == expected_category for row in audit["findings"])
+                )
+
+    def test_bug22_extract_and_probe_delete_recovery_status_contract(self):
+        # Direct snake_case, direct camelCase, and nested Admin envelopes all normalize identically.
+        samples = (
+            {"pending_keys": 0, "failed": 0, "waiting_quorum": 0, "completed": 6, "dropped_stale_bucket": 2},
+            {"pendingKeys": 0, "failedCount": 0, "waitingQuorum": 0, "recovered": 6, "droppedStaleBucket": 2},
+            {"state": "idle", "delete_recovery_status": {"pending_keys": 0, "failed": 0}},
+            {"healOperations": {"deleteRecovery": {"pendingKeys": 0, "failed": 0}}},
+            {"info": {"deleteRecoveryStatus": {"pendingKeys": 0, "failedCount": 0}}},
+        )
+        for payload in samples:
+            with self.subTest(keys=sorted(payload.keys())):
+                parsed = gate.extract_delete_recovery_status(payload)
+                self.assertEqual(parsed["pending_keys"], 0)
+                self.assertEqual(parsed["failed"], 0)
+
+        # Malformed payloads (missing counters, booleans, negative ints) must fail loudly.
+        invalid_payloads = (
+            {"state": "idle"},
+            {"pending_keys": 0},
+            {"failed": 0},
+            {"pending_keys": True, "failed": 0},
+            {"pending_keys": 0, "failed": False},
+            {"pending_keys": -1, "failed": 0},
+            {"pending_keys": 0, "failed": 0, "waiting_quorum": -2},
+        )
+        for bad in invalid_payloads:
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                gate.extract_delete_recovery_status(bad)
+
+        # Endpoint fallback order: POST /background-heal/status -> GET /delete-recovery/status -> GET /info.
+        for endpoint in ("/background-heal/status", "/delete-recovery/status", "/info"):
+            with self.subTest(endpoint=endpoint), tempfile.TemporaryDirectory() as directory:
+                cluster = _PartitionDeleteRecoveryCluster(
+                    Path(directory), (1, 2), status_endpoint=endpoint,
+                )
+                status = gate.probe_delete_recovery_status(cluster, 1)
+                self.assertEqual(status["pending_keys"], 0)
+                self.assertEqual(status["failed"], 0)
+
+        # All endpoints returning 503 or lacking delete_recovery_status must fail loudly.
+        unavailable = Mock()
+        unavailable.admin.return_value = (503, {"error": "ServiceUnavailable"})
+        with self.assertRaisesRegex(AssertionError, r"unable to retrieve delete_recovery_status"):
+            gate.probe_delete_recovery_status(unavailable, 1)
+
+        # Custom status_probe callback and admin_ok-only fallback both work cleanly.
+        probed = gate.probe_delete_recovery_status(
+            unavailable, 2, status_probe=lambda n: {"pending_keys": 0, "failed": n},
+        )
+        self.assertEqual((probed["pending_keys"], probed["failed"]), (0, 2))
+
+        admin_ok_only = SimpleNamespace(
+            admin_ok=lambda _node, _method, _path: {"delete_recovery": {"pending_keys": 0, "failed": 0}},
+        )
+        fallback = gate.probe_delete_recovery_status(admin_ok_only, 1)
+        self.assertEqual((fallback["pending_keys"], fallback["failed"]), (0, 0))
+
+        # Standalone verify_delete_recovery_settled detects transient post-settlement stability regressions
+        # even when pending_keys returns to 0 on the final sample, and writes JSON evidence.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sequence = iter([
+                {"pending_keys": 0, "failed": 0},
+                {"pending_keys": 1, "failed": 0},
+                {"pending_keys": 0, "failed": 0},
+            ])
+            stub_cluster = SimpleNamespace(evidence=root)
+            with self.assertRaisesRegex(AssertionError, r"regressed after settlement during stability re-check.*Bug #22A"):
+                gate.verify_delete_recovery_settled(
+                    stub_cluster,
+                    (1,),
+                    timeout=0.5,
+                    poll_interval=0.002,
+                    stability_checks=2,
+                    label="bug22a-stability-blip",
+                    status_probe=lambda _node: next(sequence),
+                )
+            saved = json.loads((root / "bug22a-stability-blip.json").read_text())
+            self.assertFalse(saved["settled"])
+            self.assertEqual(len(saved["stabilityRegressions"]), 1)
+            self.assertEqual(saved["stabilityRegressions"][0]["observed"]["pending_keys"], 1)
+
+    def test_bug22_burst_overwrite_delete_partition_recovery_immediate_delete_bucket_passes(self):
+        # Multi-set / multi-pool cluster (pool 0: nodes 1..4, pool 1: nodes 5..8) with one
+        # partitioned peer per pool (4, 8), pre-existing non-zero baseline failed counts on
+        # surviving nodes (to verify delta accounting), and a real raw metadata-less residue file.
+        nodes = (1, 2, 3, 4, 5, 6, 7, 8)
+        fault_nodes = (4, 8)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw_bucket = "regression-bug22-raw-residue"
+            raw_dir = root / "disk-raw-bucket"
+            raw_file = raw_dir / "untracked-dir" / "raw-without-xlmeta.dat"
+            raw_payload = b"raw-metadata-less-residue-must-remain-untouched"
+            raw_sha256 = hashlib.sha256(raw_payload).hexdigest()
+
+            cluster = _PartitionDeleteRecoveryCluster(
+                root,
+                nodes,
+                baseline_failed_by_node={1: 2, 4: 5, 5: 1, 8: 3},
+                settle_polls_required=2,
+            )
+
+            def inject_raw_residue(bucket_name: str) -> dict[str, object]:
+                raw_file.parent.mkdir(parents=True, exist_ok=True)
+                raw_file.write_bytes(raw_payload)
+                cluster.register_raw_residue_dir(bucket_name, raw_dir)
+                return {"path": str(raw_file), "sha256": raw_sha256}
+
+            def verify_raw_residue(_bucket_name: str, info: dict[str, object]) -> bool:
+                target = Path(str(info["path"]))
+                return target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == info["sha256"]
+
+            def cleanup_raw_residue(_bucket_name: str, info: dict[str, object]) -> None:
+                Path(str(info["path"])).unlink()
+
+            evidence = gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                cluster,
+                nodes,
+                fault_nodes,
+                raw_residue_bucket=raw_bucket,
+                object_count=8,
+                overwrite_rounds=3,
+                concurrency=4,
+                max_delete_bucket_seconds=2.0,
+                max_recovery_settle_seconds=2.0,
+                poll_interval=0.005,
+                stability_checks=2,
+                raw_residue_injector=inject_raw_residue,
+                raw_residue_verifier=verify_raw_residue,
+                raw_residue_cleanup=cleanup_raw_residue,
+            )
+
+            self.assertTrue(evidence["stormDelete"]["deleted"])
+            self.assertEqual(evidence["stormDelete"]["httpStatus"], 204)
+            self.assertTrue(all(code == 404 for code in evidence["stormDelete"]["headBucketStatuses"].values()))
+            self.assertEqual(evidence["nonEmptyBucket"]["rejectedHttpStatus"], 409)
+            self.assertEqual(evidence["nonEmptyBucket"]["rejectedErrorCode"], "BucketNotEmpty")
+            self.assertEqual(evidence["nonEmptyBucket"]["preservedVerifiedNodes"], list(nodes))
+            self.assertTrue(evidence["nonEmptyBucket"]["cleanedUp"])
+            self.assertEqual(evidence["rawResidueBucket"]["rejectedHttpStatus"], 409)
+            self.assertEqual(evidence["rawResidueBucket"]["rejectedErrorCode"], "BucketNotEmpty")
+            self.assertTrue(evidence["rawResidueBucket"]["residuePreserved"])
+            self.assertTrue(evidence["rawResidueBucket"]["cleanedUp"])
+            self.assertTrue(evidence["recoverySettlement"]["settled"])
+            self.assertGreaterEqual(evidence["recoverySettlement"]["pollCount"], 2)
+            self.assertEqual(evidence["recoverySettlement"]["restartedNodes"], [4, 8])
+            # Verify baseline failed accounting: surviving node1 stayed at 2; restarted node4/8 stayed at 0.
+            self.assertEqual(evidence["recoverySettlement"]["effectiveBaselineFailed"]["1"], 2)
+            self.assertEqual(evidence["recoverySettlement"]["effectiveBaselineFailed"]["4"], 0)
+            self.assertEqual(evidence["recoverySettlement"]["effectiveBaselineFailed"]["8"], 0)
+            self.assertTrue(evidence["logAudit"]["clean"])
+            self.assertEqual(cluster.buckets, {})
+            # Confirm DeleteBucket(storm_bucket) was issued immediately after the last post-rejoin delete_object.
+            delete_idx = next(
+                idx for idx, ev in enumerate(cluster.events)
+                if ev[0] == "delete_bucket" and ev[2] == "regression-bug22-storm"
+            )
+            self.assertEqual(cluster.events[delete_idx - 1][0], "delete_object")
+            saved = json.loads((root / "bug22-delete-recovery-partition-cleanup.json").read_text())
+            self.assertTrue(saved["recoverySettlement"]["settled"])
+            self.assertTrue(saved["logAudit"]["clean"])
+
+    def test_bug22a_detects_stale_bucket_pending_keys_leak_and_failed_spin(self):
+        nodes = (1, 2, 3, 4)
+
+        with self.subTest(failure="pending-keys-leak"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, leak_pending_keys_by_node={2: 3},
+            )
+            with self.assertRaisesRegex(AssertionError, r"pending_keys failed to drain.*Bug #22A"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.03,
+                    poll_interval=0.005, label="bug22a-pending-leak",
+                )
+            saved = json.loads((root / "bug22a-pending-leak.json").read_text())
+            self.assertEqual(saved["recoverySettlement"]["pendingLeaks"], [{"node": 2, "pendingKeys": 3}])
+
+        with self.subTest(failure="surviving-node-failed-spin"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes,
+                baseline_failed_by_node={1: 1},
+                spin_failed_on_delete_by_node={1: 2},
+                settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"delete_recovery_status\.failed incremented.*Bug #22A"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22a-failed-spin",
+                )
+            saved = json.loads((root / "bug22a-failed-spin.json").read_text())
+            self.assertEqual(saved["recoverySettlement"]["failedLeaks"][0]["node"], 1)
+            self.assertEqual(saved["recoverySettlement"]["failedLeaks"][0]["delta"], 2)
+
+        with self.subTest(failure="restarted-peer-failed-spin-below-prestop-baseline"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Even though node4 had baseline failed=5 before stop, restarting node4 reset its
+            # counter to 0; spinning up to failed=2 after rejoin must still be caught!
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes,
+                baseline_failed_by_node={4: 5},
+                spin_failed_on_delete_by_node={4: 2},
+                settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"delete_recovery_status\.failed incremented.*Bug #22A"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22a-restarted-spin",
+                )
+            saved = json.loads((root / "bug22a-restarted-spin.json").read_text())
+            leak = saved["recoverySettlement"]["failedLeaks"][0]
+            self.assertEqual((leak["node"], leak["baselineFailed"], leak["observedFailed"]), (4, 0, 2))
+            self.assertTrue(leak["restarted"])
+
+        with self.subTest(failure="post-settlement-delayed-failed-spin"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes,
+                spin_failed_after_settle_by_node={3: 1},
+                settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"delete_recovery_status\.failed incremented.*Bug #22A"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, stability_checks=1, label="bug22a-delayed-spin",
+                )
+            saved = json.loads((root / "bug22a-delayed-spin.json").read_text())
+            self.assertGreaterEqual(len(saved["recoverySettlement"]["stabilityRegressions"]), 1)
+
+    def test_bug22b_detects_missing_quorum_waiter_stall_after_peer_return(self):
+        nodes = (1, 2, 3, 4, 5, 6, 7, 8)
+        with self.subTest(failure="waiting-quorum-stall"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, stall_missing_quorum_by_node={5: 2},
+            )
+            with self.assertRaisesRegex(AssertionError, r"MissingQuorum delete-recovery waiters stalled.*Bug #22B"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=(4, 8),
+                    object_count=6, overwrite_rounds=2, concurrency=3,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.03,
+                    poll_interval=0.005, label="bug22b-quorum-stall",
+                )
+            saved = json.loads((root / "bug22b-quorum-stall.json").read_text())
+            self.assertEqual(saved["recoverySettlement"]["quorumStalls"][0]["node"], 5)
+            self.assertEqual(saved["recoverySettlement"]["quorumStalls"][0]["waitingQuorum"], 2)
+
+        with self.subTest(failure="missing-quorum-stall-log"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logs = {n: "INFO ok\n" for n in nodes}
+            logs[5] = "WARN rustfs::ecstore::delete_recovery: MissingQuorum waiter stalled after peer 8 rejoined\n"
+            cluster = _PartitionDeleteRecoveryCluster(root, nodes, logs_by_node=logs, settle_polls_required=1)
+            with self.assertRaisesRegex(AssertionError, r"Bug #22.*22B-missing-quorum-stall"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=(4, 8),
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22b-stall-log",
+                )
+            saved = json.loads((root / "bug22b-stall-log.json").read_text())
+            self.assertIn("22B-missing-quorum-stall", saved["logAudit"]["categories"])
+
+    def test_bug22c_detects_spurious_409_and_enforces_non_destructive_bucket_contracts(self):
+        nodes = (1, 2, 3, 4)
+
+        with self.subTest(failure="spurious-409-on-storm-bucket"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, spurious_409_on_storm_delete=True,
+            )
+            with self.assertRaisesRegex(AssertionError, r"spuriously returned HTTP 409 BucketNotEmpty.*Bug #22C"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=6, overwrite_rounds=2, concurrency=3,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22c-spurious-409",
+                )
+            saved = json.loads((root / "bug22c-spurious-409.json").read_text())
+            self.assertEqual(saved["stormDelete"]["httpStatus"], 409)
+            self.assertEqual(saved["stormDelete"]["errorCode"], "BucketNotEmpty")
+            self.assertFalse(saved["stormDelete"]["deleted"])
+
+        with self.subTest(failure="destructive-nonempty-bucket-delete"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, allow_destructive_nonempty_delete=True, settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"destructively deleted real non-empty bucket.*Bug #22C"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22c-destructive-nonempty",
+                )
+            saved = json.loads((root / "bug22c-destructive-nonempty.json").read_text())
+            self.assertTrue(saved["nonEmptyBucket"]["deletedDestructively"])
+
+        with self.subTest(failure="corrupted-preserved-object"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, corrupt_preserved_key=True, settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"preserved object SHA-256 mismatch"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22c-corrupted-live",
+                )
+
+        # Standalone raw metadata-less residue preservation contract (real temp file without xl.meta).
+        for mode, expected_regex in (
+            ("preserved", None),
+            ("destructive-delete", r"destructively removed bucket.*raw metadata-less residue.*Bug #22C"),
+            ("wiped-on-409", r"mutated or removed raw metadata-less residue.*Bug #22C"),
+        ):
+            with self.subTest(raw_residue_mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw_dir = root / "raw-disk"
+                raw_file = raw_dir / "orphan.bin"
+                raw_bytes = b"untouched-raw-bytes-without-xl-meta"
+                raw_hash = hashlib.sha256(raw_bytes).hexdigest()
+                cluster = _PartitionDeleteRecoveryCluster(
+                    root,
+                    nodes,
+                    allow_destructive_raw_residue_delete=(mode == "destructive-delete"),
+                    wipe_raw_residue_on_409=(mode == "wiped-on-409"),
+                )
+
+                def _inject(bucket_name: str, _raw_dir=raw_dir, _raw_file=raw_file, _cluster=cluster) -> dict[str, object]:
+                    _raw_dir.mkdir(parents=True, exist_ok=True)
+                    _raw_file.write_bytes(raw_bytes)
+                    _cluster.register_raw_residue_dir(bucket_name, _raw_dir)
+                    return {"path": str(_raw_file), "sha256": raw_hash}
+
+                def _verify(_bucket_name: str, info: dict[str, object]) -> bool:
+                    target = Path(str(info["path"]))
+                    return target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == info["sha256"]
+
+                def _cleanup(_bucket_name: str, info: dict[str, object]) -> None:
+                    target = Path(str(info["path"]))
+                    if target.exists():
+                        target.unlink()
+
+                if expected_regex is None:
+                    report = gate.verify_delete_bucket_preserves_raw_metadata_less_residue(
+                        cluster, 1, "raw-residue-ok",
+                        residue_injector=_inject, residue_verifier=_verify, cleanup=_cleanup,
+                        label="bug22c-raw-ok",
+                    )
+                    self.assertEqual(report["rejectedHttpStatus"], 409)
+                    self.assertEqual(report["rejectedErrorCode"], "BucketNotEmpty")
+                    self.assertTrue(report["residuePreserved"])
+                    self.assertTrue(report["cleanedUp"])
+                else:
+                    with self.assertRaisesRegex(AssertionError, expected_regex):
+                        gate.verify_delete_bucket_preserves_raw_metadata_less_residue(
+                            cluster, 1, f"raw-residue-{mode}",
+                            residue_injector=_inject, residue_verifier=_verify, cleanup=_cleanup,
+                            label=f"bug22c-raw-{mode}",
+                        )
+
+    def test_bug22d_detects_adopt_commit_outdated_xlmeta_loop_and_zombie_resurrection(self):
+        nodes = (1, 2, 3, 4)
+
+        with self.subTest(failure="adopt-commit-outdated-xlmeta-log"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logs = {n: "INFO ok\n" for n in nodes}
+            logs[4] = "ERROR rustfs::ecstore::delete_recovery: AdoptCommit looping on OutdatedXLMeta witness-only conflict\n"
+            cluster = _PartitionDeleteRecoveryCluster(root, nodes, logs_by_node=logs, settle_polls_required=1)
+            with self.assertRaisesRegex(AssertionError, r"Bug #22.*22D-adopt-commit-outdated-xlmeta"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22d-adopt-log",
+                )
+            saved = json.loads((root / "bug22d-adopt-log.json").read_text())
+            self.assertIn("22D-adopt-commit-outdated-xlmeta", saved["logAudit"]["categories"])
+            self.assertEqual(saved["logAudit"]["findings"][0]["node"], 4)
+
+        with self.subTest(failure="lagging-peer-zombie-resurrection"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, resurrect_transient_on_nodes=(4,), settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"resurrected deleted transient key.*Bug #22D"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22d-zombie",
+                )
+
+        with self.subTest(failure="delete-bucket-latency-exceeded"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, delete_bucket_delay_seconds=0.06, settle_polls_required=1,
+            )
+            with self.assertRaisesRegex(AssertionError, r"exceeding bound.*Bug #22B/Bug #22C/Bug #22D"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=0.02, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22d-delete-slow",
+                )
 
 
 if __name__ == "__main__":
