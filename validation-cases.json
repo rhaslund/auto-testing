@@ -5711,6 +5711,32 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-306",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "A SHA256 multipart upload rejects a missing part checksum and a CRC32 checksum with HTTP 400 InvalidRequest naming x-amz-checksum-sha256.",
+            "A wrong SHA256 returns HTTP 400 BadDigest naming SHA256. ListParts stays empty after the rejections, and a valid retry returns HTTP 200 and echoes the verified checksum."
+          ],
+          "probes": {
+            "sourceCase": "S3C-306",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-306"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.s3c-401",
           "source_status": "procedure-ready",
           "priority": "P1",
@@ -7669,7 +7695,7 @@
           ],
           "assertions": [
             "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
-            "A delete of notification or logging configuration returns HTTP 501 NotImplemented, the existing configuration and object bytes survive, and an empty configuration clears that subresource."
+            "DELETE returns HTTP 501 NotImplemented for notification, logging, requestPayment, and accelerate. Each refused operation preserves the stored configuration, and the fixture object bytes match after all configuration operations. Supported PUT clears notification and logging, resets payment to BucketOwner, and suspends acceleration. Ordinary object and bucket cleanup returns HTTP 204."
           ],
           "probes": {
             "sourceCase": "S3C-1408",
