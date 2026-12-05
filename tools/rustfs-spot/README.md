@@ -2,8 +2,9 @@
 
 This tool parses RustFS cluster layouts and queries Alibaba Cloud Spot inventory
 and hourly prices using an existing local `aliyun` CLI profile. The `run`
-command also deploys an isolated 1x4 cluster, runs scanner blackbox, and verifies
-resource release. The planning commands use read-only cloud operations.
+command also deploys an isolated 1x4 cluster, runs scanner blackbox or native
+s3chaos Protocol smoke, and verifies resource release. The planning commands
+use read-only cloud operations.
 
 ## Install and run
 
@@ -123,6 +124,30 @@ The recovery command reconciles outstanding creation intents, checks the
 recorded instance and disk IDs, releases owned network resources, and restores
 Cloud Assistant. Review `cleanup` and `cleanup_verified` in the journal before
 starting another run.
+
+## Run the native s3chaos Protocol smoke
+
+Build the `s3chaos` CLI from the `rustfs/s3chaos` checkout with
+`cargo build --locked --bin s3chaos`. The packaged suite selects only
+`compat-bucket-list-create-delete` and `compat-object-put-get-delete`. Its
+suite timeout is two minutes, and both cases and their cleanup must pass.
+
+For local verification, start an isolated RustFS process with a fresh test
+volume, a loopback listener, and temporary administrator credentials. Export
+the same credentials as `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` and use a new
+evidence directory:
+
+```bash
+rustfs-spot protocol-local --dedicated --endpoint http://127.0.0.1:9000 \
+  --s3chaos-bin /path/to/s3chaos --results-dir /path/to/new-protocol-results
+```
+
+For an approved ECS launch, use the same `run` command as scanner and append
+`--suite s3chaos-protocol`. Set `run.s3chaos_bin` if the binary is outside
+`PATH`. The controller checks the packaged suite before contacting ECS, then
+uses the private SSH forward and the RustFS credentials generated for the run.
+The Protocol target config and reports stay in the evidence directory. Live
+`run` and `run --dry-run` both create temporary cloud network resources.
 
 ## Tests
 

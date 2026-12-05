@@ -123,10 +123,10 @@ def finalize(life, pending) -> bool:
 
 def execute_run(config, args, topology) -> tuple[int, dict]:
     if topology.clusters != 1 or len(topology.pools) != 1 or topology.nodes != 1 or topology.data_disks != 4:
-        raise ValueError("The scanner deployment currently supports one 1x4 cluster.")
+        raise ValueError("The deployment currently supports one 1x4 cluster.")
     search = Search.load(config, args.region, args.profile)
     if search.architecture != "x86_64":
-        raise ValueError("The verified scanner deployment uses an x86_64 Debian package on a Linux ECS image.")
+        raise ValueError("The verified deployment uses an x86_64 Debian package on a Linux ECS image.")
     settings = RunSettings.load(config, search, args)
     deployment = Deployment.load(config, search)
     preflight = check_programs(settings, search.profile)
@@ -143,7 +143,8 @@ def execute_run(config, args, topology) -> tuple[int, dict]:
     directory = settings.results / run_id
     directory.mkdir(mode=0o700)
     state = {"schema": 1, "run_id": run_id, "identity": identity, "profile": search.profile, "region": settings.region,
-             "zone": settings.zone, "test": "not_started", "resources": {}, "creation": {}, "cleanup": {},
+             "zone": settings.zone, "suite": settings.suite, "test": "not_started", "resources": {},
+             "creation": {}, "cleanup": {},
              "started_at": now(), "dry_run_only": args.dry_run}
     journal = Journal(directory, state)
     journal.save()
@@ -173,7 +174,7 @@ def execute_run(config, args, topology) -> tuple[int, dict]:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("The active deadline expired before launch.")
                 instance = life.create("instance", "RunInstances", parameters)
-                progress(f"Launched {instance}. Deploying the candidate and running scanner blackbox.")
+                progress(f"Launched {instance}. Deploying the candidate and running {settings.suite}.")
                 DeploymentRunner(life, settings, deployment.data_disk, private, candidate, preflight, deadline).run()
         except (Exception, KeyboardInterrupt) as error:
             state["error"] = str(error) or "Interrupted."

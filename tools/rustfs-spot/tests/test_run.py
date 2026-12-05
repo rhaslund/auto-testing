@@ -116,7 +116,7 @@ class LifecycleTests(unittest.TestCase):
         self.fixture = demo_config()
         self.args = argparse.Namespace(region=[REGION], zone=ZONE, profile=None, testing_repo=self.root,
                                        artifact=self.root / "rustfs.deb", candidate_manifest=self.root / "candidate.json",
-                                       results_dir=self.root / "results", dry_run=False)
+                                       results_dir=self.root / "results", dry_run=False, suite="scanner")
         self.workload = stack.enter_context(patch("rustfs_spot.run.DeploymentRunner"))
 
         def mark_test(life, *_):
@@ -170,6 +170,16 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("instance", result["resources"])
         self.assertEqual(result["ecs_dry_run"]["code"], "DryRunOperation")
         self.assertFalse(any(action == "modify-cloud-assistant-settings" for _, action, _, _ in self.api.calls))
+        self.assert_empty()
+
+    def test_protocol_uses_existing_dry_run_and_release_path(self):
+        self.args.suite = "s3chaos-protocol"
+        code, result = self.execute()
+        self.assertEqual(code, 0)
+        self.assertEqual(result["suite"], "s3chaos-protocol")
+        self.assertEqual(self.workload.call_args.args[1].suite, "s3chaos-protocol")
+        self.assertEqual(result["ecs_dry_run"]["code"], "DryRunOperation")
+        self.assertTrue(result["cleanup_verified"])
         self.assert_empty()
 
     def test_dry_run_failure_releases_partial_network(self):
@@ -246,6 +256,30 @@ class LifecycleTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_protocol_runs_on_the_deployed_endpoint(self):
+        life = Mock(resources={"instance": "i-1234"}, state={})
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            life.journal.directory = directory
+            settings = argparse.Namespace(suite="s3chaos-protocol")
+            candidate = {"package_sha256": "pkg", "binary_sha256": "bin"}
+            runner = DeploymentRunner(life, settings, argparse.Namespace(size_gib=20), directory, candidate,
+                                      {"s3chaos": "/bin/s3chaos"}, time.monotonic() + 600)
+            endpoint = "http://127.0.0.1:19000"
+            result = {"status": "passed", "cleanup_verified": True}
+            with patch.object(runner, "run_command") as command, patch.object(runner, "run_scanner") as scanner, patch(
+                "rustfs_spot.deployment.wait_for",
+            ), patch("rustfs_spot.deployment.run_protocol", return_value=result) as protocol:
+                runner.launch_and_test(["ssh"], Mock(), endpoint, [])
+
+        executable, target, access, secret, evidence, _ = protocol.call_args.args
+        self.assertEqual((executable, target, evidence), ("/bin/s3chaos", endpoint, directory / "protocol"))
+        server_env = command.call_args_list[0].kwargs["stdin"]
+        self.assertIn(f"RUSTFS_ACCESS_KEY={access}\n", server_env)
+        self.assertIn(f"RUSTFS_SECRET_KEY={secret}\n", server_env)
+        self.assertEqual(life.state, {"test": "passed", "protocol": result})
+        scanner.assert_not_called()
+
     def test_deployment_reuses_one_ssh_connection_for_upload_and_forwarding(self):
         release = "2026-12-05T15:10Z"
         life = Mock(resources={"instance": "i-1234"}, state={"automatic_release_utc": release})
@@ -311,9 +345,19 @@ class PreflightTests(unittest.TestCase):
         with patch("rustfs_spot.run_config.shutil.which", return_value="/usr/bin/aws"), patch(
             "rustfs_spot.run_config.subprocess.run", return_value=response,
         ) as child, self.assertRaisesRegex(ValueError, "AWS CLI v2"):
-            settings = argparse.Namespace(aws="aws", rc="rc", session_cli="ali-instance-cli")
+            settings = argparse.Namespace(aws="aws", rc="rc", session_cli="ali-instance-cli", suite="scanner")
             check_programs(settings, "rustfs-spot")
         child.assert_called_once_with(["aws", "--no-cli-pager", "--version"], capture_output=True, text=True, timeout=12)
+
+    def test_protocol_preflight_does_not_require_scanner_programs(self):
+        settings = argparse.Namespace(s3chaos="s3chaos", session_cli="ali-instance-cli", suite="s3chaos-protocol")
+        with patch("rustfs_spot.run_config.shutil.which", side_effect=lambda name: f"/bin/{name}") as which, patch(
+            "rustfs_spot.run_config.check_protocol", return_value={"s3chaos": "/bin/s3chaos"},
+        ) as check, patch("rustfs_spot.run_config.session_profile"):
+            result = check_programs(settings, "rustfs-spot")
+        check.assert_called_once_with("s3chaos")
+        self.assertEqual(result["s3chaos"], "/bin/s3chaos")
+        self.assertTrue({"aws", "rc"}.isdisjoint(invocation.args[0] for invocation in which.call_args_list))
 
     def test_ecs_dry_run_requires_the_explicit_success_code(self):
         api = LifecycleAPI("rustfs-spot")
