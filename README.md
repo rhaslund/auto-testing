@@ -293,7 +293,7 @@ Run `python3 -m unittest test_rustfs_s3_regressions.py` to exercise the assertio
 with mutated responses without a cluster. This validates the test oracles and
 cleanup logic, not live RustFS behavior.
 
-`S3C-306` signs 5 MiB UploadPart requests against an upload that declares SHA256. It checks the exact client errors for missing, different, and incorrect checksums, verifies an empty ListParts after the rejections, and checks the checksum echoed by a successful retry.
+`S3C-306` signs 5 MiB UploadPart requests against an upload that declares SHA256. It checks the exact client errors for missing, different, and incorrect checksums, verifies an empty ListParts after the rejections, and checks the checksum echoed by a successful retry. The validation catalog selects it as `s3.compatibility.s3c-306`.
 
 ## Deep WORM / Object Lock
 
