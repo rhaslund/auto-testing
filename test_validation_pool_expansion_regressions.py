@@ -1,7 +1,7 @@
-"""Regression tests for RustFS pool-expansion production bugs #15-#20.
+"""Regression tests for RustFS pool-expansion production bugs #15-#21.
 
-Covers the six production defects uncovered during the 7-round ephemeral Aliyun
-Spot RSI validation campaign:
+Covers the seven production defects uncovered during the ephemeral Aliyun Spot
+RSI validation campaign:
   - Bug #15 & #18: Unversioned overwrite-then-delete under partition/lagging-disk
     fault followed by mandatory DeleteBucket cleanup (detecting BucketNotEmpty,
     blocked_delete_generation_conflict, and DeleteRecoveryLegacyAmbiguous).
@@ -15,6 +15,13 @@ Spot RSI validation campaign:
     followed immediately by non-empty PutObject over a shared HTTP/1.1 keep-alive
     client (asserting Connection: close on 0-byte Expect: 100-continue and zero
     keep-alive poisoning or ReadTimeoutError).
+  - Bug #21: Decommission watchdog on pool leader nodes
+    (pool_first_endpoint_is_local == true) calling blocking
+    refresh_pool_status_meta() (data_movement_operation_gate().write_owned().await)
+    starving DeleteBucket usage cleanup (54s hang -> HTTP 503 ServiceUnavailable)
+    and ScannerActivity RPCs (usage_persist_task_timed_out) while a 60s
+    scanner_publication_lease read guard is held (fixed in rustfs/rustfs commit
+    4791d5cbe via non-blocking try_refresh_pool_status_meta()).
 """
 
 from __future__ import annotations
@@ -25,13 +32,14 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 import uuid
 
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 
 from scripts.validation_pool import expansion_console as console
 from scripts.validation_pool import expansion_disk as disk
@@ -345,6 +353,100 @@ class _LoopbackHTTP11ExpectServer:
                 conn.close()
             except OSError:
                 pass
+
+
+class _ConcurrentScannerDeleteCluster:
+    """Thread-safe multi-node S3 + Admin simulator for Bug #21 lock-starvation testing."""
+
+    def __init__(
+        self,
+        evidence: Path,
+        nodes: tuple[int, ...],
+        *,
+        delete_bucket_delay_by_node: dict[int, float] | None = None,
+        delete_bucket_error_by_node: dict[int, Exception] | None = None,
+        scanner_error: Exception | None = None,
+        logs_by_node: dict[int, str] | None = None,
+    ):
+        self.evidence = evidence
+        self.nodes = nodes
+        self._lock = threading.Lock()
+        self.buckets: dict[str, dict[str, bytes]] = {}
+        self.events: list[tuple] = []
+        self.scanner_cycle = 1
+        self.delete_bucket_delay_by_node = delete_bucket_delay_by_node or {}
+        self.delete_bucket_error_by_node = delete_bucket_error_by_node or {}
+        self.scanner_error = scanner_error
+        self._logs = logs_by_node or {node: "INFO server healthy\n" for node in nodes}
+
+    def admin_ok(self, node: int, method: str, path: str, _body=None):
+        if method == "GET" and path == "/datausageinfo":
+            if self.scanner_error is not None:
+                raise self.scanner_error
+            with self._lock:
+                self.scanner_cycle += 1
+                cycle = self.scanner_cycle
+                self.events.append(("datausageinfo", node, cycle))
+            return {
+                "scanner_cycle": cycle,
+                "scanner_epoch": 1,
+                "last_update": f"2026-12-05T05:00:{cycle % 60:02d}Z",
+                "objects_total_count": cycle,
+            }
+        raise AssertionError(f"Unexpected admin_ok call: {method} {path}")
+
+    def node_logs(self, nodes):
+        return {node: self._logs.get(node, "") for node in nodes}
+
+    def s3(self, node: int):
+        parent = self
+
+        class _Client:
+            def create_bucket(self, Bucket):
+                with parent._lock:
+                    parent.buckets[Bucket] = {}
+                    parent.events.append(("create_bucket", node, Bucket))
+                return {}
+
+            def put_object(self, Bucket, Key, Body):
+                with parent._lock:
+                    parent.buckets.setdefault(Bucket, {})[Key] = Body
+                    parent.events.append(("put_object", node, Bucket, Key, len(Body)))
+                return {}
+
+            def delete_object(self, Bucket, Key):
+                with parent._lock:
+                    parent.buckets.setdefault(Bucket, {}).pop(Key, None)
+                    parent.events.append(("delete_object", node, Bucket, Key))
+                return {}
+
+            def delete_bucket(self, Bucket):
+                delay = parent.delete_bucket_delay_by_node.get(node, 0.0)
+                if delay > 0:
+                    time.sleep(delay)
+                injected = parent.delete_bucket_error_by_node.get(node)
+                if injected is not None:
+                    with parent._lock:
+                        parent.events.append(("delete_bucket_error", node, Bucket, type(injected).__name__))
+                    raise injected
+                with parent._lock:
+                    if parent.buckets.get(Bucket):
+                        raise _client_error(409, "BucketNotEmpty", "Bucket has remaining objects")
+                    parent.buckets.pop(Bucket, None)
+                    parent.events.append(("delete_bucket", node, Bucket))
+                return {}
+
+            def head_bucket(self, Bucket):
+                with parent._lock:
+                    exists = Bucket in parent.buckets
+                if not exists:
+                    raise _client_error(404, "NoSuchBucket")
+                return {}
+
+        return type("Session", (), {
+            "__enter__": lambda _self: _Client(),
+            "__exit__": lambda _self, *_args: False,
+        })()
 
 
 class PoolExpansionRSIRegressionTests(unittest.TestCase):
@@ -906,6 +1008,217 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
             gate.probe_boto3_zero_byte_expect_continue_keepalive(
                 server.endpoint, creds, "bug20-bucket", timeout=0.35,
             )
+
+    # ------------------------------------------------------------------
+    # Bug #21: Decommission watchdog movement-gate writer starvation
+    # ------------------------------------------------------------------
+
+    def test_bug21_pool_leader_nodes_and_clean_movement_gate_log_audit(self):
+        self.assertEqual(
+            gate.pool_leader_nodes(gate.SCENARIOS_BY_NAME["4x4-to-4x4"].pool_allocations()),
+            (1, 5),
+        )
+        self.assertEqual(
+            gate.pool_leader_nodes(gate.SCENARIOS_BY_NAME["4x4-to-8x8-to-12x4"].pool_allocations()),
+            (1, 5, 13),
+        )
+        # Healthy logs after rustfs/rustfs commit 4791d5cbe (non-blocking try_refresh_pool_status_meta)
+        # must audit clean without false positives.
+        healthy_logs = {
+            1: (
+                "INFO rustfs::decommission: pool_first_endpoint_is_local=true periodic watchdog tick\n"
+                "DEBUG rustfs::decommission: try_refresh_pool_status_meta deferred while scanner_publication_lease active\n"
+                "INFO rustfs::s3: DeleteBucket usage cleanup completed in 12ms\n"
+            ),
+            2: "INFO rustfs::scanner: ScannerActivity heartbeat published cycle=7\n",
+            5: (
+                "INFO rustfs::decommission: try_refresh_pool_status_meta skipped: data_movement_operation_gate busy\n"
+                "INFO rustfs::s3: DeleteBucket completed in 9ms\n"
+            ),
+        }
+        audit = gate.audit_movement_gate_starvation_logs(healthy_logs, leader_nodes=(1, 5))
+        self.assertTrue(audit["clean"])
+        self.assertEqual(audit["checkedNodes"], [1, 2, 5])
+        self.assertEqual(audit["leaderNodes"], [1, 5])
+        self.assertEqual(audit["findings"], [])
+
+    def test_bug21_log_audit_catches_usage_persist_timeout_and_starvation_markers(self):
+        cases = (
+            ("usage_persist_task_timed_out", 1, True, "WARN rustfs::scanner: usage_persist_task_timed_out elapsed=60s"),
+            ("ScannerActivity", 3, False, "ERROR rustfs::rpc: ScannerActivity RPC timed out waiting for data_movement_operation_gate"),
+            ("DeleteBucket", 5, True, "WARN rustfs::s3: DeleteBucket usage cleanup returned 503 ServiceUnavailable after 54s"),
+            ("refresh_pool_status_meta", 1, True, "WARN rustfs::decommission: refresh_pool_status_meta starved scanner_publication_lease"),
+            ("503", 1, True, "ERROR rustfs::s3: 503 ServiceUnavailable during DeleteBucket usage cleanup"),
+        )
+        for expected_fragment, offending_node, expected_leader, log_line in cases:
+            with self.subTest(fragment=expected_fragment, node=offending_node):
+                logs = {n: "INFO healthy\n" for n in (1, 2, 3, 4, 5)}
+                logs[offending_node] = f"{log_line}\n"
+                audit = gate.audit_movement_gate_starvation_logs(logs, leader_nodes=(1, 5))
+                self.assertFalse(audit["clean"])
+                self.assertEqual(len(audit["findings"]), 1)
+                finding = audit["findings"][0]
+                self.assertEqual(finding["node"], offending_node)
+                self.assertIs(finding["isLeader"], expected_leader)
+                self.assertIn(expected_fragment.lower(), finding["token"].lower())
+
+    def test_bug21_concurrent_scanner_and_delete_bucket_passes_within_latency_bound(self):
+        nodes = (1, 2, 3, 4, 5, 6, 7, 8)
+        leaders = (1, 5)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _ConcurrentScannerDeleteCluster(
+                root,
+                nodes,
+                logs_by_node={
+                    n: (
+                        "INFO rustfs::decommission: try_refresh_pool_status_meta skipped while scanner_publication_lease active\n"
+                        if n in leaders else "INFO rustfs::scanner: ScannerActivity cycle ok\n"
+                    )
+                    for n in nodes
+                },
+            )
+            evidence = gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                cluster,
+                nodes,
+                leader_nodes=leaders,
+                iterations=4,
+                concurrency=2,
+                max_delete_bucket_seconds=1.0,
+                scanner_poll_interval=0.005,
+            )
+            self.assertTrue(evidence["logAudit"]["clean"])
+            self.assertEqual(evidence["leaderNodes"], [1, 5])
+            self.assertEqual(len(evidence["deleteAttempts"]), 4)
+            self.assertEqual({row["node"] for row in evidence["deleteAttempts"]}, {1, 5})
+            self.assertTrue(all(row["deleted"] and not row["stalled"] for row in evidence["deleteAttempts"]))
+            self.assertLessEqual(evidence["maxObservedDeleteBucketSeconds"], 1.0)
+            self.assertGreaterEqual(evidence["scannerPollCount"], 1)
+            self.assertEqual(evidence["scannerErrors"], [])
+            self.assertEqual(cluster.buckets, {})
+            saved = json.loads((root / "movement-gate-delete-bucket-latency.json").read_text())
+            self.assertEqual(saved["leaderNodes"], [1, 5])
+            self.assertTrue(saved["logAudit"]["clean"])
+
+    def test_bug21_detects_delete_bucket_latency_starvation_stall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _ConcurrentScannerDeleteCluster(
+                root,
+                (1, 2, 3, 4),
+                delete_bucket_delay_by_node={1: 0.08},
+            )
+            with self.assertRaisesRegex(AssertionError, r"DeleteBucket latency exceeded.*Bug #21"):
+                gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                    cluster,
+                    (1, 2, 3, 4),
+                    leader_nodes=(1,),
+                    iterations=2,
+                    concurrency=2,
+                    max_delete_bucket_seconds=0.025,
+                    scanner_poll_interval=0.005,
+                    label="bug21-latency-stall",
+                )
+            saved = json.loads((root / "bug21-latency-stall.json").read_text())
+            self.assertGreaterEqual(saved["maxObservedDeleteBucketSeconds"], 0.025)
+            self.assertTrue(any(
+                row["stalled"] and row["errorCode"] == "DeleteBucketLatencyExceeded"
+                for row in saved["deleteAttempts"]
+            ))
+
+    def test_bug21_detects_delete_bucket_503_service_unavailable_and_read_timeout(self):
+        with self.subTest(failure="503-ServiceUnavailable"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _ConcurrentScannerDeleteCluster(
+                root,
+                (1, 2, 3, 4),
+                delete_bucket_error_by_node={
+                    1: _client_error(503, "ServiceUnavailable", "usage cleanup starved on data_movement_operation_gate"),
+                },
+            )
+            with self.assertRaisesRegex(AssertionError, r"HTTP 503 ServiceUnavailable.*Bug #21"):
+                gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                    cluster,
+                    (1, 2, 3, 4),
+                    leader_nodes=(1,),
+                    iterations=2,
+                    concurrency=1,
+                    max_delete_bucket_seconds=1.0,
+                    scanner_poll_interval=0.005,
+                    label="bug21-503",
+                )
+            saved = json.loads((root / "bug21-503.json").read_text())
+            self.assertEqual(saved["deleteAttempts"][0]["httpStatus"], 503)
+            self.assertEqual(saved["deleteAttempts"][0]["errorCode"], "ServiceUnavailable")
+            self.assertTrue(saved["deleteAttempts"][0]["stalled"])
+
+        with self.subTest(failure="ReadTimeoutError"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _ConcurrentScannerDeleteCluster(
+                root,
+                (1, 2, 3, 4),
+                delete_bucket_error_by_node={
+                    1: ReadTimeoutError(endpoint_url="http://127.0.0.1:9000", error="timed out after 54s"),
+                },
+            )
+            with self.assertRaisesRegex(AssertionError, r"DeleteBucket timed out.*Bug #21"):
+                gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                    cluster,
+                    (1, 2, 3, 4),
+                    leader_nodes=(1,),
+                    iterations=1,
+                    concurrency=1,
+                    max_delete_bucket_seconds=1.0,
+                    scanner_poll_interval=0.005,
+                    label="bug21-timeout",
+                )
+            saved = json.loads((root / "bug21-timeout.json").read_text())
+            self.assertEqual(saved["deleteAttempts"][0]["errorCode"], "ReadTimeoutError")
+            self.assertTrue(saved["deleteAttempts"][0]["stalled"])
+
+    def test_bug21_detects_usage_persist_task_timed_out_and_scanner_errors_during_delete_activity(self):
+        with self.subTest(failure="usage_persist_task_timed_out"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logs = {n: "INFO ok\n" for n in (1, 2, 3, 4, 5, 6, 7, 8)}
+            logs[5] = "WARN rustfs::scanner: usage_persist_task_timed_out while scanner_publication_lease held\n"
+            cluster = _ConcurrentScannerDeleteCluster(root, (1, 2, 3, 4, 5, 6, 7, 8), logs_by_node=logs)
+            with self.assertRaisesRegex(AssertionError, r"Bug #21.*usage_persist_task_timed_out"):
+                gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                    cluster,
+                    (1, 2, 3, 4, 5, 6, 7, 8),
+                    leader_nodes=(1, 5),
+                    iterations=2,
+                    concurrency=2,
+                    max_delete_bucket_seconds=1.0,
+                    scanner_poll_interval=0.005,
+                    label="bug21-usage-persist-timeout",
+                )
+            saved = json.loads((root / "bug21-usage-persist-timeout.json").read_text())
+            self.assertFalse(saved["logAudit"]["clean"])
+            self.assertEqual(saved["logAudit"]["findings"][0]["node"], 5)
+            self.assertTrue(saved["logAudit"]["findings"][0]["isLeader"])
+
+        with self.subTest(failure="scanner-poll-error"), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _ConcurrentScannerDeleteCluster(
+                root,
+                (1, 2, 3, 4),
+                scanner_error=AssertionError("node1 /datausageinfo: HTTP 503: ServiceUnavailable"),
+            )
+            with self.assertRaisesRegex(AssertionError, r"concurrent scanner/datausageinfo activity failed.*Bug #21"):
+                gate.verify_delete_bucket_under_concurrent_scanner_activity(
+                    cluster,
+                    (1, 2, 3, 4),
+                    leader_nodes=(1,),
+                    iterations=1,
+                    concurrency=1,
+                    max_delete_bucket_seconds=1.0,
+                    scanner_poll_interval=0.005,
+                    label="bug21-scanner-error",
+                )
+            saved = json.loads((root / "bug21-scanner-error.json").read_text())
+            self.assertGreaterEqual(len(saved["scannerErrors"]), 1)
+            self.assertIn("503", saved["scannerErrors"][0]["error"])
 
 
 if __name__ == "__main__":

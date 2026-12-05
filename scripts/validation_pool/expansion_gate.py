@@ -116,6 +116,22 @@ NO_LOCK_CLIENTS_RE = re.compile(
     r"No lock clients available",
     re.IGNORECASE,
 )
+# Bug #21: periodic 30s decommission watchdog on pool leader nodes
+# (pool_first_endpoint_is_local == true) calling blocking refresh_pool_status_meta()
+# (data_movement_operation_gate().write_owned().await) can starve DeleteBucket usage
+# cleanup (54s hang -> HTTP 503 on retry) and ScannerActivity RPCs
+# (usage_persist_task_timed_out) while a 60s scanner_publication_lease read guard is held.
+MOVEMENT_GATE_STARVATION_RE = re.compile(
+    r"usage_persist_task_timed_out|"
+    r"(?:ScannerActivity|scanner_publication_lease|data_movement_operation_gate|refresh_pool_status_meta)"
+    r".{0,120}(?:timed?\s*out|timeout|starv(?:ed|ation)|ServiceUnavailable|\b503\b|stalled|hung|hang)|"
+    r"(?:DeleteBucket|delete_bucket).{0,120}"
+    r"(?:ServiceUnavailable|\b503\b|timed?\s*out|timeout|starv(?:ed|ation)|stalled|hung|hang)|"
+    r"(?:ServiceUnavailable|\b503\b).{0,120}"
+    r"(?:DeleteBucket|delete_bucket|ScannerActivity|usage\s+cleanup|data_movement_operation_gate)",
+    re.IGNORECASE,
+)
+DEFAULT_DELETE_BUCKET_MAX_SECONDS = 10.0
 
 
 admission_policy_commit = "7aac2a2c5b7c882e68c1ce017d8256be2feea27f"
@@ -1853,7 +1869,7 @@ def verify_2x2_quorum(cluster, initial, history) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Ephemeral Spot RSI regression helpers (Bugs #15-#20)
+# Ephemeral Spot RSI regression helpers (Bugs #15-#21)
 # ---------------------------------------------------------------------------
 
 
@@ -2531,6 +2547,302 @@ def verify_zero_byte_expect_continue_keepalive(
         "boto3": boto_result,
     }
     write_json(cluster.evidence / f"{label}.json", evidence)
+    return evidence
+
+
+def pool_leader_nodes(allocations: Sequence[tuple[int, PoolSpec]]) -> tuple[int, ...]:
+    """Return the pool leader node (pool_first_endpoint_is_local == true) for each pool."""
+    return tuple(start for start, _ in allocations)
+
+
+def audit_movement_gate_starvation_logs(
+    logs_by_node: Mapping[int, str],
+    *,
+    leader_nodes: Collection[int] = (),
+) -> dict[str, object]:
+    """Bug #21 log audit: detect data_movement_operation_gate writer starvation
+    (usage_persist_task_timed_out, ScannerActivity RPC timeouts, and DeleteBucket
+    503/ServiceUnavailable lock-starvation stalls)."""
+    leaders = frozenset(leader_nodes)
+    findings: list[dict[str, object]] = []
+    for node in sorted(logs_by_node):
+        text = logs_by_node[node] or ""
+        for line in text.splitlines():
+            match = MOVEMENT_GATE_STARVATION_RE.search(line)
+            if match is not None:
+                findings.append({
+                    "node": node,
+                    "isLeader": node in leaders,
+                    "token": match.group(0),
+                    "line": line.strip()[:300],
+                })
+    return {
+        "clean": len(findings) == 0,
+        "checkedNodes": sorted(logs_by_node),
+        "leaderNodes": sorted(leaders),
+        "findings": findings,
+    }
+
+
+def verify_delete_bucket_under_concurrent_scanner_activity(
+    cluster,
+    active_nodes: Sequence[int],
+    *,
+    leader_nodes: Sequence[int] | None = None,
+    bucket_prefix: str = "regression-bug21-delete",
+    iterations: int = 3,
+    concurrency: int = 2,
+    max_delete_bucket_seconds: float = DEFAULT_DELETE_BUCKET_MAX_SECONDS,
+    scanner_poll_interval: float = 0.25,
+    label: str = "movement-gate-delete-bucket-latency",
+    logs_provider: Callable[[Sequence[int]], Mapping[int, str]] | None = None,
+    scanner_probe: Callable[[int], Mapping[str, object]] | None = None,
+) -> dict[str, object]:
+    """Bug #21 regression gate: verify bounded DeleteBucket latency and zero
+    data_movement_operation_gate lock-starvation symptoms under concurrent
+    scanner/data-usage and delete activity on pool leader nodes.
+
+    Guards rustfs/rustfs commit 4791d5cbe (non-blocking try_refresh_pool_status_meta()
+    in the 30s decommission watchdog on pool_first_endpoint_is_local nodes) by asserting:
+      1. DeleteBucket completes within max_delete_bucket_seconds with HTTP 204 and
+         never returns HTTP 503 ServiceUnavailable or times out during usage cleanup.
+      2. Concurrent /datausageinfo scanner polling succeeds without stalls or errors.
+      3. Node logs across all active nodes contain zero usage_persist_task_timed_out,
+         ScannerActivity timeout, or DeleteBucket/movement-gate starvation markers.
+    """
+    nodes = tuple(active_nodes)
+    require(len(nodes) >= 1, f"{label}: active_nodes must not be empty")
+    leaders = tuple(leader_nodes) if leader_nodes is not None else (nodes[0],)
+    require(
+        len(leaders) >= 1 and all(node in nodes for node in leaders),
+        f"{label}: leader_nodes {leaders!r} must be a non-empty subset of active_nodes {nodes!r}",
+    )
+    require(iterations >= 1, f"{label}: iterations must be >= 1, got {iterations}")
+    require(concurrency >= 1, f"{label}: concurrency must be >= 1, got {concurrency}")
+    require(
+        max_delete_bucket_seconds > 0,
+        f"{label}: max_delete_bucket_seconds must be > 0, got {max_delete_bucket_seconds}",
+    )
+    require(
+        scanner_poll_interval > 0,
+        f"{label}: scanner_poll_interval must be > 0, got {scanner_poll_interval}",
+    )
+
+    stop_scanner = threading.Event()
+    scanner_started = threading.Event()
+    scanner_lock = threading.Lock()
+    scanner_polls: list[dict[str, object]] = []
+    scanner_errors: list[dict[str, object]] = []
+
+    def _run_scanner_probe(node: int) -> None:
+        try:
+            snapshot = (
+                scanner_probe(node)
+                if scanner_probe is not None
+                else cluster.admin_ok(node, "GET", "/datausageinfo")
+            )
+            progress = extract_scanner_progress(snapshot) if isinstance(snapshot, Mapping) else {}
+            with scanner_lock:
+                scanner_polls.append({"node": node, "progress": progress})
+        except Exception as error:
+            with scanner_lock:
+                scanner_errors.append({
+                    "node": node,
+                    "errorType": type(error).__name__,
+                    "error": str(error),
+                })
+
+    def _scanner_loop() -> None:
+        poll_idx = 0
+        try:
+            _run_scanner_probe(leaders[0])
+            poll_idx += 1
+        finally:
+            scanner_started.set()
+        while not stop_scanner.wait(scanner_poll_interval):
+            _run_scanner_probe(leaders[poll_idx % len(leaders)])
+            poll_idx += 1
+
+    def _exercise_delete_bucket(iteration: int) -> dict[str, object]:
+        node = leaders[iteration % len(leaders)]
+        bucket = f"{bucket_prefix}-{iteration}"
+        key = f"usage-probe/obj-{iteration:02d}.bin"
+        payload = hashlib.shake_128(f"bug21-{bucket}-{key}".encode()).digest(8192)
+        attempt: dict[str, object] = {
+            "iteration": iteration,
+            "node": node,
+            "bucket": bucket,
+            "phase": "setup",
+            "elapsedSeconds": None,
+            "maxAllowedSeconds": max_delete_bucket_seconds,
+            "httpStatus": None,
+            "errorCode": None,
+            "error": None,
+            "deleted": False,
+            "stalled": False,
+        }
+        with cluster.s3(node) as s3:
+            try:
+                s3.create_bucket(Bucket=bucket)
+                s3.put_object(Bucket=bucket, Key=key, Body=payload)
+                s3.delete_object(Bucket=bucket, Key=key)
+            except ClientError as error:
+                err = error.response.get("Error", {})
+                http_status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                code = str(err.get("Code", "ClientError"))
+                message = str(err.get("Message", ""))
+                attempt["httpStatus"] = http_status
+                attempt["errorCode"] = code
+                attempt["error"] = f"{code}: {message}" if message else code
+                if http_status == 503 or code.lower() == "serviceunavailable":
+                    attempt["stalled"] = True
+                return attempt
+            except (ReadTimeoutError, EndpointConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+                attempt["errorCode"] = type(error).__name__
+                attempt["error"] = str(error)
+                attempt["stalled"] = True
+                return attempt
+
+            attempt["phase"] = "delete_bucket"
+            started = time.monotonic()
+            try:
+                s3.delete_bucket(Bucket=bucket)
+                elapsed = time.monotonic() - started
+                attempt["elapsedSeconds"] = round(elapsed, 6)
+                attempt["httpStatus"] = 204
+                attempt["deleted"] = True
+                if elapsed > max_delete_bucket_seconds:
+                    attempt["stalled"] = True
+                    attempt["errorCode"] = "DeleteBucketLatencyExceeded"
+                    attempt["error"] = (
+                        f"node{node} DeleteBucket({bucket!r}) took {elapsed:.3f}s, "
+                        f"exceeding bound {max_delete_bucket_seconds:.3f}s"
+                    )
+            except ClientError as error:
+                elapsed = time.monotonic() - started
+                err = error.response.get("Error", {})
+                http_status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                code = str(err.get("Code", "ClientError"))
+                message = str(err.get("Message", ""))
+                attempt["elapsedSeconds"] = round(elapsed, 6)
+                attempt["httpStatus"] = http_status
+                attempt["errorCode"] = code
+                attempt["error"] = f"{code}: {message}" if message else code
+                if http_status == 503 or code.lower() == "serviceunavailable":
+                    attempt["stalled"] = True
+            except (ReadTimeoutError, EndpointConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+                elapsed = time.monotonic() - started
+                attempt["elapsedSeconds"] = round(elapsed, 6)
+                attempt["errorCode"] = type(error).__name__
+                attempt["error"] = str(error)
+                attempt["stalled"] = True
+
+            if attempt["deleted"]:
+                attempt["phase"] = "head_bucket"
+                try:
+                    s3.head_bucket(Bucket=bucket)
+                except ClientError as error:
+                    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    if status == 404:
+                        attempt["phase"] = "complete"
+                    else:
+                        attempt["deleted"] = False
+                        attempt["httpStatus"] = status
+                        attempt["errorCode"] = "UnexpectedHeadBucketStatus"
+                        attempt["error"] = (
+                            f"node{node} HEAD deleted bucket {bucket!r} returned HTTP {status} instead of 404"
+                        )
+                except (ReadTimeoutError, EndpointConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+                    attempt["deleted"] = False
+                    attempt["errorCode"] = type(error).__name__
+                    attempt["error"] = str(error)
+                    attempt["stalled"] = True
+                else:
+                    attempt["deleted"] = False
+                    attempt["errorCode"] = "BucketStillExists"
+                    attempt["error"] = f"node{node} deleted bucket {bucket!r} still existed after DeleteBucket"
+        return attempt
+
+    worker_count = min(concurrency, iterations)
+    scanner_thread = threading.Thread(target=_scanner_loop, name=f"{label}-scanner", daemon=True)
+    scanner_thread.start()
+    attempts: list[dict[str, object]] = []
+    try:
+        scanner_started.wait(timeout=max(5.0, max_delete_bucket_seconds))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(_exercise_delete_bucket, idx) for idx in range(iterations)]
+            attempts = [future.result() for future in futures]
+    finally:
+        stop_scanner.set()
+        scanner_thread.join(timeout=5.0)
+
+    attempts.sort(key=lambda row: int(row["iteration"]))
+    logs = logs_provider(nodes) if logs_provider is not None else cluster.node_logs(nodes)
+    log_audit = audit_movement_gate_starvation_logs(logs, leader_nodes=leaders)
+    elapsed_values = [
+        float(row["elapsedSeconds"])
+        for row in attempts
+        if isinstance(row["elapsedSeconds"], (int, float))
+    ]
+    with scanner_lock:
+        polls_snapshot = list(scanner_polls)
+        errors_snapshot = list(scanner_errors)
+
+    evidence = {
+        "nodes": list(nodes),
+        "leaderNodes": list(leaders),
+        "bucketPrefix": bucket_prefix,
+        "iterations": iterations,
+        "concurrency": worker_count,
+        "maxDeleteBucketSeconds": max_delete_bucket_seconds,
+        "maxObservedDeleteBucketSeconds": max(elapsed_values) if elapsed_values else None,
+        "deleteAttempts": attempts,
+        "scannerPollCount": len(polls_snapshot),
+        "scannerPolls": polls_snapshot,
+        "scannerErrors": errors_snapshot,
+        "logAudit": log_audit,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+
+    service_unavailable = [
+        row for row in attempts
+        if row["httpStatus"] == 503
+        or (isinstance(row["errorCode"], str) and row["errorCode"].lower() == "serviceunavailable")
+    ]
+    require(
+        not service_unavailable,
+        f"{label}: DeleteBucket returned HTTP 503 ServiceUnavailable under concurrent scanner/delete activity "
+        f"(Bug #21 movement-gate lock starvation): {service_unavailable}",
+    )
+    timeouts = [
+        row for row in attempts
+        if row["stalled"] and not row["deleted"] and row not in service_unavailable
+    ]
+    require(
+        not timeouts,
+        f"{label}: DeleteBucket timed out under concurrent scanner/delete activity "
+        f"(Bug #21 movement-gate lock starvation): {timeouts}",
+    )
+    latency_stalls = [row for row in attempts if row["stalled"] and row["deleted"]]
+    require(
+        not latency_stalls,
+        f"{label}: DeleteBucket latency exceeded {max_delete_bucket_seconds:.3f}s bound under concurrent "
+        f"scanner/delete activity (Bug #21 movement-gate lock starvation): {latency_stalls}",
+    )
+    other_errors = [row for row in attempts if not row["deleted"] or row["error"] is not None]
+    require(
+        not other_errors,
+        f"{label}: DeleteBucket verification failed: {other_errors}",
+    )
+    require(
+        not errors_snapshot,
+        f"{label}: concurrent scanner/datausageinfo activity failed (Bug #21): {errors_snapshot}",
+    )
+    require(
+        log_audit["clean"],
+        f"{label}: detected Bug #21 movement-gate lock-starvation markers in node logs: "
+        f"{log_audit['findings']}",
+    )
     return evidence
 
 

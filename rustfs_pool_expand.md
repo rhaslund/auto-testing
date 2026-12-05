@@ -215,13 +215,16 @@ regression scenarios (`1x1->+1x1` with `W=1, EC:0`, `1x2->+1x2`, `1x3->+1x3`, `1
 (`4x4->+8x8->+12x4`, `1x16 -> +4x16 -> +3x16`, uniform `W=16, EC:4`, selectable via
 `--scenario 4x4-to-8x8-to-12x4`). Dedicated RSI regression helpers and tests in
 `scripts/validation_pool/expansion_gate.py` and `test_validation_pool_expansion_regressions.py`
-additionally guard Bugs #15–#20: unversioned overwrite-then-delete under lagging-disk fault
+additionally guard Bugs #15–#21: unversioned overwrite-then-delete under lagging-disk fault
 with mandatory `DeleteBucket` cleanup and log audit (`BucketNotEmpty`,
 `blocked_delete_generation_conflict`, `DeleteRecoveryLegacyAmbiguous`), heterogeneous 3-pool
 admission & placement, retryable standby mid-format-init preflight handling, post-hot-reload
 scanner progression with zero `No lock clients available` log audit across `Local->DistErasure`
-and `DistErasure->+Pool`, and HTTP/1.1 0-byte `Expect: 100-continue` `PutObject`
-(`Connection: close` + zero keep-alive poisoning on immediate non-empty `PutObject`).
+and `DistErasure->+Pool`, HTTP/1.1 0-byte `Expect: 100-continue` `PutObject`
+(`Connection: close` + zero keep-alive poisoning on immediate non-empty `PutObject`), and
+bounded `DeleteBucket` latency + movement-gate starvation log audit under concurrent
+scanner/delete activity (`usage_persist_task_timed_out`, `ScannerActivity` timeouts, and
+`DeleteBucket` HTTP 503 `ServiceUnavailable` lock-starvation stalls).
 Mixed stripe-width expansions (`2×4-ec2 + 1×4-ec2` and
 `2×4-ec4 + 1×4-ec4`), same-width different-EC mismatches (`3×2-ec2 + 3×2-ec3` and
 `1×4-ec2 + 1×4-ec1`, tested in both file-staged and inline hot modes as well as cold mode),
