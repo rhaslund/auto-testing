@@ -540,6 +540,82 @@ test_s3c1104
 ''')
         self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
 
+    def test_s3c705_versioned_tag_count_after_restart_and_iam_gating(self):
+        harness_body = r'''
+source "$RUNNER"
+ENDPOINT="http://example.invalid:9000"
+new_bucket() { :; }
+rm_bucket() { :; }
+RESTARTED=0
+POLICY_ALLOWS_TAGGING=0
+restart_topology_nodes() { RESTARTED=1; }
+aws_run() {
+  local op="$2" ver="" prev="" arg=""
+  for arg in "$@"; do
+    if [ "$prev" = --version-id ]; then ver="$arg"; fi
+    prev="$arg"
+  done
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$op" in
+    put-bucket-versioning) ;;
+    put-object)
+      if [[ "$*" == *"k1=v1&k2=v2"* ]]; then AWS_OUT='{"VersionId":"ver-1"}'
+      else AWS_OUT='{"VersionId":"ver-2"}'; fi
+      ;;
+    put-bucket-policy)
+      if [[ "$*" == *"GetObjectVersionTagging"* ]]; then POLICY_ALLOWS_TAGGING=1
+      else POLICY_ALLOWS_TAGGING=0; fi
+      ;;
+    get-object)
+      if [ "$ver" = "ver-1" ]; then
+        cp "${TEST_TMP}/s3c705-v1" "${@: -1}"
+        if [ "$SCENARIO" = lost-after-restart ] && [ "$RESTARTED" -eq 1 ]; then
+          AWS_OUT='{"ETag":"\"e1\""}'
+        else
+          AWS_OUT='{"ETag":"\"e1\"","TagCount":2}'
+        fi
+      else
+        cp "${TEST_TMP}/s3c705-v2" "${@: -1}"
+        AWS_OUT='{"ETag":"\"e2\"","TagCount":1}'
+      fi
+      ;;
+    get-object-tagging)
+      AWS_OUT='{"TagSet":[{"Key":"k2","Value":"v2"},{"Key":"k1","Value":"v1"}]}'
+      ;;
+    *) echo "unexpected op: $op" >&2; return 1 ;;
+  esac
+}
+curl() {
+  local hdr="" out="" prev="" arg=""
+  for arg in "$@"; do
+    if [ "$prev" = -D ]; then hdr="$arg"; fi
+    if [ "$prev" = -o ]; then out="$arg"; fi
+    prev="$arg"
+  done
+  [ -z "$out" ] || cp "${TEST_TMP}/s3c705-v1" "$out"
+  if [ "$POLICY_ALLOWS_TAGGING" -eq 1 ] || [ "$SCENARIO" = leak-without-perm ]; then
+    printf 'HTTP/1.1 200 OK\r\nx-amz-tagging-count: 2\r\n\r\n' > "$hdr"
+  else
+    printf 'HTTP/1.1 200 OK\r\nContent-Length: 27\r\n\r\n' > "$hdr"
+  fi
+  printf '200'
+}
+test_s3c705
+rc=$?
+printf 'restarted=%s\n' "$RESTARTED"
+exit "$rc"
+'''
+        for scenario, expect_ok in (("pass", True), ("leak-without-perm", False), ("lost-after-restart", False)):
+            with self.subTest(scenario=scenario):
+                run = subprocess.run(
+                    ["bash", "-c", harness_body],
+                    env={**os.environ, "RUNNER": str(SCRIPT), "SCENARIO": scenario},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(run.returncode == 0, expect_ok, run.stdout + run.stderr)
+                if expect_ok:
+                    self.assertIn("restarted=1", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

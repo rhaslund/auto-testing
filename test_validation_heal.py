@@ -4162,6 +4162,56 @@ class HealAdminResponseBudgetTest(unittest.TestCase):
                  patch.object(probe, "_open_admin", side_effect=lambda outgoing: Response(changed, length)), self.assertRaises(ValueError):
                 probe.admin("/rustfs/admin/v3/heal/", [], b"")
 
+    def test_inventory_captures_tag_count_and_compare_enforces_parity(self):
+        from test_validation_heal_authorization import binding
+        from scripts.validation_heal.heal_probe import compare_inventories
+        probe = Probe(binding())
+        bucket = probe.binding["bucketPrefix"] + "-tags"
+
+        def fake_s3(operation, params, body=None, **kwargs):
+            if operation == "get_object":
+                return {
+                    "acknowledged": True,
+                    "payload": {"size": 4, "sha256": hashlib.sha256(b"body").hexdigest()},
+                    "response": {"ETag": '"etag1"', "ContentLength": 4, "TagCount": 2},
+                }
+            if operation == "get_object_tagging":
+                return {
+                    "acknowledged": True,
+                    "response": {"TagSet": [{"Key": "a", "Value": "1"}, {"Key": "b", "Value": "2"}]},
+                }
+            raise AssertionError(f"unexpected operation: {operation}")
+
+        client = Mock()
+        ver_paginator = Mock()
+        ver_paginator.paginate.return_value = [
+            {"Versions": [{"Key": "k", "VersionId": "v1", "IsLatest": True}], "DeleteMarkers": []}
+        ]
+        cur_paginator = Mock()
+        cur_paginator.paginate.return_value = [
+            {"Contents": [{"Key": "k", "Size": 4, "ETag": '"etag1"'}]}
+        ]
+        client.get_paginator.side_effect = {
+            "list_object_versions": ver_paginator,
+            "list_objects_v2": cur_paginator,
+        }.__getitem__
+
+        with patch.object(probe, "s3_client", return_value=client), patch.object(probe, "s3", side_effect=fake_s3):
+            before = probe.inventory(bucket)
+        self.assertEqual(before["entries"][0]["properties"]["TagCount"], 2)
+        after_equal = copy.deepcopy(before)
+        self.assertTrue(compare_inventories(before, after_equal)["equal"])
+
+        after_missing_tag_count = copy.deepcopy(before)
+        after_missing_tag_count["entries"][0]["properties"].pop("TagCount")
+        with self.assertRaisesRegex(ValueError, "differ"):
+            compare_inventories(before, after_missing_tag_count)
+
+        after_wrong_tag_count = copy.deepcopy(before)
+        after_wrong_tag_count["entries"][0]["properties"]["TagCount"] = 1
+        with self.assertRaisesRegex(ValueError, "differ"):
+            compare_inventories(before, after_wrong_tag_count)
+
 
 if __name__ == "__main__":
     unittest.main()

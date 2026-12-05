@@ -55,6 +55,8 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
+EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
+ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
 INFRA_ERROR_CODES = {
     "InvalidAccessKeyId",
@@ -1549,6 +1551,117 @@ class ReplicationHarness:
             }),
             self.save_json(case_id, "version-delete-final.json", final),
         ]
+
+    def case_bucket_delete_cancel_retry_convergence(self, case_id: str) -> list[str]:
+        """Verify cancelled delete-replication admission remains retryable
+        without wedging in_flight (#9892-B5).
+        """
+        source, target, _ = self.setup_bucket_replication(case_id, flags="delete,delete-marker")
+        keys = [f"cancel-retry/obj-{index:02d}.txt" for index in range(4)]
+        v1_ids: dict[str, str] = {}
+        v2_ids: dict[str, str] = {}
+        for index, key in enumerate(keys):
+            first = self.client_a.put_object(Bucket=source, Key=key, Body=f"v1-{index}".encode())
+            second = self.client_a.put_object(Bucket=source, Key=key, Body=f"v2-{index}".encode())
+            v1_ids[key] = first["VersionId"]
+            v2_ids[key] = second["VersionId"]
+
+        def initial_probe() -> tuple[bool, Any]:
+            inventories: dict[str, Any] = {}
+            for key in keys:
+                response = self.client_b.list_object_versions(Bucket=target, Prefix=key)
+                try:
+                    inventories[key] = require_version_ids(
+                        response, key=key, versions=[v1_ids[key], v2_ids[key]]
+                    )
+                except AssertionError:
+                    return False, {"key": key, "target": version_inventory(response, key=key)}
+            return True, inventories
+
+        self.wait_until(case_id, "replicated initial versions before delete cancel-retry", initial_probe)
+
+        evidence: list[str] = []
+        use_outage_hooks = bool(
+            getattr(self.args, "site_b_stop_hook", None)
+            and getattr(self.args, "site_b_start_hook", None)
+        )
+        marker_ids: dict[str, str] = {}
+        if use_outage_hooks:
+            evidence.append(self.hook(case_id, "site-b-stop", self.args.site_b_stop_hook))
+        try:
+            # Submit explicit-version deletes for v1 and versionless delete markers,
+            # plus a repeated delete admission on the same key to verify cancelled/re-tried
+            # admissions never wedge in_flight.
+            bulk = self.client_a.delete_objects(
+                Bucket=source,
+                Delete={"Objects": [{"Key": key, "VersionId": v1_ids[key]} for key in keys], "Quiet": False},
+            )
+            if bulk.get("Errors"):
+                raise AssertionError(f"source bulk explicit delete returned errors: {bulk['Errors']!r}")
+            for key in keys:
+                marker_resp = self.client_a.delete_object(Bucket=source, Key=key)
+                marker_ids[key] = marker_resp["VersionId"]
+        finally:
+            if use_outage_hooks:
+                evidence.append(self.hook(case_id, "site-b-start", self.args.site_b_start_hook))
+                self.wait_api(case_id, self.client_b, "site-b")
+
+        def convergence_probe() -> tuple[bool, Any]:
+            summary: dict[str, Any] = {}
+            for key in keys:
+                src_resp = self.client_a.list_object_versions(Bucket=source, Prefix=key)
+                dst_resp = self.client_b.list_object_versions(Bucket=target, Prefix=key)
+                try:
+                    src_inv = require_version_ids(
+                        src_resp, key=key, versions=[v2_ids[key]], delete_markers=[marker_ids[key]]
+                    )
+                    dst_inv = require_version_ids(
+                        dst_resp, key=key, versions=[v2_ids[key]], delete_markers=[marker_ids[key]]
+                    )
+                except AssertionError:
+                    return False, {
+                        "key": key,
+                        "source": version_inventory(src_resp, key=key),
+                        "target": version_inventory(dst_resp, key=key),
+                    }
+                summary[key] = {"source": src_inv, "target": dst_inv}
+            return True, summary
+
+        converged = self.wait_until(
+            case_id, "delete cancel-retry convergence across source and target", convergence_probe
+        )
+        for index, key in enumerate(keys):
+            body = self.client_b.get_object(Bucket=target, Key=key, VersionId=v2_ids[key])["Body"].read()
+            if body != f"v2-{index}".encode():
+                raise AssertionError(f"retained target v2 payload corrupted for {key}")
+
+        # Post-burst unwedged in_flight liveness check on the same key:
+        # write v3, wait for replication, explicitly delete v3, and confirm target purges v3.
+        probe_key = keys[0]
+        v3_body = b"v3-unwedged-in-flight-probe"
+        v3_resp = self.client_a.put_object(Bucket=source, Key=probe_key, Body=v3_body)
+        v3_id = v3_resp["VersionId"]
+        self.wait_object(case_id, self.client_b, target, probe_key, v3_body, expected_version=v3_id)
+        self.client_a.delete_object(Bucket=source, Key=probe_key, VersionId=v3_id)
+
+        def unwedged_probe() -> tuple[bool, Any]:
+            dst_resp = self.client_b.list_object_versions(Bucket=target, Prefix=probe_key)
+            try:
+                dst_inv = require_version_ids(
+                    dst_resp, key=probe_key, versions=[v2_ids[probe_key]], delete_markers=[marker_ids[probe_key]]
+                )
+            except AssertionError:
+                return False, {"target": version_inventory(dst_resp, key=probe_key)}
+            return True, dst_inv
+
+        unwedged = self.wait_until(case_id, "post-burst explicit version delete not wedged in_flight", unwedged_probe)
+        evidence.append(self.save_json(case_id, "delete-cancel-retry-final.json", {
+            "converged": converged,
+            "unwedgedTarget": unwedged,
+            "v3DeletedVersionId": v3_id,
+            "outageHooksUsed": use_outage_hooks,
+        }))
+        return evidence
 
     def case_bucket_existing_object_enabled(self, case_id: str) -> list[str]:
         key = "existing/before-rule.txt"
@@ -3468,6 +3581,7 @@ class ReplicationHarness:
             "bucket-replication.copy-object": self.case_bucket_copy_object,
             "bucket-replication.delete-marker": self.case_bucket_delete_marker,
             "bucket-replication.version-delete": self.case_bucket_version_delete,
+            "bucket-replication.delete-cancel-retry-convergence": self.case_bucket_delete_cancel_retry_convergence,
             "bucket-replication.existing-object-enabled": self.case_bucket_existing_object_enabled,
             "bucket-replication.existing-object-disabled": self.case_bucket_existing_object_disabled,
             "bucket-replication.target-check": self.case_bucket_target_check,
@@ -3497,11 +3611,12 @@ class ReplicationHarness:
         }
 
     def write_results(self, started_at: str, started: float) -> str:
-        ordered = BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
+        default_ordered = BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
+        all_ordered = ALL_BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
         selected_cases = tuple(
-            case_id for case_id in ordered if case_id in set(self.args.case or ordered)
+            case_id for case_id in all_ordered if case_id in set(self.args.case or default_ordered)
         )
-        case_order = {case_id: index for index, case_id in enumerate(ordered)}
+        case_order = {case_id: index for index, case_id in enumerate(all_ordered)}
         self.results.sort(key=lambda item: case_order.get(item.id, len(case_order)))
         states = {result.state for result in self.results}
         if "fail" in states:
@@ -3641,9 +3756,10 @@ class ReplicationHarness:
             return 2 if overall == "infra_error" else 1
 
         functions = self.case_functions()
-        ordered = BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
-        selected = set(self.args.case or ordered)
-        for case_id in ordered:
+        default_ordered = BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
+        all_ordered = ALL_BUCKET_CASE_IDS if self.args.module == "bucket" else SITE_CASE_IDS
+        selected = set(self.args.case or default_ordered)
+        for case_id in all_ordered:
             if case_id in selected:
                 self.run_case(case_id, functions[case_id])
         overall = self.write_results(started_at, started)
@@ -3680,7 +3796,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--case",
         action="append",
-        choices=BUCKET_CASE_IDS + SITE_CASE_IDS,
+        choices=ALL_BUCKET_CASE_IDS + SITE_CASE_IDS,
         help="run only the named case; repeat to select multiple cases",
     )
     parser.add_argument(
@@ -3705,14 +3821,15 @@ def parse_args() -> argparse.Namespace:
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")
     selected = set(args.case or ())
-    allowed = set(BUCKET_CASE_IDS if args.module == "bucket" else SITE_CASE_IDS)
+    canonical_allowed = set(BUCKET_CASE_IDS if args.module == "bucket" else SITE_CASE_IDS)
+    allowed = set(ALL_BUCKET_CASE_IDS if args.module == "bucket" else SITE_CASE_IDS)
     if selected - allowed:
         parser.error(f"selected case does not belong to module {args.module}")
     if args.selection_mode is None:
         args.selection_mode = "filtered" if args.case else "full"
     fixtures = set(args.fixture or ())
     if args.selection_mode == "full":
-        if selected and selected != allowed:
+        if selected and selected != canonical_allowed:
             parser.error("full selection mode requires the complete module case set")
         if fixtures:
             parser.error("full selection mode must not enable diagnostic fixtures")

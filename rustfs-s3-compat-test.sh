@@ -99,6 +99,8 @@ S3_BULK_RESULTS_DIR="${RUSTFS_S3_BULK_RESULTS_DIR:-}"
 S3_BULK_PROFILE="compatibility"
 S3_BULK_KEY_SHAPE="short"
 S3_BULK_KEY_BYTES=""
+S3_BULK_PUT_TARGETS=""
+S3_BULK_RESTART_HOOK="${RUSTFS_S3_BULK_RESTART_HOOK:-}"
 S3_BULK_PYTHON="${RUSTFS_S3_BULK_PYTHON:-python3}"
 
 # ==================== Helpers ====================
@@ -447,6 +449,38 @@ set_server_domains() {
     sleep 5; waited=$((waited+5))
   done
   echo "endpoint not ready after RUSTFS_SERVER_DOMAINS='${domains}' restart (waited ${waited}s)"
+  return 1
+}
+
+# Restart all nodes in the active topology and wait for live readiness without
+# mutating on-disk bucket data. Operators running outside systemd/SSH can supply
+# S3C_RESTART_HOOK to override the restart mechanism.
+restart_topology_nodes() {
+  if [ -n "${S3C_RESTART_HOOK:-}" ]; then
+    sh -c "${S3C_RESTART_HOOK}" || { echo "S3C_RESTART_HOOK failed"; return 1; }
+    return 0
+  fi
+  local nodes=() waited=0 node
+  read -r -a nodes <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
+  log "restarting ${RUSTFS_SERVICE} on ${nodes[*]}"
+  {
+    printf 'set -euo pipefail\n'
+    printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
+    printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
+  } | run_remote_all_of "${nodes[@]}" || { echo "failed to restart ${RUSTFS_SERVICE}"; return 1; }
+  sleep 3
+  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
+    local ready=1
+    for node in "${nodes[@]}"; do
+      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
+    done
+    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
+      log "endpoint ready after restart"
+      return 0
+    fi
+    sleep 5; waited=$((waited+5))
+  done
+  echo "endpoint not ready after restart (waited ${waited}s)"
   return 1
 }
 
@@ -982,7 +1016,24 @@ bulk_delete_regression() {
       args+=(--profile "${S3_BULK_PROFILE}" --key-shape "${S3_BULK_KEY_SHAPE}")
       if [ -n "${S3_BULK_KEY_BYTES}" ]; then args+=(--key-bytes "${S3_BULK_KEY_BYTES}"); fi
       ;;
+    S3C-1307|S3C-1308|S3C-1309)
+      if [ "${S3_BULK_PROFILE}" != "compatibility" ]; then
+        args+=(--profile "${S3_BULK_PROFILE}")
+      fi
+      case "${S3_BULK_KEY_SHAPE}" in
+        mixed-case|with-dir) args+=(--key-shape "${S3_BULK_KEY_SHAPE}") ;;
+      esac
+      if [ -n "${S3_BULK_PUT_TARGETS}" ]; then args+=(--put-targets "${S3_BULK_PUT_TARGETS}"); fi
+      ;;
+    S3C-1310)
+      if [ "${S3_BULK_PROFILE}" != "compatibility" ]; then
+        args+=(--profile "${S3_BULK_PROFILE}")
+      fi
+      ;;
   esac
+  if [ -n "${S3_BULK_RESTART_HOOK}" ]; then
+    args+=(--restart-hook "${S3_BULK_RESTART_HOOK}")
+  fi
   if [ -z "${S3_BULK_RESULTS_DIR}" ]; then
     S3_BULK_RESULTS_DIR="$(mktemp -d "${LOG_FILE:+$(dirname "${LOG_FILE}")/}rustfs-s3-bulk.XXXXXX")"
   fi
@@ -1018,8 +1069,14 @@ test_enc210() { sse_contract_case ENC-210; }
 
 test_s3c213()  { bulk_delete_regression S3C-213; }
 test_s3c214()  { bulk_delete_regression S3C-214; }
+test_s3c215()  { bulk_delete_regression S3C-215; }
+test_s3c216()  { bulk_delete_regression S3C-216; }
 test_s3c1306() { bulk_delete_regression S3C-1306; }
 test_s3c1307() { bulk_delete_regression S3C-1307; }
+test_s3c1308() { bulk_delete_regression S3C-1308; }
+test_s3c1309() { bulk_delete_regression S3C-1309; }
+test_s3c1310() { bulk_delete_regression S3C-1310; }
+test_s3c1311() { bulk_delete_regression S3C-1311; }
 
 run_all_tests() {
   run_test S3C-101 "CreateBucket"            test_s3c101
@@ -1042,6 +1099,8 @@ run_all_tests() {
   run_test S3C-212 "ReservedStorageNames"    test_s3c212
   run_test S3C-213 "BulkDeleteBatchMatrix"   test_s3c213
   run_test S3C-214 "BulkDeleteDuplicateKeys" test_s3c214
+  run_test S3C-215 "BulkDeleteMixedDuplicateAndExplicitVersion" test_s3c215
+  run_test S3C-216 "BulkDeleteDirAndNullVersionBothOrders" test_s3c216
   run_test S3C-301 "MultipartFullFlow"       test_s3c301
   run_test S3C-302 "UploadPartCopy"          test_s3c302
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
@@ -1067,6 +1126,7 @@ run_all_tests() {
   run_test S3C-702 "BucketTagCrud"           test_s3c702
   run_test S3C-703 "UploadWithTags"          test_s3c703
   run_test S3C-704 "LifecycleCrud"           test_s3c704
+  run_test S3C-705 "VersionedTagCountAfterRestart" test_s3c705
   run_test S3C-801 "BucketPolicyCrud"        test_s3c801
   run_test S3C-802 "AnonymousAccess"         test_s3c802
   run_test S3C-803 "PolicyStatus"            test_s3c803
@@ -1117,6 +1177,10 @@ run_all_tests() {
   run_test S3C-1305 "ConcurrentOverwrite"    test_s3c1305
   run_test S3C-1306 "BulkDeleteUnderGetLoad" test_s3c1306
   run_test S3C-1307 "BulkDeleteWriteRecovery" test_s3c1307
+  run_test S3C-1308 "BulkDeleteCharsetAndDirFallback" test_s3c1308
+  run_test S3C-1309 "BulkDeleteTailWindowContention" test_s3c1309
+  run_test S3C-1310 "BulkDeleteSuspendedNullMarkerUnderV2" test_s3c1310
+  run_test S3C-1311 "BulkDeleteExplicitVersionGetP99Isolation" test_s3c1311
   run_test S3C-1401 "CopyMetadataOnCopy"     test_s3c1401
   run_test S3C-1402 "AwsChunkedNoDecodedLen" test_s3c1402
   run_test S3C-1403 "ConcurrentUploadPart"   test_s3c1403
@@ -2534,6 +2598,80 @@ test_s3c704() {
   rm_bucket "s3c704-b1"
 }
 
+# Verify versioned GetObject/HeadObject TagCount parity across cluster restart
+# and ensure x-amz-tagging-count is gated on s3:GetObjectVersionTagging rather
+# than s3:GetObjectVersion alone (rustfs#9892).
+test_s3c705() {
+  local bucket="s3c705-b1" v1="" v2="" code=""
+  local hdr_no_tag="${TEST_TMP}/s3c705-no-tag.hdr" hdr_with_tag="${TEST_TMP}/s3c705-with-tag.hdr"
+  new_bucket "${bucket}" || return 1
+  aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  printf 'version-one-tagged-payload\n' > "${TEST_TMP}/s3c705-v1"
+  printf 'version-two-tagged-payload\n' > "${TEST_TMP}/s3c705-v2"
+  aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c705-v1" --tagging "k1=v1&k2=v2"
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  v1="$(printf '%s' "${AWS_OUT}" | jq -er '.VersionId // empty')" \
+    || { echo "v1 missing VersionId: ${AWS_OUT}"; rm_bucket "${bucket}"; return 1; }
+  aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c705-v2" --tagging "k1=v2"
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  v2="$(printf '%s' "${AWS_OUT}" | jq -er '.VersionId // empty')" \
+    || { echo "v2 missing VersionId: ${AWS_OUT}"; rm_bucket "${bucket}"; return 1; }
+
+  _s3c705_verify_phase() {
+    local phase="$1"
+    aws_run s3api get-object --bucket "${bucket}" --key f --version-id "${v1}" "${TEST_TMP}/s3c705-got-v1"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 2' >/dev/null \
+      || { echo "${phase}: GetObject v1 TagCount != 2: ${AWS_OUT}"; return 1; }
+    cmp -s "${TEST_TMP}/s3c705-v1" "${TEST_TMP}/s3c705-got-v1" \
+      || { echo "${phase}: GetObject v1 payload mismatch"; return 1; }
+
+    aws_run s3api get-object --bucket "${bucket}" --key f --version-id "${v2}" "${TEST_TMP}/s3c705-got-v2"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
+      || { echo "${phase}: GetObject v2 TagCount != 1: ${AWS_OUT}"; return 1; }
+    cmp -s "${TEST_TMP}/s3c705-v2" "${TEST_TMP}/s3c705-got-v2" \
+      || { echo "${phase}: GetObject v2 payload mismatch"; return 1; }
+
+    aws_run s3api get-object-tagging --bucket "${bucket}" --key f --version-id "${v1}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '(.TagSet | sort_by(.Key)) == [{"Key":"k1","Value":"v1"},{"Key":"k2","Value":"v2"}]' >/dev/null \
+      || { echo "${phase}: GetObjectTagging v1 mismatch: ${AWS_OUT}"; return 1; }
+
+    # Grant only s3:GetObjectVersion (no s3:GetObjectVersionTagging): GET must
+    # succeed and MUST omit x-amz-tagging-count.
+    aws_run s3api put-bucket-policy --bucket "${bucket}" \
+      --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObjectVersion\",\"Resource\":\"arn:aws:s3:::${bucket}/*\"}]}"
+    assert_aws_ok || return 1
+    : > "${hdr_no_tag}"
+    code="$(curl -sS --noproxy '*' -D "${hdr_no_tag}" -o "${TEST_TMP}/s3c705-anon-v1" -w '%{http_code}' \
+      "${ENDPOINT}/${bucket}/f?versionId=${v1}")"
+    [ "${code}" = "200" ] || { echo "${phase}: GetObjectVersion-only GET returned ${code}"; return 1; }
+    if grep -qiE '^x-amz-tagging-count:' "${hdr_no_tag}"; then
+      echo "${phase}: x-amz-tagging-count leaked without s3:GetObjectVersionTagging: $(cat "${hdr_no_tag}")"
+      return 1
+    fi
+
+    # Grant both s3:GetObjectVersion and s3:GetObjectVersionTagging: GET must
+    # include x-amz-tagging-count: 2.
+    aws_run s3api put-bucket-policy --bucket "${bucket}" \
+      --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":[\"s3:GetObjectVersion\",\"s3:GetObjectVersionTagging\"],\"Resource\":\"arn:aws:s3:::${bucket}/*\"}]}"
+    assert_aws_ok || return 1
+    : > "${hdr_with_tag}"
+    code="$(curl -sS --noproxy '*' -D "${hdr_with_tag}" -o "${TEST_TMP}/s3c705-anon-v1-tagged" -w '%{http_code}' \
+      "${ENDPOINT}/${bucket}/f?versionId=${v1}")"
+    [ "${code}" = "200" ] || { echo "${phase}: GetObjectVersion+Tagging GET returned ${code}"; return 1; }
+    grep -qiE '^x-amz-tagging-count:[[:space:]]*2[[:space:]]*$' "${hdr_with_tag}" \
+      || { echo "${phase}: missing x-amz-tagging-count: 2 with GetObjectVersionTagging: $(cat "${hdr_with_tag}")"; return 1; }
+  }
+
+  _s3c705_verify_phase "pre-restart" || { rm_bucket "${bucket}"; return 1; }
+  restart_topology_nodes || { rm_bucket "${bucket}"; return 1; }
+  _s3c705_verify_phase "post-restart" || { rm_bucket "${bucket}"; return 1; }
+  rm_bucket "${bucket}"
+}
+
 # ---------- 8. Access control ----------
 
 test_s3c801() {
@@ -3827,9 +3965,11 @@ Options:
   --ssh-port PORT            SSH port for the nodes (default 22)
   --log-file FILE            Append all output to FILE
   --bulk-delete-results-dir DIR  Retain bulk-delete JSON, request traces and Markdown
-  --bulk-delete-profile NAME     S3C-213/1306: compatibility (default) or client-10s
-  --bulk-delete-key-shape NAME   S3C-213/1306: short (default), short-shallow, long-shallow or long-deep
+  --bulk-delete-profile NAME     S3C-213/1306/1307+: compatibility (default) or client-10s
+  --bulk-delete-key-shape NAME   short (default), short-shallow, long-shallow, long-deep, mixed-case or with-dir
   --bulk-delete-key-bytes N      Long shapes only: UTF-8 key length (128 to 1024)
+  --bulk-delete-put-targets MODE Write-load targets: hot (default), tail, or hot-and-tail
+  --bulk-delete-restart-hook CMD Optional shell command for post-restart cross-node inventory
   --validation-case ID       Run only s3.basic-object-round-trip (single-single)
   --validation-artifacts-dir DIR  Write canonical validation result and evidence
   --candidate-manifest FILE  Immutable candidate manifest for validation results
@@ -3890,10 +4030,17 @@ main() {
         ;;
       --bulk-delete-key-shape)
         case "${1:-}" in
-          short|short-shallow|long-shallow|long-deep) S3_BULK_KEY_SHAPE="$1"; shift ;;
+          short|short-shallow|long-shallow|long-deep|mixed-case|with-dir) S3_BULK_KEY_SHAPE="$1"; shift ;;
           *) die "invalid bulk delete key shape (see --help)" ;;
         esac
         ;;
+      --bulk-delete-put-targets)
+        case "${1:-}" in
+          hot|tail|hot-and-tail) S3_BULK_PUT_TARGETS="$1"; shift ;;
+          *) die "invalid bulk delete put targets (see --help)" ;;
+        esac
+        ;;
+      --bulk-delete-restart-hook) S3_BULK_RESTART_HOOK="$1"; shift ;;
       --validation-case) VALIDATION_CASE="$1"; shift ;;
       --validation-artifacts-dir) VALIDATION_ARTIFACTS_DIR="$1"; shift ;;
       --candidate-manifest) VALIDATION_CANDIDATE_MANIFEST="$1"; shift ;;
@@ -3967,7 +4114,7 @@ main() {
   need_cmd cmp "byte comparison tool"
   if [ "${DRY_RUN}" -eq 0 ] && [ -z "${VALIDATION_CASE}" ]; then
     case ",${SELECTED_CASES}," in
-      ,,|*,S3C-213,*|*,S3C-214,*|*,S3C-1306,*|*,S3C-1307,*)
+      ,,|*,S3C-213,*|*,S3C-214,*|*,S3C-215,*|*,S3C-216,*|*,S3C-1306,*|*,S3C-1307,*|*,S3C-1308,*|*,S3C-1309,*|*,S3C-1310,*|*,S3C-1311,*)
         "${S3_BULK_PYTHON}" -c 'import boto3' >/dev/null 2>&1 || die "bulk-delete regressions require Python boto3"
         ;;
     esac
@@ -3982,7 +4129,7 @@ main() {
     fi
     if [ "${DRY_RUN}" -eq 0 ] && [ -n "${VALIDATION_SELECTED_CASE}" ]; then
       case ",${VALIDATION_SELECTED_CASE}," in
-        *,S3C-213,*|*,S3C-214,*|*,S3C-1306,*|*,S3C-1307,*)
+        *,S3C-213,*|*,S3C-214,*|*,S3C-215,*|*,S3C-216,*|*,S3C-1306,*|*,S3C-1307,*|*,S3C-1308,*|*,S3C-1309,*|*,S3C-1310,*|*,S3C-1311,*)
           "${S3_BULK_PYTHON}" -c 'import boto3' >/dev/null 2>&1 || die "bulk-delete regressions require Python boto3"
           ;;
       esac
