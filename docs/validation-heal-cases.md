@@ -1085,7 +1085,20 @@ Manually review after each item satisfies the design's common contract, that bra
 
 Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
 
+<a id="E05-offline-put-admission"></a>
+
+### Docker regression for offline PUT repair admission
+
+Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-checkout> <local-rust-builder-image>` with a candidate containing the repair-admission regression from rustfs/rustfs#9933. The runner records the checkout revision, builder image identity, Rust version, and the output of each exact test. Set `VALIDATION_HEAL_CARGO_CACHE` and `VALIDATION_HEAL_TARGET_CACHE` to Docker volume names to reuse downloads and compiled artifacts.
+
+1. In a 16-member set with four unavailable members, withhold the durable receipt for a PUT that reached write quorum. The next PUT to the same unversioned key must finish while the first receipt is outstanding. The intents must have distinct leases and share the expected bucket incarnation.
+2. Keep the first durable receipt open until its deadline, then withhold the fallback reply. The first PUT must complete within the fallback test budget, and GET must return the second payload.
+3. Run the real EC12+4 durable ACK and rejoin test to verify exact versions, delete-marker handling, and physical repair. Run the coordinator SIGKILL test after a verified durable ACK to prove restart replay and payload recovery.
+
+The admission test uses one in-process coordinator. Use H2 to measure the same-key overlap across coordinators while the first receipt is held. A Docker pass records native storage evidence for E05 and leaves the H2 result pending.
+
 <a id="E06"></a>
+
 
 ## E06: heal.replacement-auto-rebuild
 
