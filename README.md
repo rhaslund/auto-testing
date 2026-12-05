@@ -159,6 +159,16 @@ scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
 
+## Inter-node HTTP/2 during distributed startup
+
+Case `s3.http2-peer-bootstrap` starts three RustFS containers with four fresh volumes each and configures peer endpoints using Docker DNS. As soon as all nodes are ready, six concurrent workers issue signed S3 PUTs and ListObjectsV2 requests on different coordinators. The case checks that another node lists each acknowledged key and returns the original bytes. It also checks the fresh startup logs from all nodes for `ENHANCE_YOUR_CALM`.
+
+```bash
+scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS candidate image>
+```
+
+Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
+
 ## Multipart cancellation after a member rejoins
 
 The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.
