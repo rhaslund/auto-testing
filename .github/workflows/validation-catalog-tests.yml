@@ -5,6 +5,7 @@ on:
     paths:
       - validation-cases.json
       - validation-migration-review.json
+      - rustfs-s3-compat-test.sh
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
@@ -94,6 +95,7 @@ on:
     paths:
       - validation-cases.json
       - validation-migration-review.json
+      - rustfs-s3-compat-test.sh
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
