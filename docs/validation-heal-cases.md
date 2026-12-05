@@ -1085,7 +1085,22 @@ Manually review after each item satisfies the design's common contract, that bra
 
 Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
 
+<a id="E05-offline-put-admission"></a>
+
+### Docker regression for offline PUT repair admission
+
+Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-checkout> <local-rust-builder-image>` with a candidate containing the repair-admission regression from rustfs/rustfs#9933. The runner records the checkout revision, builder image identity, Rust version, and the output of each exact test. Set `VALIDATION_HEAL_CARGO_CACHE` and `VALIDATION_HEAL_TARGET_CACHE` to Docker volume names to reuse downloads and compiled artifacts.
+
+1. In a 16-member set with four unavailable members, withhold the durable receipt for a PUT that reached write quorum. The next PUT to the same unversioned key must finish while the first receipt is outstanding. The intents must have distinct leases and share the expected bucket incarnation.
+2. Keep the first durable receipt open until its deadline, then withhold the fallback reply. The first PUT must complete within the fallback test budget, and GET must return the second payload.
+3. Run the real EC12+4 durable ACK and rejoin test to verify exact versions, delete-marker handling, and physical repair. Run the coordinator SIGKILL test after a verified durable ACK to prove restart replay and payload recovery.
+
+4. Run the bounded queue test to verify saturation and cancellation leave accepted work in the queue. The production processor test verifies a receiptless cleanup is admitted and a duplicate repair merges.
+
+Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin. It waits for the exact committed data directory to contain a shard on each returning drive, then stops an original survivor and verifies the payload byte-for-byte through every remaining coordinator. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
+
 <a id="E06"></a>
+
 
 ## E06: heal.replacement-auto-rebuild
 

@@ -7695,7 +7695,7 @@
           ],
           "assertions": [
             "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
-            "A delete of notification or logging configuration returns HTTP 501 NotImplemented, the existing configuration and object bytes survive, and an empty configuration clears that subresource."
+            "DELETE returns HTTP 501 NotImplemented for notification, logging, requestPayment, and accelerate. Each refused operation preserves the stored configuration, and the fixture object bytes match after all configuration operations. Supported PUT clears notification and logging, resets payment to BucketOwner, and suspends acceleration. Ordinary object and bucket cleanup returns HTTP 204."
           ],
           "probes": {
             "sourceCase": "S3C-1408",
