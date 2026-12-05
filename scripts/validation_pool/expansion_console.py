@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import json
 import re
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
 
 FORBIDDEN_DECOMMISSION_TEXTS = (
@@ -15,8 +18,66 @@ FORBIDDEN_DECOMMISSION_SELECTORS = (
     "#target-volumes-expand",
     "#target-volumes-decommission",
 )
-FAILURE_ALERT_SELECTOR = 'main [role="alert"]:visible, main [data-slot="alert"]:visible, main .alert-error:visible, main .text-destructive:visible'
-CONSOLE_PREFLIGHT_RETRYABLE = re.compile(
+FAILURE_ALERT_SELECTOR = (
+    'main [role="alert"]:visible, '
+    'main [data-slot="alert"]:visible, '
+    'main .alert-error:visible, '
+    'main .text-destructive:visible'
+)
+REBALANCE_ALERT_SELECTOR = (
+    f"{FAILURE_ALERT_SELECTOR}, "
+    '[role="alert"][data-variant="destructive"]:visible'
+)
+SINGLE_POOL_GUARD_PATTERN = re.compile(
+    r"at\s+least\s*(?:2|two)\s+pools?|single[\s-]+pool|multiple\s+pools|"
+    r"more\s+than\s+(?:1|one)\s+pool|requires?\s+(?:2|two|multiple)\s+pools?|"
+    r"only\s+(?:1|one)\s+pool|add\s+(?:a\s+second|another)\s+pool",
+    re.IGNORECASE,
+)
+MAINTENANCE_GUARD_PATTERN = re.compile(r"maintenance", re.IGNORECASE)
+INVALID_CANDIDATE_REJECT_STATUSES = frozenset((400, 409, 412, 422))
+CONSOLE_PREFLIGHT_RETRYABLE_STATUSES = frozenset((200, 409, 412, 503))
+
+GEOMETRY_REJECTION = re.compile(
+    r"incorrect number of endpoints|invalid number of endpoints|invalid set drive count|"
+    r"requires at least \d+ drive endpoints|"
+    r"(?:erasure|stripe|set|pool).{0,80}(?:width|drives?.per.set|set.drive.count|minimum|incompatible|mismatch|must match|differ)|"
+    r"(?:width|drives?.per.set|set.drive.count|geometry).{0,80}(?:mismatch|incompatible|must match|does not match|differ|invalid)|"
+    r"format.*(?:geometry|drive count|layout)|all args must have ellipses|"
+    r"(?:singleton|single.drive|SNSD|legacy).*(?:unsupported|cannot|does not support|mismatch)",
+    re.IGNORECASE,
+)
+PARITY_REJECTION = re.compile(
+    r"(?:parity|storage.class|\bEC[:= ]+\d).{0,100}(?:mismatch|differ|incompatible|unexpected|"
+    r"conflict|does not match|must match|must be consistent|less than or equal|out of range|too high|exceeds)|"
+    r"(?:mismatch|differ|incompatible|unexpected|conflict|must match).{0,100}"
+    r"(?:parity|storage.class|standard EC)",
+    re.IGNORECASE,
+)
+CONFIG_REJECTION = re.compile(
+    r"(?:config|startup\.env|RUSTFS_VOLUMES|RUSTFS_STORAGE_CLASS_STANDARD|RUSTFS_ERASURE_SET_DRIVE_COUNT|"
+    r"volumes?|topology|peer).{0,100}(?:mismatch|differ|stale|out.of.date|not updated|inconsistent|drift|"
+    r"does not match|must match|conflict|disagree)|"
+    r"(?:mismatch|differ|stale|inconsistent|drift|conflict|disagree).{0,100}"
+    r"(?:config|startup\.env|volumes?|topology|parity|stripe|width|peer)",
+    re.IGNORECASE,
+)
+CONFIG_PERSIST_REJECTION = re.compile(
+    r"read.only|not writable|unwritable|permission denied|EROFS|"
+    r"(?:failed|cannot|unable).{0,80}(?:persist|write|update|save).{0,80}(?:config|startup\.env|env|file)|"
+    r"(?:config|startup\.env|file).{0,80}(?:read.only|not writable|unwritable|permission denied|cannot be written)",
+    re.IGNORECASE,
+)
+CONFLICT_REJECTION = re.compile(
+    r"maintenance|rebalance|decommission|conflict|already active|in progress|operation.*(?:active|running|blocked)",
+    re.IGNORECASE,
+)
+DEPLOYMENT_ID_REJECTION = re.compile(
+    r"deployment.?id.{0,80}(?:mismatch|differ|conflict|invalid|does not match)",
+    re.IGNORECASE,
+)
+# Bug #17: retryable standby candidate pool mid-format-init diagnostics during hot preflight.
+PREFLIGHT_RETRYABLE_INIT = re.compile(
     r"format(?:\.json)?.*(?:init|initializing|missing|not\s+(?:found|ready|initialized)|pending|in\s+progress)|"
     r"(?:standby|candidate|joining).*(?:init|initializing|starting|not\s+ready|format|warming|booting)|"
     r"unformatted|disk\s+(?:not\s+ready|initializing)|"
@@ -24,12 +85,61 @@ CONSOLE_PREFLIGHT_RETRYABLE = re.compile(
     r"peer.*(?:not\s+ready|unreachable|connecting|starting)",
     re.IGNORECASE,
 )
+PREFLIGHT_FATAL_REJECTION = (
+    GEOMETRY_REJECTION,
+    PARITY_REJECTION,
+    CONFIG_PERSIST_REJECTION,
+    DEPLOYMENT_ID_REJECTION,
+)
+CONSOLE_GEOMETRY_REJECTION = GEOMETRY_REJECTION
+CONSOLE_PREFLIGHT_RETRYABLE = PREFLIGHT_RETRYABLE_INIT
 CONSOLE_PREFLIGHT_FATAL = re.compile(
-    r"(?:stripe|erasure|set).{0,60}(?:width|drives?.per.set).{0,60}(?:mismatch|incompatible|differ)|"
-    r"(?:parity|storage.class|\bEC[:= ]+\d).{0,80}(?:mismatch|differ|incompatible|conflict)|"
-    r"read.only|EROFS|deployment.?id.{0,60}(?:mismatch|differ)",
+    "|".join(f"(?:{pattern.pattern})" for pattern in PREFLIGHT_FATAL_REJECTION),
     re.IGNORECASE,
 )
+
+
+def matches_diagnostic(text: str, diagnostic) -> bool:
+    patterns = diagnostic if isinstance(diagnostic, tuple) else (diagnostic,)
+    return any(pattern.search(text) for pattern in patterns)
+
+
+def diagnostic_messages(document) -> str:
+    """Recursively collect diagnostic strings from top-level and nested Admin JSON envelopes."""
+    if isinstance(document, str):
+        return document
+    if isinstance(document, list):
+        return "\n".join(part for item in document if (part := diagnostic_messages(item)))
+    if not isinstance(document, dict):
+        return ""
+    messages = [
+        document[field]
+        for field in ("message", "Message", "error", "reason", "detail")
+        if isinstance(document.get(field), str) and document[field]
+    ]
+    errors = document.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            part = diagnostic_messages(item)
+            if part:
+                messages.append(part)
+    for field in ("configCheck", "diff", "details"):
+        if field in document:
+            part = diagnostic_messages(document[field])
+            if part:
+                messages.append(part)
+    nodes = document.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            part = diagnostic_messages(node)
+            if part:
+                messages.append(part)
+    elif isinstance(nodes, dict):
+        for node in nodes.values():
+            part = diagnostic_messages(node)
+            if part:
+                messages.append(part)
+    return "\n".join(messages)
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -147,16 +257,35 @@ def _check_expand_geometry(
     *,
     expect_fn=None,
 ) -> list[str]:
+    if not pools:
+        raise ValueError("Expected at least one pool geometry to verify")
     expect = _playwright_expect() if expect_fn is None else expect_fn
+    rows = page.locator("table tbody tr")
+    expect(rows).to_have_count(len(pools), timeout=30_000)
     verified = []
-    for set_count, drives_per_set, parity in pools:
+    for index, (set_count, drives_per_set, parity) in enumerate(pools):
         pattern = format_geometry_pattern(set_count, drives_per_set, parity)
-        expect(page.locator("table").get_by_text(pattern).first).to_be_visible(timeout=30_000)
+        expect(rows.nth(index).get_by_text(pattern).first).to_be_visible(timeout=30_000)
         verified.append(f"{set_count} x {drives_per_set} (EC:{drives_per_set - parity}+{parity})")
     return verified
 
 
-def _check_invalid_candidate(page, invalid_volumes: str, *, expect_fn=None) -> dict:
+def _collect_alert_text(alerts) -> str:
+    all_texts_fn = getattr(alerts, "all_inner_texts", None)
+    if callable(all_texts_fn):
+        texts = all_texts_fn()
+        if isinstance(texts, list) and all(isinstance(item, str) for item in texts):
+            return "\n".join(part for item in texts if (part := item.strip()))
+    return (alerts.first.inner_text() or "").strip()
+
+
+def _check_invalid_candidate(
+    page,
+    invalid_volumes: str,
+    *,
+    expected_diagnostic=CONSOLE_GEOMETRY_REJECTION,
+    expect_fn=None,
+) -> dict:
     expect = _playwright_expect() if expect_fn is None else expect_fn
     page.locator("#target-volumes-expand").fill(invalid_volumes)
     status, reply = _submit_response(
@@ -166,13 +295,30 @@ def _check_invalid_candidate(page, invalid_volumes: str, *, expect_fn=None) -> d
         sent={"mode": "expand", "volumesSpec": invalid_volumes},
         require_ok=False,
     )
-    if status < 400 and reply.get("valid") is not False:
-        raise ValueError(f"Console accepted an invalid expansion candidate: {reply}")
-    alert = page.locator(FAILURE_ALERT_SELECTOR).first
-    expect(alert).to_be_visible(timeout=15_000)
-    alert_text = (alert.inner_text() or "").strip()
+    if status == 200:
+        if reply.get("valid") is not False or reply.get("canExitMaintenance") is True:
+            raise ValueError(f"Console accepted an invalid expansion candidate: {reply}")
+    elif status in INVALID_CANDIDATE_REJECT_STATUSES:
+        if reply.get("valid") is True or reply.get("canExitMaintenance") is True:
+            raise ValueError(f"Console accepted an invalid expansion candidate: {reply}")
+    else:
+        raise RuntimeError(
+            f"Console invalid-candidate check failed with unexpected HTTP {status}: {reply}"
+        )
+    reply_text = _preflight_text(reply)
+    if not matches_diagnostic(reply_text, expected_diagnostic):
+        raise ValueError(
+            f"Console invalid-candidate rejection (HTTP {status}) lacked expected diagnostic: {reply}"
+        )
+    alerts = page.locator(FAILURE_ALERT_SELECTOR)
+    expect(alerts.first).to_be_visible(timeout=15_000)
+    alert_text = _collect_alert_text(alerts)
     if not alert_text:
         raise ValueError("Console did not surface failure alert text for invalid candidate")
+    if not matches_diagnostic(alert_text, expected_diagnostic):
+        raise ValueError(
+            f"Console failure alert text did not surface the expected validation diagnostic: {alert_text!r}"
+        )
     expect(_button(page, "Exit Maintenance & Hot-Reload")).to_be_disabled(timeout=15_000)
     return {
         "candidate": invalid_volumes,
@@ -195,15 +341,16 @@ def _check_rebalance_page(
     start_button = page.get_by_role("button", name=re.compile(r"start\s+rebalance", re.I)).first
     if expect_disabled:
         expect(start_button).to_be_disabled(timeout=30_000)
+        main = page.locator("main")
         if boundary == "maintenance":
-            expect(page.get_by_text(re.compile(r"maintenance", re.I)).first).to_be_visible(timeout=15_000)
+            expect(main.get_by_text(MAINTENANCE_GUARD_PATTERN).first).to_be_visible(timeout=15_000)
         elif boundary == "single-pool":
-            expect(
-                page.get_by_text(re.compile(r"(?:at least\s*(?:2|two)|single.pool|multiple pools|pool)", re.I)).first
-            ).to_be_visible(timeout=15_000)
+            expect(main.get_by_text(SINGLE_POOL_GUARD_PATTERN).first).to_be_visible(timeout=15_000)
+        else:
+            raise ValueError(f"Unknown disabled rebalance boundary: {boundary!r}")
     else:
         expect(start_button).to_be_enabled(timeout=30_000)
-        expect(page.locator('[role="alert"][data-variant="destructive"], .alert-error')).to_have_count(0)
+        expect(page.locator(REBALANCE_ALERT_SELECTOR)).to_have_count(0)
     return {
         "page": "/rebalance",
         "boundary": boundary,
@@ -211,12 +358,8 @@ def _check_rebalance_page(
     }
 
 
-def _preflight_text(payload: dict) -> str:
-    parts = [payload[k] for k in ("message", "Message", "error") if isinstance(payload.get(k), str)]
-    errors = payload.get("errors")
-    if isinstance(errors, list):
-        parts.extend(item for item in errors if isinstance(item, str))
-    return "\n".join(parts)
+def _preflight_text(payload) -> str:
+    return diagnostic_messages(payload)
 
 
 def _wait_for_console_preflight(
@@ -241,17 +384,45 @@ def _wait_for_console_preflight(
         text = _preflight_text(preflight)
         if CONSOLE_PREFLIGHT_FATAL.search(text):
             raise RuntimeError(f"Console preflight rejected candidate fatally (HTTP {status}): {preflight}")
-        is_retryable = (
+        is_retryable = status in CONSOLE_PREFLIGHT_RETRYABLE_STATUSES and (
             status == 503
             or preflight.get("retryable") is True
-            or (status in (200, 409, 412, 503) and bool(CONSOLE_PREFLIGHT_RETRYABLE.search(text)))
-            or status == 200
+            or bool(CONSOLE_PREFLIGHT_RETRYABLE.search(text))
         )
         if not is_retryable:
             raise RuntimeError(f"Console preflight failed with HTTP {status}: {preflight}")
         if time.monotonic() >= deadline:
             raise ValueError(f"Console candidate did not pass live preflight: HTTP {status}: {preflight}")
         time.sleep(poll_interval)
+
+
+def _abort_maintenance_request(
+    base: str,
+    access_key: str,
+    secret_key: str,
+    *,
+    mode: str = "expand",
+    timeout: float = 15.0,
+) -> tuple[int, str]:
+    """Submit a SigV4-signed maintenance/exit (apply=false) cleanup request to the Console origin."""
+    from botocore.auth import S3SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    scheme, netloc = _origin(base)
+    exit_url = f"{scheme}://{netloc}/rustfs/admin/v3/pools/maintenance/exit"
+    body = json.dumps({"mode": mode, "apply": False}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    aws_request = AWSRequest(method="POST", url=exit_url, data=body, headers=headers)
+    S3SigV4Auth(Credentials(access_key, secret_key), "s3", "us-east-1").add_auth(aws_request)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(exit_url, data=body, headers=dict(aws_request.headers), method="POST")
+    try:
+        reply = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        reply = error
+    with reply:
+        return reply.code, reply.read().decode("utf-8", errors="replace")
 
 
 def apply_via_console(
@@ -264,6 +435,7 @@ def apply_via_console(
     initial_pools: Sequence[tuple[int, int, int]] | None = None,
     expanded_pools: Sequence[tuple[int, int, int]] | None = None,
     invalid_volumes: str | None = None,
+    abort_maintenance: Callable[[], None] | None = None,
 ) -> dict:
     """Submit the literal expansion candidate through the shipped Console and verify all 3 pool pages."""
     from playwright.sync_api import sync_playwright
@@ -271,6 +443,7 @@ def apply_via_console(
     base = _target(url)
     initial_count = len(initial_pools) if initial_pools else 1
     checks: dict[str, object] = {}
+    maintenance_active = False
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
@@ -299,6 +472,8 @@ def apply_via_console(
                 page, "maintenance/enter", _dialog_button(page, "Enter Maintenance Mode").click,
                 sent={"mode": "expand"},
             )
+            if entered.get("active") is True:
+                maintenance_active = True
             if entered.get("active") is not True or entered.get("configLocked") is not True:
                 raise ValueError("Console did not enter expansion maintenance with the topology locked")
 
@@ -325,6 +500,8 @@ def apply_via_console(
                 sent={**candidate, "apply": True},
             )
             cutover_finished = time.monotonic()
+            if result.get("maintenanceExited") is True:
+                maintenance_active = False
             if result.get("reloaded") is not True or result.get("maintenanceExited") is not True:
                 raise ValueError("Console did not commit the expansion and exit maintenance")
 
@@ -341,5 +518,15 @@ def apply_via_console(
                 "cutoverFinishedMonotonic": cutover_finished,
                 "consoleChecks": checks,
             }
+        except Exception:
+            if maintenance_active:
+                try:
+                    if abort_maintenance is not None:
+                        abort_maintenance()
+                    else:
+                        _abort_maintenance_request(base, access_key, secret_key, mode="expand")
+                except Exception:
+                    pass
+            raise
         finally:
             browser.close()

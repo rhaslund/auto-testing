@@ -576,6 +576,16 @@ class _PartitionDeleteRecoveryCluster:
 
     def admin(self, node: int, method: str, path: str, _body=None):
         with self._lock:
+            if self.status_endpoint == "rustfs-9942-no-http-status":
+                # Simulate real RustFS #9942 where Admin endpoints are healthy HTTP 200 JSON
+                # payloads that do NOT expose an HTTP delete_recovery_status section.
+                if path == "/scanner/status":
+                    return 200, {"metrics": {"current_cycle": 5, "source_work": []}}
+                if path == "/background-heal/status":
+                    return 200, {"state": "idle", "clusterStatusComplete": True, "failed": 0}
+                if path == "/info":
+                    return 200, {"info": {"mode": "global"}}
+                return 404, {"error": f"endpoint {method} {path} not found"}
             if path != self.status_endpoint:
                 return 404, {"error": f"endpoint {method} {path} not configured"}
             st = self.status_by_node[node]
@@ -598,6 +608,8 @@ class _PartitionDeleteRecoveryCluster:
                     self._settled_nodes.add(node)
             snapshot = dict(st)
 
+        if path == "/scanner/status":
+            return 200, {"metrics": {"current_cycle": 5, "delete_recovery_status": snapshot}}
         if path == "/background-heal/status":
             return 200, {"state": "idle", "delete_recovery_status": snapshot}
         if path == "/delete-recovery/status":
@@ -706,7 +718,7 @@ class _PartitionDeleteRecoveryCluster:
                             raise _client_error(409, "BucketNotEmpty", "Bucket contains raw non-object files")
 
                     residue = parent.pending_residue.get(Bucket, set())
-                    if residue and parent.spurious_409_on_storm_delete:
+                    if residue and parent.spurious_409_on_storm_delete and Bucket.endswith("storm"):
                         raise _client_error(
                             409,
                             "BucketNotEmpty",
@@ -1517,7 +1529,10 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
         # witness-only null conflict classification — must audit clean without false positives.
         healthy_logs = {
             1: (
-                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime dropped stale hint on BucketNotFound\n"
+                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime dropped stale hint on BucketNotFound pending_keys=0 failed=0\n"
+                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime status failed=0 retries=0 requeued=0 leaked=0 after BucketNotFound\n"
+                "DEBUG rustfs::ecstore::delete_recovery: BucketNotFound handled by delete_recovery_runtime failed: 0 failed_count=0\n"
+                "INFO rustfs::ecstore::delete_recovery: delete_recovery_runtime 0 failed on BucketNotFound\n"
                 "DEBUG rustfs::ecstore::delete_recovery: BucketNotFound for retired bucket; discarded cleanly pending_keys=0\n"
                 "DEBUG rustfs::ecstore::delete_recovery: remote peer online via runtime_state; waking MissingQuorum waiters\n"
             ),
@@ -1528,7 +1543,7 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
             ),
             4: (
                 "DEBUG rustfs::ecstore::delete_recovery: AdoptCommit selected per-copy matching receipt peer; "
-                "classified witness-only null conflict cleanly\n"
+                "classified witness-only null conflict cleanly failed=0 error=none\n"
                 "INFO rustfs::ecstore::delete_recovery: MissingQuorum waiter resumed cleanly across sets\n"
             ),
         }
@@ -1543,6 +1558,21 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
                 "22A-stale-bucket-spin",
                 1,
                 "WARN rustfs::ecstore::delete_recovery: delete_recovery_runtime failed on BucketNotFound pending_keys=4",
+            ),
+            (
+                "22A-stale-bucket-spin",
+                1,
+                "WARN rustfs::ecstore::delete_recovery: delete_recovery_runtime BucketNotFound failed=1",
+            ),
+            (
+                "22A-stale-bucket-spin",
+                1,
+                "WARN rustfs::ecstore::delete_recovery: delete_recovery_runtime BucketNotFound failed=10",
+            ),
+            (
+                "22A-stale-bucket-spin",
+                2,
+                "WARN rustfs::ecstore::delete_recovery: delete_recovery_runtime BucketNotFound failed_count=2",
             ),
             (
                 "22A-stale-bucket-spin",
@@ -1620,8 +1650,10 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 gate.extract_delete_recovery_status(bad)
 
-        # Endpoint fallback order: POST /background-heal/status -> GET /delete-recovery/status -> GET /info.
-        for endpoint in ("/background-heal/status", "/delete-recovery/status", "/info"):
+        # Endpoint fallback order includes GET /scanner/status first, then background-heal, delete-recovery, and info.
+        self.assertIn(("GET", "/scanner/status"), gate.DELETE_RECOVERY_STATUS_ENDPOINTS)
+        self.assertEqual(gate.DELETE_RECOVERY_STATUS_ENDPOINTS[0], ("GET", "/scanner/status"))
+        for endpoint in ("/scanner/status", "/background-heal/status", "/delete-recovery/status", "/info"):
             with self.subTest(endpoint=endpoint), tempfile.TemporaryDirectory() as directory:
                 cluster = _PartitionDeleteRecoveryCluster(
                     Path(directory), (1, 2), status_endpoint=endpoint,
@@ -2007,6 +2039,235 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
                     max_delete_bucket_seconds=0.02, max_recovery_settle_seconds=0.5,
                     poll_interval=0.005, label="bug22d-delete-slow",
                 )
+
+    def test_bug22_tolerates_rustfs_9942_without_http_delete_recovery_status_and_fails_on_503(self):
+        nodes = (1, 2, 3, 4)
+
+        # 1. Real RustFS #9942 Admin endpoints return HTTP 200 (/scanner/status, /background-heal/status, /info)
+        #    WITHOUT an HTTP delete_recovery_status section (and /background-heal/status may have an unrelated
+        #    top-level "failed": 0 field). Must succeed cleanly with statusAvailable=False and settled=None!
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = _PartitionDeleteRecoveryCluster(
+                root, nodes, status_endpoint="rustfs-9942-no-http-status",
+            )
+            self.assertIsNone(gate.probe_delete_recovery_status(cluster, 1, allow_unsupported=True))
+            evidence = gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                cluster, nodes, fault_node=4,
+                object_count=4, overwrite_rounds=2, concurrency=2,
+                max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                poll_interval=0.005, stability_checks=1,
+                label="bug22-rustfs-9942-no-http-status",
+            )
+            self.assertTrue(evidence["stormDelete"]["deleted"])
+            self.assertFalse(evidence["recoverySettlement"]["statusAvailable"])
+            self.assertIsNone(evidence["recoverySettlement"]["settled"])
+            self.assertTrue(evidence["logAudit"]["clean"])
+
+        # 2. Even without HTTP delete_recovery_status, Bug #22C spurious 409 and Bug #22 logs MUST STILL FAIL!
+        with self.subTest(failure="9942-spurious-409"), tempfile.TemporaryDirectory() as directory:
+            cluster = _PartitionDeleteRecoveryCluster(
+                Path(directory), nodes,
+                status_endpoint="rustfs-9942-no-http-status",
+                spurious_409_on_storm_delete=True,
+            )
+            with self.assertRaisesRegex(AssertionError, r"spuriously returned HTTP 409 BucketNotEmpty.*Bug #22C"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, label="bug22-9942-409",
+                )
+
+        # 3. If ALL Admin endpoints return 503, probe MUST FAIL loudly even with require_status_endpoint=False!
+        with self.subTest(failure="all-admin-endpoints-503"), tempfile.TemporaryDirectory() as directory:
+            cluster = _PartitionDeleteRecoveryCluster(Path(directory), nodes)
+            cluster.admin = Mock(return_value=(503, {"error": "ServiceUnavailable"}))
+            with self.assertRaisesRegex(AssertionError, r"unable to retrieve delete_recovery_status"):
+                gate.verify_burst_overwrite_delete_partition_recovery_cleanup(
+                    cluster, nodes, fault_node=4,
+                    object_count=4, overwrite_rounds=2, concurrency=2,
+                    max_delete_bucket_seconds=1.0, max_recovery_settle_seconds=0.5,
+                    poll_interval=0.005, require_status_endpoint=False,
+                    label="bug22-503-outage",
+                )
+
+    def test_bug22_and_rsi_helpers_are_wired_into_live_positive_trial_and_run_gate(self):
+        # Verify single-node write-loss quorum classification across release profiles.
+        self.assertFalse(gate.PoolSpec(1, 4, 2).tolerates_single_node_write_loss())
+        self.assertFalse(gate.PoolSpec(2, 2, 2).tolerates_single_node_write_loss())
+        self.assertFalse(gate.PoolSpec(2, 4, 2).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(3, 2, 3).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(4, 2, 4).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(4, 4, 4).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(4, 8, 4, set_count=2).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(8, 8, 4, set_count=4).tolerates_single_node_write_loss())
+        self.assertTrue(gate.PoolSpec(12, 4, 4, set_count=3).tolerates_single_node_write_loss())
+
+        scenario = gate.SCENARIOS_BY_NAME["4x4-to-4x4"]
+        nodes = tuple(range(1, scenario.total_nodes + 1))
+
+        class _LivePositiveTrialCluster(_PartitionDeleteRecoveryCluster):
+            """Simulated 8-node RustFS #9942 cluster exercising positive_trial & run_gate end-to-end."""
+
+            def __init__(self, evidence: Path, disk_root: Path, *, spurious_409: bool = False):
+                super().__init__(
+                    evidence,
+                    nodes,
+                    status_endpoint="rustfs-9942-no-http-status",
+                    spurious_409_on_storm_delete=spurious_409,
+                )
+                self.credentials = Credentials("test-ak", "test-sk")
+                self.secret = "test-sk"
+                self._disk_root = disk_root
+                self._pids = {n: (100 + n, "t0") for n in nodes}
+                self._scanner_cycle = 1
+                self.pool0_drive_roots: list[Path] = []
+                for drive in range(16):
+                    path = disk_root / f"pool0-drive-{drive}"
+                    path.mkdir(parents=True, exist_ok=True)
+                    self.pool0_drive_roots.append(path)
+
+            def stage(self, *_args, **_kwargs):
+                return None
+
+            def start_new(self, target_nodes):
+                self.start(target_nodes)
+
+            def processes(self, target_nodes):
+                return {n: self._pids[n] for n in target_nodes}
+
+            def config_state(self, target_nodes):
+                return {n: {"values": {}} for n in target_nodes}
+
+            def require_boot(self, target_nodes, volumes, *_args, **_kwargs):
+                return {n: {"values": {"RUSTFS_VOLUMES": volumes}} for n in target_nodes}
+
+            def state(self, node: int):
+                return {"Running": node not in self.stopped}
+
+            def ready(self, node: int) -> bool:
+                return node not in self.stopped
+
+            def disk_roots(self, pools):
+                result = []
+                for start, profile in pools:
+                    if start == 1:
+                        result.append([(f"pool0:{i}", p) for i, p in enumerate(self.pool0_drive_roots[:profile.total_drives])])
+                    else:
+                        result.append([(f"pool{start}:{i}", self._disk_root) for i in range(profile.total_drives)])
+                return result
+
+            def admin_ok(self, node: int, method: str, path: str, _body=None):
+                if method == "GET" and path == "/datausageinfo":
+                    with self._lock:
+                        self._scanner_cycle += 1
+                        cycle = self._scanner_cycle
+                    return {"scanner_cycle": cycle, "scanner_epoch": 1, "objects_total_count": 8}
+                raise AssertionError(f"Unexpected admin_ok: {method} {path}")
+
+            def s3(self, node: int):
+                base_session = super().s3(node)
+                parent = self
+
+                class _DiskAwareClient:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __getattr__(self, item):
+                        return getattr(self._inner, item)
+
+                    def create_bucket(self, Bucket):
+                        if Bucket == "regression-bug22-raw-residue":
+                            for drive_root in parent.pool0_drive_roots:
+                                (drive_root / Bucket).mkdir(parents=True, exist_ok=True)
+                            parent.register_raw_residue_dir(Bucket, parent.pool0_drive_roots[0] / Bucket)
+                        return self._inner.create_bucket(Bucket=Bucket)
+
+                    def delete_bucket(self, Bucket):
+                        return self._inner.delete_bucket(Bucket=Bucket)
+
+                return type("Session", (), {
+                    "__enter__": lambda _self: _DiskAwareClient(base_session.__enter__()),
+                    "__exit__": lambda _self, *a: base_session.__exit__(*a),
+                })()
+
+        def run_simulated_gate(*, spurious_409: bool) -> tuple[dict, Path]:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            root = Path(tmp.name)
+            evidence_dir = root / "evidence"
+            evidence_dir.mkdir()
+            disk_dir = root / "disks"
+            disk_dir.mkdir()
+
+            disk_1 = [{"poolIndex": 0, "backend": "xl", "distributionAlgorithm": "SIPMOD+PARITY", "sets": [["a"]]}]
+            disk_2 = [
+                {"poolIndex": 0, "backend": "xl", "distributionAlgorithm": "SIPMOD+PARITY", "sets": [["a"]]},
+                {"poolIndex": 1, "backend": "xl", "distributionAlgorithm": "SIPMOD+PARITY", "sets": [["b"]]},
+            ]
+            disk_retired = [{"poolIndex": 0, "backend": "xl", "distributionAlgorithm": "SIPMOD+PARITY", "sets": [["b"]]}]
+            disk_seq = iter([(disk_1, {}), (disk_2, {}), (disk_2, {}), (disk_2, {"before/00": {"poolIndex": 1}}), (disk_retired, {})])
+
+            def fake_hot_apply(_cluster, _coord, apply_mode, _cand, prepare, traffic=None, label=None):
+                prepare()
+                if traffic is not None:
+                    traffic["begin"] = 1.0
+                    traffic["end"] = 1.1
+                if apply_mode == "expand":
+                    return {"reloaded": True, "zeroDowntime": True, "previousGeneration": 1, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}
+                return {"reloaded": True, "zeroDowntime": True, "previousGeneration": 2, "newGeneration": 3, "previousPoolCount": 2, "newPoolCount": 1}
+
+            def fake_fixture(_binary, _image, out_dir, label, *_args, **_kwargs):
+                case_evidence = out_dir / label
+                case_evidence.mkdir(parents=True, exist_ok=True)
+                cluster = _LivePositiveTrialCluster(case_evidence, disk_dir, spurious_409=spurious_409)
+                return type("Ctx", (), {
+                    "__enter__": lambda _s: cluster,
+                    "__exit__": lambda _s, *_a: False,
+                })()
+
+            selection = gate.resolve_selection(None, ["4x4-to-4x4-hot"])
+            with patch.object(gate, "fixture", side_effect=fake_fixture), \
+                 patch.object(gate, "put_fixtures", return_value={"before/00": "sha"}), \
+                 patch.object(gate, "seed_history", return_value={"versions/0": {"versions": {"v1": "h1"}, "marker": None, "latest": "v1"}}), \
+                 patch.object(gate, "verify_objects"), \
+                 patch.object(gate, "verify_history"), \
+                 patch.object(gate, "geometry"), \
+                 patch.object(gate, "collect_disk_evidence", side_effect=lambda *_a, **_k: next(disk_seq)), \
+                 patch.object(gate, "probe_new_pool_placement"), \
+                 patch.object(gate, "live_io", side_effect=lambda *_a, **_k: type("C", (), {"__enter__": lambda _s: {}, "__exit__": lambda _s, *_x: False})()), \
+                 patch.object(gate, "hot_apply", side_effect=fake_hot_apply), \
+                 patch.object(gate, "rolling_restart_from_boot", side_effect=lambda c, ns, *_a, **_k: c.processes(ns)), \
+                 patch.object(gate, "restart_from_boot"), \
+                 patch.object(gate, "verify_zero_byte_expect_continue_keepalive", return_value={"ok": True}) as mock_bug20, \
+                 patch.object(gate, "run_rebalance"), \
+                 patch.object(gate, "drain"), \
+                 patch.object(gate, "verify_post_offline", return_value=disk_retired):
+                cases = gate.run_gate(root / "rustfs", "img", evidence_dir, selection, None)
+            mock_bug20.assert_called_once()
+            return cases, evidence_dir / "4x4-to-4x4-hot"
+
+        # 1. Healthy RustFS #9942 run passes through run_gate -> positive_trial -> run_post_expand_rsi_regressions
+        #    and produces real Bug #15/#18, #19, #21, and #22 (including raw residue!) evidence artifacts.
+        cases_ok, case_dir_ok = run_simulated_gate(spurious_409=False)
+        self.assertTrue(cases_ok["4x4-to-4x4-hot"]["pass"], cases_ok["4x4-to-4x4-hot"])
+        bug22_saved = json.loads((case_dir_ok / "post-expand-bug22-delete-recovery.json").read_text())
+        self.assertEqual(bug22_saved["faultNodes"], [4, 8])
+        self.assertTrue(bug22_saved["stormDelete"]["deleted"])
+        self.assertEqual(bug22_saved["rawResidueBucket"]["rejectedHttpStatus"], 409)
+        self.assertTrue(bug22_saved["rawResidueBucket"]["residuePreserved"])
+        self.assertTrue(bug22_saved["rawResidueBucket"]["cleanedUp"])
+        self.assertFalse(bug22_saved["recoverySettlement"]["statusAvailable"])
+        self.assertTrue(bug22_saved["logAudit"]["clean"])
+        self.assertTrue((case_dir_ok / "post-expand-bug15-18-overwrite-delete.json").is_file())
+        self.assertTrue((case_dir_ok / "post-expand-bug21-movement-gate.json").is_file())
+        self.assertTrue((case_dir_ok / "post-expand-lock-clients-audit.json").is_file())
+
+        # 2. A Bug #22C regression during live run_gate MUST FAIL the 4x4-to-4x4-hot gate case!
+        cases_fail, _ = run_simulated_gate(spurious_409=True)
+        self.assertFalse(cases_fail["4x4-to-4x4-hot"]["pass"])
+        self.assertIn("Bug #22C", cases_fail["4x4-to-4x4-hot"]["error"])
 
 
 if __name__ == "__main__":

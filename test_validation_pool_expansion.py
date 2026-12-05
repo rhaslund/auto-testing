@@ -400,6 +400,7 @@ class ExpansionGateTests(unittest.TestCase):
                      patch.object(gate, "apply_via_console", side_effect=fake_console), \
                      patch.object(gate, "rolling_restart_from_boot", side_effect=lambda *_a, **_k: (events.append(("rolling_restart",)), {1: (201, "t1"), 2: (202, "t1")})[1]), \
                      patch.object(gate, "restart_from_boot", side_effect=lambda *_a, **_k: events.append(("full_restart",))), \
+                     patch.object(gate, "run_post_expand_rsi_regressions", side_effect=lambda *_a, **_k: events.append(("rsi_regressions",))), \
                      patch.object(gate, "run_rebalance", side_effect=lambda *_a, **_k: events.append(("rebalance",))), \
                      patch.object(gate, "drain"), \
                      patch.object(gate, "verify_post_offline", return_value=disk_retired):
@@ -431,8 +432,12 @@ class ExpansionGateTests(unittest.TestCase):
                 idx_expand_end = next(
                     i for i, ev in enumerate(events) if ev[0] in ("hot_apply_end", "console_end")
                 )
+                idx_rsi = next(i for i, ev in enumerate(events) if ev[0] == "rsi_regressions")
+                idx_rebalance = next(i for i, ev in enumerate(events) if ev[0] == "rebalance")
                 self.assertLess(idx_expand_end, idx_expand_boot)
                 self.assertLess(idx_expand_boot, idx_rolling)
+                self.assertLess(idx_rolling, idx_rsi)
+                self.assertLess(idx_rsi, idx_rebalance)
 
     def test_rolling_restart_from_boot_verifies_pid_replacement_and_uninterrupted_reads(self):
         pool0 = gate.PoolSpec(4, 4, 4)

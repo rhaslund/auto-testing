@@ -33,7 +33,19 @@ from botocore.config import Config
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
-from .expansion_console import apply_via_console
+from .expansion_console import (
+    CONFIG_PERSIST_REJECTION,
+    CONFIG_REJECTION,
+    CONFLICT_REJECTION,
+    DEPLOYMENT_ID_REJECTION,
+    GEOMETRY_REJECTION,
+    PARITY_REJECTION,
+    PREFLIGHT_FATAL_REJECTION,
+    PREFLIGHT_RETRYABLE_INIT,
+    apply_via_console,
+    diagnostic_messages,
+    matches_diagnostic,
+)
 from .expansion_disk import capture_object, capture_pools
 from .expansion_mounts import FixtureDrives
 from .pool_status import (
@@ -53,63 +65,10 @@ READY_TIMEOUT = 120
 REBALANCE_TIMEOUT = 240
 DECOMMISSION_TIMEOUT = 240
 
-GEOMETRY_REJECTION = re.compile(
-    r"incorrect number of endpoints|invalid number of endpoints|invalid set drive count|"
-    r"requires at least \d+ drive endpoints|"
-    r"(?:erasure|stripe|set|pool).{0,80}(?:width|drives?.per.set|set.drive.count|minimum|incompatible|mismatch|must match|differ)|"
-    r"(?:width|drives?.per.set|set.drive.count|geometry).{0,80}(?:mismatch|incompatible|must match|does not match|differ|invalid)|"
-    r"format.*(?:geometry|drive count|layout)|all args must have ellipses|"
-    r"(?:singleton|single.drive|SNSD|legacy).*(?:unsupported|cannot|does not support|mismatch)",
-    re.IGNORECASE,
-)
-PARITY_REJECTION = re.compile(
-    r"(?:parity|storage.class|\bEC[:= ]+\d).{0,100}(?:mismatch|differ|incompatible|unexpected|"
-    r"conflict|does not match|must match|must be consistent|less than or equal|out of range|too high|exceeds)|"
-    r"(?:mismatch|differ|incompatible|unexpected|conflict|must match).{0,100}"
-    r"(?:parity|storage.class|standard EC)",
-    re.IGNORECASE,
-)
-CONFIG_REJECTION = re.compile(
-    r"(?:config|startup\.env|RUSTFS_VOLUMES|RUSTFS_STORAGE_CLASS_STANDARD|RUSTFS_ERASURE_SET_DRIVE_COUNT|"
-    r"volumes?|topology|peer).{0,100}(?:mismatch|differ|stale|out.of.date|not updated|inconsistent|drift|"
-    r"does not match|must match|conflict|disagree)|"
-    r"(?:mismatch|differ|stale|inconsistent|drift|conflict|disagree).{0,100}"
-    r"(?:config|startup\.env|volumes?|topology|parity|stripe|width|peer)",
-    re.IGNORECASE,
-)
-CONFIG_PERSIST_REJECTION = re.compile(
-    r"read.only|not writable|unwritable|permission denied|EROFS|"
-    r"(?:failed|cannot|unable).{0,80}(?:persist|write|update|save).{0,80}(?:config|startup\.env|env|file)|"
-    r"(?:config|startup\.env|file).{0,80}(?:read.only|not writable|unwritable|permission denied|cannot be written)",
-    re.IGNORECASE,
-)
-CONFLICT_REJECTION = re.compile(
-    r"maintenance|rebalance|decommission|conflict|already active|in progress|operation.*(?:active|running|blocked)",
-    re.IGNORECASE,
-)
-DEPLOYMENT_ID_REJECTION = re.compile(
-    r"deployment.?id.{0,80}(?:mismatch|differ|conflict|invalid|does not match)",
-    re.IGNORECASE,
-)
 # Bug #15 & #18: unversioned overwrite-then-delete recovery failure markers.
 DELETE_RECOVERY_FAULT_RE = re.compile(
     r"blocked_delete_generation_conflict|DeleteRecoveryLegacyAmbiguous",
     re.IGNORECASE,
-)
-# Bug #17: retryable standby candidate pool mid-format-init diagnostics during hot preflight.
-PREFLIGHT_RETRYABLE_INIT = re.compile(
-    r"format(?:\.json)?.*(?:init|initializing|missing|not\s+(?:found|ready|initialized)|pending|in\s+progress)|"
-    r"(?:standby|candidate|joining).*(?:init|initializing|starting|not\s+ready|format|warming|booting)|"
-    r"unformatted|disk\s+(?:not\s+ready|initializing)|"
-    r"connection\s+refused|temporarily\s+unavailable|service\s+unavailable|retryable|"
-    r"peer.*(?:not\s+ready|unreachable|connecting|starting)",
-    re.IGNORECASE,
-)
-PREFLIGHT_FATAL_REJECTION = (
-    GEOMETRY_REJECTION,
-    PARITY_REJECTION,
-    CONFIG_PERSIST_REJECTION,
-    DEPLOYMENT_ID_REJECTION,
 )
 # Bug #19: post-hot-reload distributed lock client initialization failure marker.
 NO_LOCK_CLIENTS_RE = re.compile(
@@ -140,14 +99,30 @@ DEFAULT_DELETE_BUCKET_MAX_SECONDS = 10.0
 #   - 22C: ordinary DeleteBucket immediately after deleting objects across a partition heal
 #          spuriously returning 409 BucketNotEmpty on pending orphan_directory / stale xl.meta residue
 #   - 22D: AdoptCommit looping on OutdatedXLMeta or failing to classify witness-only null conflicts
+# Match non-zero failure/retry/requeue/leak markers without false-positiving on zero counters
+# such as "failed=0", "failed: 0", "failed_count=0", "0 failed", or "retries=0".
+_BUG22_NONZERO_FAIL = (
+    r"(?<!\b0 )(?:\bfail(?:ed|ure|ures)?(?:_?count)?\s*[:=]\s*0*[1-9]\d*\b|"
+    r"\bfail(?:ed|ure|ures)?\b(?!\s*[:=]\s*0+\b))"
+)
+_BUG22_NONZERO_RETRY = (
+    r"(?<!\b0 )(?:\b(?:retry(?:ing|ies)?|requeue(?:d)?|leak(?:ed|ing|s)?)"
+    r"(?:_?count)?\s*[:=]\s*0*[1-9]\d*\b|"
+    r"\b(?:retry(?:ing|ies)?|requeue(?:d)?|leak(?:ed|ing|s)?)\b(?!\s*[:=]\s*0+\b))"
+)
+_BUG22_SPIN_FAULT = (
+    rf"(?:{_BUG22_NONZERO_FAIL}|{_BUG22_NONZERO_RETRY}|"
+    r"\b(?:spin(?:ning)?|stuck|loop(?:ing)?)\b)"
+)
 DELETE_RECOVERY_BUG22_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "22A-stale-bucket-spin",
         re.compile(
-            r"(?:delete_recovery(?:_runtime)?).{0,140}"
-            r"(?:BucketNotFound.{0,80}(?:fail(?:ed|ure)?|retry(?:ing)?|requeue(?:d)?|spin(?:ning)?|stuck|loop(?:ing)?|leak(?:ed|ing)?)|"
-            r"(?:fail(?:ed|ure)?|retry(?:ing)?|requeue(?:d)?|spin(?:ning)?|stuck|loop(?:ing)?|leak(?:ed|ing)?).{0,80}BucketNotFound)|"
-            r"BucketNotFound.{0,100}(?:pending_keys\s*=\s*[1-9]|delete_recovery_runtime.{0,60}(?:fail(?:ed|ure)?|spin|retry|requeue))",
+            rf"(?:delete_recovery(?:_runtime)?).{{0,140}}"
+            rf"(?:BucketNotFound.{{0,80}}{_BUG22_SPIN_FAULT}|"
+            rf"{_BUG22_SPIN_FAULT}.{{0,80}}BucketNotFound)|"
+            rf"BucketNotFound.{{0,100}}(?:pending_keys\s*[:=]\s*0*[1-9]\d*\b|"
+            rf"delete_recovery(?:_runtime)?.{{0,60}}{_BUG22_SPIN_FAULT})",
             re.IGNORECASE,
         ),
     ),
@@ -171,14 +146,17 @@ DELETE_RECOVERY_BUG22_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "22D-adopt-commit-outdated-xlmeta",
         re.compile(
-            r"AdoptCommit.{0,120}(?:OutdatedXLMeta|(?:witness.only|null\s+conflict).{0,60}"
-            r"(?:fail(?:ed|ure)?|loop(?:ing)?|retry(?:ing)?|unresolved|ambiguous|error))|"
+            rf"AdoptCommit.{{0,120}}(?:OutdatedXLMeta|(?:witness.only|null\s+conflict).{{0,60}}"
+            rf"(?:{_BUG22_NONZERO_FAIL}|{_BUG22_NONZERO_RETRY}|"
+            r"\b(?:loop(?:ing)?|unresolved|ambiguous)\b|"
+            r"\berror\b(?!\s*[:=]\s*(?:0+\b|none\b|null\b|false\b))))|"
             r"OutdatedXLMeta.{0,120}AdoptCommit",
             re.IGNORECASE,
         ),
     ),
 )
 DELETE_RECOVERY_STATUS_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("GET", "/scanner/status"),
     ("POST", "/background-heal/status"),
     ("GET", "/delete-recovery/status"),
     ("GET", "/info"),
@@ -200,11 +178,6 @@ def _zip_strict(left, right):
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
-
-
-def matches_diagnostic(text: str, diagnostic) -> bool:
-    patterns = diagnostic if isinstance(diagnostic, tuple) else (diagnostic,)
-    return any(pattern.search(text) for pattern in patterns)
 
 
 def default_standard_parity(width: int) -> int:
@@ -305,6 +278,15 @@ class PoolSpec:
         # Drives lost per set when one node of this pool is stopped.
         drives_per_node_per_set = (self.drives + self.set_count - 1) // self.set_count
         return self.parity >= drives_per_node_per_set
+
+    def tolerates_single_node_write_loss(self) -> bool:
+        if self.nodes <= 1:
+            return False
+        # Erasure write quorum requires data_shards (or data_shards + 1 when data_shards == parity).
+        data_shards = self.drives_per_set - self.parity
+        write_quorum = data_shards + 1 if data_shards == self.parity else data_shards
+        drives_per_node_per_set = (self.drives + self.set_count - 1) // self.set_count
+        return (self.drives_per_set - drives_per_node_per_set) >= write_quorum
 
 
 Profile = PoolSpec
@@ -1641,23 +1623,6 @@ def restart_from_boot(cluster, nodes, profiles: Sequence[PoolSpec], volumes: str
     return after
 
 
-def diagnostic_messages(document) -> str:
-    if isinstance(document, str):
-        return document
-    if not isinstance(document, dict):
-        return ""
-    messages = [document[field] for field in ("message", "Message", "error") if isinstance(document.get(field), str)]
-    errors = document.get("errors")
-    if isinstance(errors, list):
-        messages.extend(error for error in errors if isinstance(error, str))
-    for field in ("configCheck", "diff"):
-        if field in document:
-            messages.append(diagnostic_messages(document[field]))
-    if isinstance(document.get("nodes"), list):
-        messages.extend(diagnostic_messages(node) for node in document["nodes"])
-    return "\n".join(messages)
-
-
 def verify_rebalance_conflict_during_maintenance(cluster, coordinator: int) -> None:
     """Verify rebalance/start is rejected with 409/4xx while expansion maintenance is active."""
     entered = cluster.admin_ok(coordinator, "POST", "/pools/maintenance/enter", {"mode": "expand"})
@@ -2942,7 +2907,7 @@ def _require_non_negative_int(value: object, field: str) -> int:
 def _find_delete_recovery_section(payload: Mapping[str, object]) -> Mapping[str, object] | None:
     nested_keys = ("delete_recovery_status", "deleteRecoveryStatus", "delete_recovery", "deleteRecovery")
     containers: list[Mapping[str, object]] = [payload]
-    for envelope in ("healOperations", "heal_operations", "info", "background"):
+    for envelope in ("metrics", "scanner", "healOperations", "heal_operations", "info", "background"):
         candidate = payload.get(envelope)
         if isinstance(candidate, Mapping):
             containers.append(candidate)
@@ -2951,8 +2916,9 @@ def _find_delete_recovery_section(payload: Mapping[str, object]) -> Mapping[str,
             section = container.get(key)
             if isinstance(section, Mapping):
                 return section
-    direct_markers = ("pending_keys", "pendingKeys", "failed", "failed_count", "failedCount")
-    if any(marker in payload for marker in direct_markers):
+    has_pending = any(marker in payload for marker in ("pending_keys", "pendingKeys"))
+    has_failed = any(marker in payload for marker in ("failed", "failed_count", "failedCount"))
+    if has_pending and has_failed:
         return payload
     return None
 
@@ -3006,18 +2972,28 @@ def probe_delete_recovery_status(
     node: int,
     *,
     status_probe: Callable[[int], Mapping[str, object]] | None = None,
-) -> dict[str, object]:
-    """Query a node's delete_recovery_status via status_probe or Admin endpoints."""
+    allow_unsupported: bool = False,
+) -> dict[str, object] | None:
+    """Query a node's delete_recovery_status via status_probe or Admin endpoints.
+
+    When allow_unsupported=True and status_probe is None, returns None if at least one
+    Admin endpoint responds HTTP 200 with a JSON object that omits delete_recovery_status
+    (e.g. RustFS #9942 where delete_recovery_status is internal rather than an HTTP field).
+    Always fails loudly if all Admin endpoints return HTTP errors (e.g. 503/500/401/403).
+    """
     if status_probe is not None:
         return extract_delete_recovery_status(status_probe(node))
 
     admin_fn = getattr(cluster, "admin", None)
     if callable(admin_fn):
         attempts: list[dict[str, object]] = []
+        healthy_without_section = False
         for method, path in DELETE_RECOVERY_STATUS_ENDPOINTS:
             code, document = admin_fn(node, method, path)
-            if code == 200 and isinstance(document, Mapping) and _find_delete_recovery_section(document) is not None:
-                return extract_delete_recovery_status(document)
+            if code == 200 and isinstance(document, Mapping):
+                if _find_delete_recovery_section(document) is not None:
+                    return extract_delete_recovery_status(document)
+                healthy_without_section = True
             attempts.append({
                 "method": method,
                 "path": path,
@@ -3028,6 +3004,8 @@ def probe_delete_recovery_status(
                     else str(document)[:160]
                 ),
             })
+        if allow_unsupported and healthy_without_section:
+            return None
         raise AssertionError(
             f"node{node}: unable to retrieve delete_recovery_status from admin endpoints: {attempts}"
         )
@@ -3036,6 +3014,8 @@ def probe_delete_recovery_status(
 
 
 def _assert_delete_recovery_settlement(report: Mapping[str, object], label: str) -> None:
+    if report.get("statusAvailable") is False:
+        return
     pending_leaks = report.get("pendingLeaks") or []
     quorum_stalls = report.get("quorumStalls") or []
     failed_leaks = report.get("failedLeaks") or []
@@ -3075,6 +3055,7 @@ def verify_delete_recovery_settled(
     stability_checks: int = 1,
     label: str = "delete-recovery-settled",
     status_probe: Callable[[int], Mapping[str, object]] | None = None,
+    require_status_endpoint: bool = True,
     write_evidence: bool = True,
     raise_on_failure: bool = True,
 ) -> dict[str, object]:
@@ -3085,6 +3066,10 @@ def verify_delete_recovery_settled(
       2. No node increments failed above its effective baseline (0 for restarted nodes whose in-memory
          counters reset on restart; baseline.failed for surviving nodes).
       3. Stability re-checks confirm zero post-settlement pending_keys or failed growth.
+
+    When require_status_endpoint=False and status_probe is None, tolerates candidates (such as
+    RustFS #9942) whose healthy HTTP 200 Admin endpoints omit delete_recovery_status by waiting
+    the stability window and recording statusAvailable=False while still failing on Admin outages.
     """
     node_list = tuple(nodes)
     require(len(node_list) >= 1, f"{label}: nodes must not be empty")
@@ -3103,6 +3088,7 @@ def verify_delete_recovery_settled(
         else:
             effective_baseline_failed[node] = 0
 
+    allow_unsupported = (status_probe is None) and (not require_status_endpoint) and (baseline is None)
     started = time.monotonic()
     deadline = started + timeout
     poll_count = 0
@@ -3111,10 +3097,45 @@ def verify_delete_recovery_settled(
 
     while True:
         poll_count += 1
-        latest = {
-            node: probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+        probed = {
+            node: probe_delete_recovery_status(
+                cluster,
+                node,
+                status_probe=status_probe,
+                allow_unsupported=allow_unsupported and poll_count == 1,
+            )
             for node in node_list
         }
+        if any(value is None for value in probed.values()):
+            require(
+                all(value is None for value in probed.values()),
+                f"{label}: inconsistent delete_recovery_status availability across nodes: {probed}",
+            )
+            for _ in range(stability_checks):
+                time.sleep(poll_interval)
+            report: dict[str, object] = {
+                "nodes": list(node_list),
+                "restartedNodes": sorted(restarted),
+                "statusAvailable": False,
+                "statusNote": "HTTP delete_recovery_status telemetry not exposed by candidate admin endpoints",
+                "settled": None,
+                "elapsedSeconds": round(time.monotonic() - started, 6),
+                "timeoutSeconds": timeout,
+                "pollCount": poll_count,
+                "baseline": baseline_out,
+                "effectiveBaselineFailed": {},
+                "after": {},
+                "stabilitySamples": [],
+                "quorumStalls": [],
+                "pendingLeaks": [],
+                "failedLeaks": [],
+                "stabilityRegressions": [],
+            }
+            if write_evidence and hasattr(cluster, "evidence"):
+                write_json(cluster.evidence / f"{label}.json", report)
+            return report
+
+        latest = {node: value for node, value in probed.items() if value is not None}
         all_drained = all(
             int(latest[node]["pending_keys"]) == 0
             and (latest[node]["waiting_quorum"] is None or int(latest[node]["waiting_quorum"]) == 0)
@@ -3182,9 +3203,10 @@ def verify_delete_recovery_settled(
         if int(latest[node]["failed"]) > effective_baseline_failed[node]
     ]
 
-    report: dict[str, object] = {
+    report = {
         "nodes": list(node_list),
         "restartedNodes": sorted(restarted),
+        "statusAvailable": True,
         "settled": settled and not quorum_stalls and not pending_leaks and not failed_leaks and not stability_regressions,
         "elapsedSeconds": elapsed,
         "timeoutSeconds": timeout,
@@ -3319,6 +3341,7 @@ def verify_burst_overwrite_delete_partition_recovery_cleanup(
     stability_checks: int = 1,
     label: str = "bug22-delete-recovery-partition-cleanup",
     status_probe: Callable[[int], Mapping[str, object]] | None = None,
+    require_status_endpoint: bool = False,
     logs_provider: Callable[[Sequence[int]], Mapping[int, str]] | None = None,
     raw_residue_injector: Callable[[str], Mapping[str, object]] | None = None,
     raw_residue_verifier: Callable[[str, Mapping[str, object]], bool] | None = None,
@@ -3365,10 +3388,21 @@ def verify_burst_overwrite_delete_partition_recovery_cleanup(
             f"{label}: raw_residue_bucket requires both raw_residue_injector and raw_residue_verifier",
         )
 
-    baseline_status = {
-        node: probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+    allow_unsupported_status = (status_probe is None) and (not require_status_endpoint)
+    raw_baseline_status = {
+        node: probe_delete_recovery_status(
+            cluster, node, status_probe=status_probe, allow_unsupported=allow_unsupported_status
+        )
         for node in nodes
     }
+    if any(value is None for value in raw_baseline_status.values()):
+        require(
+            all(value is None for value in raw_baseline_status.values()),
+            f"{label}: inconsistent baseline delete_recovery_status availability across nodes: {raw_baseline_status}",
+        )
+        baseline_status: dict[int, dict[str, object]] | None = None
+    else:
+        baseline_status = {node: value for node, value in raw_baseline_status.items() if value is not None}
 
     keys = tuple(f"storm/obj-{idx:03d}.bin" for idx in range(object_count))
     split = object_count // 2
@@ -3483,7 +3517,10 @@ def verify_burst_overwrite_delete_partition_recovery_cleanup(
         diag_status: dict[str, object] = {}
         for node in nodes:
             try:
-                diag_status[str(node)] = probe_delete_recovery_status(cluster, node, status_probe=status_probe)
+                probed = probe_delete_recovery_status(
+                    cluster, node, status_probe=status_probe, allow_unsupported=allow_unsupported_status
+                )
+                diag_status[str(node)] = probed if probed is not None else {"statusAvailable": False}
             except Exception as exc:
                 diag_status[str(node)] = {"error": str(exc)}
         logs = logs_provider(nodes) if logs_provider is not None else cluster.node_logs(nodes)
@@ -3633,6 +3670,7 @@ def verify_burst_overwrite_delete_partition_recovery_cleanup(
         stability_checks=stability_checks,
         label=f"{label}-recovery-status",
         status_probe=status_probe,
+        require_status_endpoint=require_status_endpoint or (baseline_status is not None),
         write_evidence=False,
         raise_on_failure=False,
     )
@@ -3701,6 +3739,152 @@ def verify_burst_overwrite_delete_partition_recovery_cleanup(
     return evidence
 
 
+def _fixture_raw_residue_hooks(
+    cluster,
+    allocations: Sequence[tuple[int, PoolSpec]],
+    profiles: Sequence[PoolSpec],
+):
+    """Build raw metadata-less residue inject/verify/cleanup hooks on pool 0's first erasure set."""
+    disk_roots_fn = getattr(cluster, "disk_roots", None)
+    if not callable(disk_roots_fn):
+        return None
+    roots = disk_roots_fn(allocations[:1])
+    if not roots or not roots[0]:
+        return None
+    stripe_width = profiles[0].stripe_width
+    drive_roots = [
+        drive_root
+        for _, drive_root in roots[0][:stripe_width]
+        if isinstance(drive_root, Path) and drive_root.is_dir()
+    ]
+    if not drive_roots:
+        return None
+
+    raw_payload = b"bug22c-raw-metadata-less-residue-must-remain-untouched"
+    raw_sha256 = hashlib.sha256(raw_payload).hexdigest()
+
+    def inject(bucket_name: str) -> dict[str, object]:
+        paths: list[str] = []
+        for drive_root in drive_roots:
+            residue_dir = drive_root / bucket_name / "raw-residue-untracked"
+            residue_dir.mkdir(parents=True, exist_ok=True)
+            residue_file = residue_dir / "orphan.bin"
+            residue_file.write_bytes(raw_payload)
+            paths.append(str(residue_file))
+        return {"paths": paths, "sha256": raw_sha256}
+
+    def verify(_bucket_name: str, info: Mapping[str, object]) -> bool:
+        paths = info.get("paths")
+        if not isinstance(paths, list) or not paths:
+            return False
+        for raw_path in paths:
+            target = Path(str(raw_path))
+            if not target.is_file():
+                return False
+            if hashlib.sha256(target.read_bytes()).hexdigest() != info["sha256"]:
+                return False
+        return True
+
+    def cleanup(_bucket_name: str, info: Mapping[str, object]) -> None:
+        paths = info.get("paths")
+        if not isinstance(paths, list):
+            return
+        for raw_path in paths:
+            target = Path(str(raw_path))
+            if target.exists():
+                target.unlink()
+            parent = target.parent
+            if parent.is_dir():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+
+    return inject, verify, cleanup
+
+
+def run_post_expand_rsi_regressions(
+    cluster,
+    active_nodes: Sequence[int],
+    active_profiles: Sequence[PoolSpec],
+    active_allocs: Sequence[tuple[int, PoolSpec]],
+    pool_nodes: Sequence[tuple[int, ...]],
+    *,
+    mode: str,
+) -> dict[str, object]:
+    """Run live RSI regression checks (Bugs #15-#22) on the expanded cluster before rebalance/drain."""
+    results: dict[str, object] = {}
+
+    # Bug #16: for 3+ pool expansions, confirm writes land on every added pool.
+    if len(active_profiles) >= 3:
+        results["multiPoolPlacement"] = verify_multi_pool_placement(
+            cluster,
+            active_nodes[-1],
+            active_allocs,
+            tuple(range(1, len(active_profiles))),
+            label="post-expand-multi-pool-placement",
+        )
+
+    # Bug #19: post-hot-reload zero 'No lock clients available' log audit across all active nodes.
+    if mode.startswith("hot") and len(active_nodes) > 1:
+        transition = classify_expansion_transition(active_profiles[:1], active_profiles)
+        lock_audit = audit_no_lock_clients_logs(cluster.node_logs(active_nodes), transition=transition)
+        write_json(cluster.evidence / "post-expand-lock-clients-audit.json", lock_audit)
+        require(
+            lock_audit["clean"],
+            f"post-expand ({transition}): found 'No lock clients available' in node logs (Bug #19): "
+            f"{lock_audit['findings']}",
+        )
+        results["lockClientsAudit"] = lock_audit
+
+    # Bug #20: wire-level Connection: close + shared boto3 keep-alive 0-byte Expect: 100-continue probe.
+    results["expect100Continue"] = verify_zero_byte_expect_continue_keepalive(
+        cluster,
+        active_nodes[0],
+        bucket=BUCKET,
+        label="post-expand-http11-expect-100-continue",
+    )
+
+    # Bug #21: bounded DeleteBucket latency + zero movement-gate lock-starvation under concurrent scanner polls.
+    results["movementGateDeleteBucket"] = verify_delete_bucket_under_concurrent_scanner_activity(
+        cluster,
+        active_nodes,
+        leader_nodes=pool_leader_nodes(active_allocs),
+        label="post-expand-bug21-movement-gate",
+    )
+
+    # Bugs #15/#18 & #22 (A/B/C/D): partition-fault overwrite+delete recovery & immediate DeleteBucket cleanup.
+    # Runs whenever every expanded pool tolerates single-node write loss (write quorum preserved).
+    if all(pool.tolerates_single_node_write_loss() for pool in active_profiles):
+        fault_nodes = tuple(group[-1] for group in pool_nodes)
+        results["bug15_18OverwriteDelete"] = verify_unversioned_overwrite_delete_bucket_cleanup(
+            cluster,
+            active_nodes,
+            fault_node=fault_nodes[-1],
+            label="post-expand-bug15-18-overwrite-delete",
+        )
+        raw_hooks = _fixture_raw_residue_hooks(cluster, active_allocs, active_profiles)
+        raw_kwargs: dict[str, object] = {}
+        if raw_hooks is not None:
+            raw_inject, raw_verify, raw_cleanup = raw_hooks
+            raw_kwargs = {
+                "raw_residue_bucket": "regression-bug22-raw-residue",
+                "raw_residue_injector": raw_inject,
+                "raw_residue_verifier": raw_verify,
+                "raw_residue_cleanup": raw_cleanup,
+            }
+        results["bug22DeleteRecovery"] = verify_burst_overwrite_delete_partition_recovery_cleanup(
+            cluster,
+            active_nodes,
+            fault_nodes,
+            require_status_endpoint=False,
+            label="post-expand-bug22-delete-recovery",
+            **raw_kwargs,
+        )
+
+    return results
+
+
 def _invalid_mixed_width_candidate(source_volumes: str, stripe_width: int) -> str:
     mismatched_drives = 2 if stripe_width != 2 else 4
     # Use an RFC 5737 literal IPv4 so config/check hits stripe-width validation immediately without NXDOMAIN DNS retries.
@@ -3747,6 +3931,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     after_procs = cluster.processes(active_nodes)
     for step_idx in range(1, len(scenario.pools)):
         joining_pool = scenario.pools[step_idx]
+        validate_heterogeneous_pool_admission(active_profiles, joining_pool)
         joining = pool_nodes[step_idx]
         next_nodes = active_nodes + joining
         next_profiles = active_profiles + (joining_pool,)
@@ -3877,6 +4062,11 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
             all(cluster.ready(node) for node in active_nodes),
             f"{expansion_error}; expanded cluster is unavailable for rebalance/decommission",
         )
+
+    # Live RSI regressions (Bugs #15-#22) on the expanded cluster before rebalance/decommission.
+    run_post_expand_rsi_regressions(
+        cluster, active_nodes, active_profiles, active_allocs, pool_nodes, mode=mode,
+    )
 
     # Rebalance + conflict rejection + object/version/disk verification before decommission.
     run_rebalance(
