@@ -29,6 +29,8 @@ for node in 1 2 3 4; do
       RUSTFS_ACCESS_KEY: "regressionuser"
       RUSTFS_SECRET_KEY: "local-test-only-secret"
       RUSTFS_STORAGE_CLASS_STANDARD: "EC:4"
+      RUSTFS_HEAL_MRF_ENABLE: "true"
+      RUSTFS_SCANNER_ENABLED: "false"
       RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
     ports:
       - "127.0.0.1::9000"
@@ -71,6 +73,25 @@ put_body() {
   [[ "$status" == 200 ]]
 }
 
+write_body() {
+  # Exceed the inline threshold on a data shard in an EC12+4 set.
+  printf '%s\n' "$1" > "$lab_root/body"
+  dd if=/dev/zero bs=1048576 count=2 2>/dev/null >> "$lab_root/body"
+}
+
+data_directories() {
+  dc exec -T node2 find "/data/rustfs0/$bucket/key" -mindepth 2 -maxdepth 2 \
+    -type f -name part.1 -print | sed -e 's|/part[.]1$||' -e 's|.*/||' | LC_ALL=C sort -u
+}
+
+rejoined_shards_present() {
+  dc exec -T node4 sh -ec '
+    for disk in 0 1 2 3; do
+      test -s "/data/rustfs$disk/$1/key/$2/part.1"
+    done
+  ' sh "$bucket" "$generation"
+}
+
 dc create --pull never
 for node in 1 2 3 4; do
   dc run -T --rm --no-deps --user 0 --entrypoint chown "node$node" 10001:10001 /data/rustfs0 /data/rustfs1 /data/rustfs2 /data/rustfs3
@@ -83,24 +104,39 @@ node4="http://$(dc port node4 9000)"
 for address in "$node1" "$node2" "$node3" "$node4"; do wait_ready "$address"; done
 bucket="regression-bucket"
 s3 -X PUT "$node1/$bucket" > "$lab_root/bucket.xml"
-printf '%s\n' 'initial' > "$lab_root/body"
+write_body 'initial'
 put_body "$node1/$bucket/key"
 dc stop --timeout 4 node4
-printf '%s\n' 'degraded first' > "$lab_root/body"
+write_body 'degraded first'
 put_body "$node1/$bucket/key"
-printf '%s\n' 'degraded second' > "$lab_root/body"
+data_directories > "$lab_root/previous-generations"
+write_body 'degraded second'
 put_body "$node2/$bucket/key"
+data_directories > "$lab_root/committed-generations"
+generation=$(LC_ALL=C comm -13 "$lab_root/previous-generations" "$lab_root/committed-generations")
+[[ "$generation" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]
+printf '%s\n' "$generation" > "$lab_root/expected-data-directory"
 s3 "$node3/$bucket/key" -o "$lab_root/before-rejoin.payload"
 cmp -s "$lab_root/body" "$lab_root/before-rejoin.payload"
 dc start node4
 node4="http://$(dc port node4 9000)"
 wait_ready "$node4"
-printf 'returning node passed readiness\n'
+deadline=$((SECONDS + 120))
+until rejoined_shards_present; do
+  if (( SECONDS >= deadline )); then
+    echo "The four returning drives did not receive the last committed generation" >&2
+    exit 1
+  fi
+  sleep 2
+done
+printf 'last committed generation present on all four returning drives\n'
+dc stop --timeout 4 node1
+
 index=0
-for address in "$node1" "$node2" "$node3" "$node4"; do
+for address in "$node2" "$node3" "$node4"; do
   index=$((index + 1))
-  response="$lab_root/rejoined-$index.payload"
+  response="$lab_root/reduced-quorum-$index.payload"
   s3 "$address/$bucket/key" -o "$response"
   cmp -s "$lab_root/body" "$response"
 done
-printf 'same-key overwrite survived rejoin on all four endpoints\n'
+printf 'same-key overwrite readable with the returned node required for quorum\n'

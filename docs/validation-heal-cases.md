@@ -1097,7 +1097,7 @@ Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-c
 
 4. Run the bounded queue test to verify saturation and cancellation leave accepted work in the queue. The production processor test verifies a receiptless cleanup is admitted and a duplicate repair merges.
 
-Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin and on each endpoint after readiness. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
+Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin. It waits for the exact committed data directory to contain a shard on each returning drive, then stops an original survivor and verifies the payload byte-for-byte through every remaining coordinator. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
 
 <a id="E06"></a>
 
