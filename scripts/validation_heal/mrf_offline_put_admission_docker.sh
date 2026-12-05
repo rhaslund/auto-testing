@@ -36,17 +36,23 @@ docker run --rm --pull never -i "${mounts[@]}" -w /workspace \
   "$builder_id" bash -s <<'BASH'
 set -euo pipefail
 rustc --version > /evidence/rustc
-tests=(
-  degraded_put_releases_same_key_while_repair_admission_is_stalled
-  partial_write_ec12_4_ack_rejoin_repairs_versions_and_delete_marker
-  partial_write_sigkill_replay_rearms_and_repairs
-)
-for test_name in "${tests[@]}"; do
-  log="/evidence/$test_name.log"
-  cargo test --locked -p rustfs-heal --test mrf_partial_write_test "$test_name" -- --exact --nocapture 2>&1 | tee "$log"
+run_exact() {
+  local test_name=$1
+  shift
+  local log="/evidence/${test_name##*::}.log"
+  cargo test --locked "$@" "$test_name" -- --exact --nocapture 2>&1 | tee "$log"
   if ! grep -Fxq "test $test_name ... ok" "$log"; then
     echo "Expected the exact test $test_name to run and pass." >&2
     exit 1
   fi
+}
+
+for test_name in degraded_put_releases_same_key_while_repair_admission_is_stalled \
+    partial_write_ec12_4_ack_rejoin_repairs_versions_and_delete_marker \
+    partial_write_sigkill_replay_rearms_and_repairs; do
+  run_exact "$test_name" -p rustfs-heal --test mrf_partial_write_test
 done
+
+run_exact heal_channel::tests::best_effort_heal_queue_bounds_work_even_after_cancellation -p rustfs-heal-contracts --lib
+run_exact heal::channel::tests::best_effort_processor_admits_cleanup_and_replies_to_fallback -p rustfs-heal --lib
 BASH

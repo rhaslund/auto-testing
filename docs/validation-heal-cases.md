@@ -1095,7 +1095,9 @@ Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-c
 2. Keep the first durable receipt open until its deadline, then withhold the fallback reply. The first PUT must complete within the fallback test budget, and GET must return the second payload.
 3. Run the real EC12+4 durable ACK and rejoin test to verify exact versions, delete-marker handling, and physical repair. Run the coordinator SIGKILL test after a verified durable ACK to prove restart replay and payload recovery.
 
-The admission test uses one in-process coordinator. Use H2 to measure the same-key overlap across coordinators while the first receipt is held. A Docker pass records native storage evidence for E05 and leaves the H2 result pending.
+4. Run the bounded queue test to verify saturation and cancellation leave accepted work in the queue. The production processor test verifies a receiptless cleanup is admitted and a duplicate repair merges.
+
+Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin and on each endpoint after readiness. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
 
 <a id="E06"></a>
 
