@@ -19,6 +19,7 @@ on:
       - scripts/mrf_long_root_refresh.py
       - scripts/scanner_prefix_usage_invalidation.py
       - scripts/s3_mixed_replication_delete.py
+      - scripts/site_replication_warp_partition.py
       - scripts/s3_request_id_parity.py
       - scripts/s3_upload_part_timeout.py
       - scripts/s3_veeam_sosapi_capacity.py
@@ -27,6 +28,7 @@ on:
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
       - test_s3_mixed_replication_delete.py
+      - test_site_replication_warp_partition.py
       - test_s3_request_id_parity.py
       - test_s3_upload_part_timeout.py
       - test_s3_veeam_sosapi_capacity.py
@@ -57,6 +59,7 @@ on:
       - scripts/mrf_long_root_refresh.py
       - scripts/scanner_prefix_usage_invalidation.py
       - scripts/s3_mixed_replication_delete.py
+      - scripts/site_replication_warp_partition.py
       - scripts/s3_request_id_parity.py
       - scripts/s3_upload_part_timeout.py
       - scripts/s3_veeam_sosapi_capacity.py
@@ -65,6 +68,7 @@ on:
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
       - test_s3_mixed_replication_delete.py
+      - test_site_replication_warp_partition.py
       - test_s3_request_id_parity.py
       - test_s3_upload_part_timeout.py
       - test_s3_veeam_sosapi_capacity.py
@@ -105,6 +109,6 @@ jobs:
       - name: Test S3 cases and signatures without a cluster
         run: python3 -B -m unittest test_rustfs_s3_usage.py test_rustfs_s3_signing.py test_rustfs_s3_regressions.py test_rustfs_s3c305.py test_rustfs_worm_object_lock.py test_s3_bulk_delete_regressions.py test_s3_bulk_delete_keys.py test_s3_bulk_delete_observations.py test_sse_contract_cases.py
       - name: Test standalone S3 probe oracles
-        run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_s3_request_id_parity.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
+        run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_site_replication_warp_partition.py test_s3_request_id_parity.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
       - name: Test validation S3 round trip without a cluster
         run: bash test_validation_s3_basic.sh
