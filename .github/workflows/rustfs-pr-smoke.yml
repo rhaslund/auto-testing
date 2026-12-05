@@ -12,6 +12,7 @@ on:
       - scripts/run_validation_case.sh
       - scripts/validation_scanner_all_in_one/**
       - scripts/validation_listing/**
+      - scripts/validation_retention/**
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -59,6 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/validation_listing/slow_get_budget.sh
+          bash -n scripts/validation_retention/retention_admission.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -103,6 +105,11 @@ jobs:
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
         run: scripts/validation_listing/slow_get_budget.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify retention admission and cross-bucket PUT
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_retention/retention_admission.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:
