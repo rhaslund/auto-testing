@@ -89,6 +89,16 @@ on:
       - test_perf_gate.py
       - rustfs-scanner-perf-gate.sh
       - scripts/perf_gate/**
+      - docs/source-test-migration-inventory.md
+      - docs/validation-migration-map.md
+      - rustfs-fault-tolerance-test.sh
+      - rustfs-kms-test.sh
+      - rustfs-security-test.sh
+      - rustfs-table-test.sh
+      - rustfs-upgrade-test.sh
+      - scripts/validation_topology.py
+      - test_source_procedure_catalog.py
+      - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
   push:
     branches: [main]
@@ -179,6 +189,16 @@ on:
       - test_perf_gate.py
       - rustfs-scanner-perf-gate.sh
       - scripts/perf_gate/**
+      - docs/source-test-migration-inventory.md
+      - docs/validation-migration-map.md
+      - rustfs-fault-tolerance-test.sh
+      - rustfs-kms-test.sh
+      - rustfs-security-test.sh
+      - rustfs-table-test.sh
+      - rustfs-upgrade-test.sh
+      - scripts/validation_topology.py
+      - test_source_procedure_catalog.py
+      - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
 
 permissions:
@@ -203,6 +223,7 @@ jobs:
           fi
       - run: python3 -B -m unittest discover -s . -p 'test_validation_*.py' -v
       - run: python3 -B -m unittest -v test_rustfs_replication.py
+      - run: python3 -B -m unittest -v test_source_procedure_catalog.py test_source_test_migration_inventory.py
       - run: python3 -B scripts/validation_heal/matrix.py check
       - run: bash -n scripts/run_validation_case.sh scripts/validation_heal/run_case.sh scripts/validation_oidc/run_case.sh
       - run: bash -n rustfs-storage-test.sh rustfs_pool_expand.sh rustfs-replication-test.sh scripts/validation_pool/run_case.sh scripts/validation_replication/run_case.sh test_validation_scanner_usage.sh
