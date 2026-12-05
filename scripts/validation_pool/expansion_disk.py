@@ -99,7 +99,7 @@ def _read_format(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     ids = [_uuid(disk) for row in sets for disk in row]
     if len(ids) != len(set(ids)) or _uuid(layout.get("this")) not in ids:
         raise ValueError(f"duplicate or missing format disk identity at {root}")
-    if (value["format"] == "xl-single") != (len(ids) == 1):
+    if value["format"] == "xl-single" and len(ids) != 1:
         raise ValueError(f"backend and erasure geometry disagree at {root}")
     _uuid(value.get("id"))
     return value, receipt

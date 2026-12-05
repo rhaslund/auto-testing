@@ -635,7 +635,7 @@ $(sha256_hex "${canonical_request}")"
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_extra[@]}" \
+    ${curl_extra[@]+"${curl_extra[@]}"} \
     -X "${method}" "${url}")"; then
     curl_exit=0
   else
@@ -2106,7 +2106,7 @@ run_steps() {
   local step desc
   # Step descriptions mirror the stepN_* bodies; the workflow report renders
   # them next to each step's result.
-  local -A STEP_DESC=(
+  local -a STEP_DESC=(
     [1]="download package on all nodes"
     [2]="install the RustFS service on all nodes"
     [3]="start the first pool on ${NODES[0]}"

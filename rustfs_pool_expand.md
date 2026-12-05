@@ -190,39 +190,79 @@ bash -n rustfs_pool_expand.sh test_rustfs_pool_expand.sh
 
 The hosted paired expansion contract is optional. The existing fleet pool qualification
 does not call it and does not wait for it, so a four-drive-minimum candidate is not failed
-by width-2 cases. Dispatch `rustfs-pool-expansion-contract.yml`, or dispatch
+by narrow-width cases. Dispatch `rustfs-pool-expansion-contract.yml`, or dispatch
 `rustfs-pool-expand-test.yml` with a package URL, package SHA-256, and RustFS source
 commit, to run the contract on its own. The contract verifies the package hash before
 extracting its service binary and builds the read-only metadata decoder from that same
 source commit. Calling the contract workflow with a chain manifest publishes that
 manifest's `source_sha` before the RustFS checkout.
 
-Topology acceptance follows RustFS STANDARD parity and erasure-set width rules. Fresh
-startup checks cover standalone 1×1, zero-based and one-based local two-drive expressions,
-local three- and four-drive expressions, distributed 2×1 and 3×1, and distributed 2×2 and
-3×2. Standard parity defaults to EC:1 for widths 2–3, EC:2 for widths 4–5, and EC:3 for
-widths 6–7. The gate checks valid explicit EC:0, EC:1, and EC:2 overrides and rejects a
-STANDARD parity exceeding half the pool width.
+Topology acceptance follows the strict RustFS pool expansion contract: every appended pool
+must match the active pool's on-disk erasure stripe width `W` (`drivesPerSet` in
+`format.json`) AND effective STANDARD EC parity `M` (from runtime). Node count, drives per
+node, and erasure set count may vary across pools whenever `W` and `M` match (for example,
+`4×4` with 1 set × `W=16` followed by `4×8` with 2 sets × `W=16`, or `1×4` followed by
+`2×2` at `W=4`). Fresh startup checks cover `1×1`, zero-based and one-based `1×2`, `1×3`,
+`1×4` (`EC:0`/`EC:1`/`EC:2`), distributed `2×1`, `3×1`, `2×2`, `2×4`, `3×2`, `4×2`, `4×4`,
+and multi-set `4×8` (2 sets × `W=16`). Standard parity defaults to `EC:0` at width 1,
+`EC:1` at widths 2–3, `EC:2` at widths 4–5, `EC:3` at widths 6–7, and `EC:4` thereafter.
 
-Cold and hot expansion both require a STANDARD parity that fits every pool. The matrix
-includes 2×4 followed by 1×4 with EC:2 and the corresponding rejection at EC:4. A
-3×2 pool pair with conflicting EC:2 and EC:3 peer configuration is also rejected.
-The legacy standalone 1×1 CLI path remains a startup case. The gate rejects an attempted
-append of a second standalone endpoint or a conversion of the existing standalone
-deployment through ordinary pool expansion.
+The positive expansion scenario registry covers all 8 required topologies in both hot and
+cold modes (`4x4->+4x4`, `4x4->+4x4->+4x4`, `4x2->+4x2`, `4x2->+4x2->+4x2`, `3x2->+3x2`,
+`3x2->+3x2->+3x2`, `3x2->+3x2->+3x2->+3x2`, and multi-set `4x4->+4x8`), plus positive
+regression scenarios (`1x1->+1x1` with `W=1, EC:0`, `1x2->+1x2`, `1x3->+1x3`, `1x4->+1x4`,
+`1x4->+2x2`, and `2x2->+2x2`) and the opt-in large-scale heterogeneous 3-pool scenario
+(`4x4->+8x8->+12x4`, `1x16 -> +4x16 -> +3x16`, uniform `W=16, EC:4`, selectable via
+`--scenario 4x4-to-8x8-to-12x4`). Dedicated RSI regression helpers and tests in
+`scripts/validation_pool/expansion_gate.py` and `test_validation_pool_expansion_regressions.py`
+additionally guard Bugs #15–#22: unversioned overwrite-then-delete under lagging-disk fault
+with mandatory `DeleteBucket` cleanup and log audit (`BucketNotEmpty`,
+`blocked_delete_generation_conflict`, `DeleteRecoveryLegacyAmbiguous`), heterogeneous 3-pool
+admission & placement, retryable standby mid-format-init preflight handling, post-hot-reload
+scanner progression with zero `No lock clients available` log audit across `Local->DistErasure`
+and `DistErasure->+Pool`, HTTP/1.1 0-byte `Expect: 100-continue` `PutObject`
+(`Connection: close` + zero keep-alive poisoning on immediate non-empty `PutObject`),
+bounded `DeleteBucket` latency + movement-gate starvation log audit under concurrent
+scanner/delete activity (`usage_persist_task_timed_out`, `ScannerActivity` timeouts, and
+`DeleteBucket` HTTP 503 `ServiceUnavailable` lock-starvation stalls), and immediate ordinary
+`DeleteBucket` + delete-recovery convergence after burst overwrite+delete storms and partition
+recovery (zero spurious `409 BucketNotEmpty` on `orphan_directory` / stale peer `xl.meta`
+residue, zero `delete_recovery_status` `pending_keys`/`failed` leak on `BucketNotFound`,
+cross-set `MissingQuorum` wakeup via `runtime_state`, clean `AdoptCommit` witness-only null
+conflict resolution without `OutdatedXLMeta` loops, and non-destructive `409 BucketNotEmpty`
+preservation of real non-empty buckets and raw metadata-less residue).
+Mixed stripe-width expansions (`2×4-ec2 + 1×4-ec2` and
+`2×4-ec4 + 1×4-ec4`), same-width different-EC mismatches (`3×2-ec2 + 3×2-ec3` and
+`1×4-ec2 + 1×4-ec1`, tested in both file-staged and inline hot modes as well as cold mode),
+`1×1` to `1×4` expansion/in-place conversion, stale startup config in file-staged mode,
+read-only startup config during direct submit, and node config drift (`RUSTFS_STORAGE_CLASS_STANDARD`
+or `RUSTFS_ERASURE_SET_DRIVE_COUNT`) with identical `RUSTFS_VOLUMES` are all strictly rejected.
 
-Each provisioned drive is an independent loop-backed ext4 filesystem and passes normal disk
-admission. The supported file-driven hot lane stages startup files on the participating nodes,
-then checks and commits live through the Admin API. A separate 1×4 lane stages the same startup
-files and exercises the shipped Console with the literal candidate. The cold lane stops the
-original services before deploying the new boot configuration. Every successful lane must
-retain data through restart, decommission, topology removal, and a second restart.
+Each provisioned drive is an independent loop-backed ext4 filesystem provisioned dynamically
+per node (supporting 8 drives per node for `4×8` as well as zero-based indices) and passes
+normal disk admission. Hot expansion exercises all three submission paths:
+file-staged hot expansion (`volumesSpec` omitted after staging `startup.env`), direct Admin
+API submit from old `startup.env` (`hot-direct`), and direct Console submit from old
+`startup.env` (`hot-console`, without pre-staging existing nodes). Immediately after hot
+commit returns success (and before any restart), the gate asserts durable boot config
+persistence across all participating nodes. The Console driver verifies `/pool-expand`
+(stripe geometry `sets x drivesPerSet (EC:data+parity)` and invalid-candidate failure alerts),
+`/pool-decommission` (no hot-expansion UI), and `/rebalance` (operation boundary guards).
+
+Every positive lane verifies live S3 I/O across hot cutover, sequential rolling restart
+(`rolling_restart_from_boot`) with uninterrupted read availability alongside full-stop
+restart (`restart_from_boot`), real rebalance (`POST /rebalance/start` + `GET /rebalance/status`
+with maintenance/rebalance/decommission conflict guards), real pool-0 decommission and
+removal, and strengthened post-offline verification on surviving pools (unique pool IDs via
+`/pools/list`, new S3 writes, bucket create/delete round-trip, and cumulative
+object/version/delete-marker SHA-256 integrity).
 
 The job uploads process identities, redacted server logs, startup configuration fingerprints,
-pool geometry, file-format identities, decoded shard receipts, paginated object and version
-observations, and the final gate result. A missing matrix row or unsuccessful comparison fails
-the suite. The paired gate exercises topology and persistence on a disposable Linux runner.
-The existing fleet run covers systemd packaging and longer load and movement.
+pool geometry, file-format identities, decoded shard receipts, rebalance and decommission
+conflict receipts, paginated object and version observations, and the final gate result. A
+missing matrix row or unsuccessful comparison fails the suite. The paired gate exercises
+topology and persistence on a disposable Linux runner. The existing fleet run covers systemd
+packaging and longer load and movement.
 
 To rerun the paired gate outside CI, use an isolated Linux runner with Docker, Python 3.12,
 the pinned Python requirements, Playwright Chromium, and the decoder built from the exact
@@ -230,12 +270,21 @@ candidate commit. The runner needs passwordless sudo for disposable loop device 
 All mounts and containers are removed after each scenario.
 
 ```bash
+# Strict candidate qualification (full matrix + candidate-built decoder)
 python3 -B -m scripts.validation_pool.expansion_gate \
   --candidate-manifest /path/to/candidate.json \
   --inspector /path/to/heal-meta-inspect \
   --evidence-dir /path/to/new/evidence-dir
+
+# Local diagnostic run against a locally built binary and filtered scenario(s)
+python3 -B -m scripts.validation_pool.expansion_gate \
+  --binary /path/to/rustfs \
+  --scenario 4x4->+4x8 \
+  --scenario 1x1-to-1x1 \
+  --evidence-dir /path/to/new/evidence-dir
 ```
 
 The candidate manifest supplies `package_url`, `package_sha256`, and `source_sha`.
-A local `--profile` selection produces a diagnostic result with `completeMatrix: false`.
-Only a complete matrix with the candidate-built decoder can set `qualifiesCandidate` to true.
+Local `--binary`, `--profile`, or `--scenario` runs are diagnostic only (`qualifiesCandidate: false`).
+Only a complete `--candidate-manifest` matrix with the candidate-built decoder can set
+`qualifiesCandidate` to true.
