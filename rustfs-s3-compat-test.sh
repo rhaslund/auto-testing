@@ -1047,6 +1047,7 @@ run_all_tests() {
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
   run_test S3C-304 "AbortMultipartUpload"    test_s3c304
   run_test S3C-305 "MultipartBadComplete"    test_s3c305
+  run_test S3C-306 "UploadPartChecksum"      test_s3c306
   run_test S3C-401 "ListObjectsV2"           test_s3c401
   run_test S3C-402 "PrefixDelimiter"         test_s3c402
   run_test S3C-403 "Pagination"              test_s3c403
@@ -1953,6 +1954,68 @@ PY_RESULT
   rm_bucket "${bucket}"
   return "${rc}"
 }
+
+# UploadPart with a checksum algorithm declared at initiation (backlog #3434).
+test_s3c306() (
+  local bucket="s3c306-b1" key="checksum" part_file="${TEST_TMP}/s3c306-part"
+  local upload_path="" part_path response="${TEST_TMP}/s3c306.xml" headers="${TEST_TMP}/s3c306.headers"
+  local sha256 status scenario header code message upload_id
+  local -a request=(curl --silent --show-error --max-time 30
+    --aws-sigv4 "aws:amz:${REGION}:s3" --user "${ACCESS_KEY}:${SECRET_KEY}"
+    --output "${response}" --dump-header "${headers}" --write-out '%{http_code}')
+
+  # CRC32 of 5 MiB of zeros is yTuzdQ==.
+  dd if=/dev/zero of="${part_file}" bs=1048576 count=5 2>/dev/null || return 1
+  sha256="$(openssl dgst -sha256 -binary "${part_file}" | openssl base64 -A)" || return 1
+  status="$("${request[@]}" -X PUT "${ENDPOINT}/${bucket}")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateBucket: HTTP ${status}"; return 1; }
+  trap '
+    if [ -n "${upload_path}" ]; then
+      "${request[@]}" -X DELETE "${ENDPOINT}${upload_path}" >/dev/null || true
+    fi
+    "${request[@]}" -X DELETE "${ENDPOINT}/${bucket}" >/dev/null || true
+  ' EXIT
+  status="$("${request[@]}" -X POST -H 'x-amz-checksum-algorithm: SHA256' --data '' "${ENDPOINT}/${bucket}/${key}?uploads=")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateMultipartUpload: HTTP ${status}"; return 1; }
+  upload_id="$(sed -n 's/.*<UploadId>\([^<]*\)<\/UploadId>.*/\1/p' "${response}")"
+  [ -n "${upload_id}" ] || { echo "CreateMultipartUpload: missing UploadId"; return 1; }
+  upload_path="/${bucket}/${key}?uploadId=$(jq -rn --arg id "${upload_id}" '$id | @uri')"
+  part_path="${upload_path}&partNumber=1"
+
+  for scenario in missing other wrong; do
+    local -a checksum=()
+    code=InvalidRequest
+    message=x-amz-checksum-sha256
+    case "${scenario}" in
+      other) checksum=(-H 'x-amz-checksum-crc32: yTuzdQ==') ;;
+      wrong)
+        checksum=(-H 'x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
+        code=BadDigest
+        message='The SHA256 you specified did not match the calculated checksum.'
+        ;;
+    esac
+    status="$("${request[@]}" "${checksum[@]+"${checksum[@]}"}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+    if [ "${status}" != 400 ] || ! grep -Fq "<Code>${code}</Code>" "${response}" || ! grep -Fq "${message}" "${response}"; then
+      echo "UploadPart ${scenario}: expected HTTP 400 ${code} and ${message}, got HTTP ${status}"
+      cat "${response}"
+      return 1
+    fi
+  done
+
+  status="$("${request[@]}" "${ENDPOINT}${upload_path}")" || return 1
+  if [ "${status}" != 200 ] || ! grep -Fq '<ListPartsResult' "${response}" || grep -Fq '<Part>' "${response}"; then
+    echo "Expected an empty ListParts after rejected requests, got HTTP ${status}"
+    cat "${response}"
+    return 1
+  fi
+
+  status="$("${request[@]}" -H "x-amz-checksum-sha256: ${sha256}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+  header="$(awk 'tolower($1) == "x-amz-checksum-sha256:" { sub(/\r$/, "", $2); print $2 }' "${headers}")"
+  if [ "${status}" != 200 ] || [ "${header}" != "${sha256}" ]; then
+    echo "UploadPart correct SHA256: expected HTTP 200 and matching checksum header, got HTTP ${status}"
+    return 1
+  fi
+)
 
 # ---------- 4. Listing ----------
 
