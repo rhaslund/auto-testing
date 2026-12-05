@@ -4,29 +4,36 @@
 Scenario (`site-replication.warp-dual-write-partition`):
 1. Pair two independent RustFS sites (e.g. two single-node 4-disk hosts) in
    bidirectional site replication and create a shared versioned bucket.
-2. Start continuous `warp put` (1KiB objects, `--noclear`) against site1 for
-   10 minutes.
-3. After 1 minute, sever network connectivity between site1 and site2 while
+2. Isolate the run under unique per-run prefixes (`<prefix>/<run_id>`) and
+   verify both prefixes start empty.
+3. Start continuous `warp put` (1KiB objects, `--noclear --no-color`) against
+   site1 for 10 minutes.
+4. After 1 minute, sever network connectivity between site1 and site2 while
    keeping site1 writes running, and start `warp put` against site2 for
    5 minutes.
-4. After 5 minutes of partition, restore network connectivity and wait for
-   both `warp` workloads to complete.
-5. Poll both sites until bidirectional replication converges and verify 100%
-   exact key, size, and ETag manifest equality across all objects.
+5. After 5 minutes of partition, restore network connectivity and wait for
+   both `warp` workloads to complete with bounded timeouts and zero PUT errors.
+6. Poll both sites until bidirectional replication converges and verify 100%
+   exact key, size, and ETag manifest equality across all objects written in
+   this run.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shlex
+import signal
 import subprocess
-import sys
+import tempfile
 import time
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Iterator, Protocol, Sequence
 from urllib.parse import urlparse
 
 if __package__:
@@ -49,6 +56,95 @@ else:
     )
 
 CASE_ID = "site-replication.warp-dual-write-partition"
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+_WARP_ERROR_COUNT_RE = re.compile(r"\berrors?\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_WARP_ERROR_LINE_RE = re.compile(
+    r"(?:^|\s)(?:error|err|fatal)\s*[:=]|"
+    r"\b(?:500|502|503|504)\b|"
+    r"\b(?:SlowDown|InternalError|ServiceUnavailable|RequestTimeout)\b",
+    re.IGNORECASE,
+)
+
+
+class SignalTerminated(BaseException):
+    """Raised on SIGTERM/SIGINT so finally blocks restore firewall rules and reap children."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+@contextmanager
+def install_termination_handlers() -> Iterator[None]:
+    """Install SIGTERM and SIGINT handlers that unwind via SignalTerminated."""
+
+    def _handler(signum: int, _frame: Any) -> None:
+        raise SignalTerminated(signum)
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def parse_duration_sec(value: str) -> float:
+    """Parse a warp/Go duration string (e.g. '10m', '1h30m', '45s', '500ms') to seconds."""
+    text = value.strip()
+    if not text:
+        raise ValueError("duration must not be empty")
+    try:
+        seconds = float(text)
+    except ValueError:
+        pass
+    else:
+        if seconds < 0:
+            raise ValueError(f"duration must be non-negative: {value!r}")
+        return seconds
+
+    pos = 0
+    total = 0.0
+    units = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    for match in _DURATION_TOKEN_RE.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"invalid duration syntax: {value!r}")
+        total += float(match.group(1)) * units[match.group(2)]
+        pos = match.end()
+    if pos != len(text) or pos == 0:
+        raise ValueError(f"invalid duration syntax: {value!r}")
+    return total
+
+
+def parse_warp_output(output: str) -> dict[str, Any]:
+    """Inspect warp stdout/stderr for reported error counts or error lines."""
+    reported_errors = 0
+    error_lines: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        matched_zero_counter = False
+        counts = [int(m.group(1)) for m in _WARP_ERROR_COUNT_RE.finditer(line)]
+        if counts:
+            nonzero = sum(c for c in counts if c > 0)
+            if nonzero > 0:
+                reported_errors += nonzero
+                error_lines.append(line)
+                continue
+            matched_zero_counter = True
+        if not matched_zero_counter and _WARP_ERROR_LINE_RE.search(line):
+            error_lines.append(line)
+
+    effective_error_count = max(reported_errors, len(error_lines))
+    return {
+        "error_count": effective_error_count,
+        "reported_errors": reported_errors,
+        "error_lines_sample": error_lines[:10],
+    }
 
 
 @dataclass(frozen=True)
@@ -107,6 +203,7 @@ class PartitionTestConfig:
     site2_name: str = "site2"
     site1_prefix: str = "site1"
     site2_prefix: str = "site2"
+    run_id: str = ""
     site1_warp_host: str = ""
     site2_warp_host: str = ""
     site1_ssh: str = ""
@@ -119,6 +216,8 @@ class PartitionTestConfig:
     site2_duration: str = "5m"
     partition_delay_sec: float = 60.0
     partition_duration_sec: float = 300.0
+    warp_wait_grace_sec: float = 120.0
+    max_warp_errors: int = 0
     converge_timeout_sec: float = 3600.0
     poll_interval_sec: float = 30.0
     bucket_sync_timeout_sec: float = 60.0
@@ -129,6 +228,9 @@ class PartitionTestConfig:
 
 class ProcessHandle(Protocol):
     def wait(self, timeout: float | None = None) -> int: ...
+    def terminate(self) -> None: ...
+    def read_output(self, max_bytes: int = 65536) -> str: ...
+    def close(self) -> None: ...
 
 
 class WarpRunner(Protocol):
@@ -140,14 +242,104 @@ class PartitionController(Protocol):
     def restore(self) -> None: ...
 
 
+class SubprocessHandle:
+    """Wraps a Popen child whose stdout/stderr stream directly to a log file (no pipe deadlock)."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], log_path: Path, log_fh: Any, *, cleanup_log: bool) -> None:
+        self._proc = proc
+        self.log_path = log_path
+        self._log_fh = log_fh
+        self._cleanup_log = cleanup_log
+        self._closed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._proc.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        if self._proc.poll() is not None:
+            return
+        try:
+            os.killpg(self._proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                self._proc.terminate()
+            except OSError:
+                return
+        try:
+            self._proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                self._proc.kill()
+            except OSError:
+                return
+        try:
+            self._proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def read_output(self, max_bytes: int = 65536) -> str:
+        try:
+            self._log_fh.flush()
+        except OSError:
+            pass
+        try:
+            data = self.log_path.read_bytes()
+        except OSError:
+            return ""
+        if len(data) > max_bytes:
+            data = data[-max_bytes:]
+        return data.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._log_fh.close()
+        except OSError:
+            pass
+        if self._cleanup_log:
+            try:
+                self.log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class SubprocessWarpRunner:
+    def __init__(self, log_dir: Path | None = None) -> None:
+        self.log_dir = log_dir
+
     def start(self, label: str, cmd: Sequence[str]) -> ProcessHandle:
-        return subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        if self.log_dir is not None:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = self.log_dir / f"warp-{label}-{secrets.token_hex(4)}.log"
+            log_fh = log_path.open("wb")
+            cleanup_log = False
+        else:
+            fd, raw_path = tempfile.mkstemp(prefix=f"warp-{label}-", suffix=".log")
+            log_path = Path(raw_path)
+            log_fh = os.fdopen(fd, "wb")
+            cleanup_log = True
+
+        try:
+            proc = subprocess.Popen(
+                list(cmd),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except Exception:
+            log_fh.close()
+            if cleanup_log:
+                log_path.unlink(missing_ok=True)
+            raise
+        return SubprocessHandle(proc, log_path, log_fh, cleanup_log=cleanup_log)
 
 
 class ShellPartitionController:
@@ -199,6 +391,7 @@ def build_warp_put_command(
     cmd = [
         warp_bin,
         "put",
+        "--no-color",
         f"--host={host}",
         f"--access-key={access_key}",
         f"--secret-key={secret_key}",
@@ -351,6 +544,47 @@ def _wait_for_bucket(
         sleep_fn(1.0)
 
 
+def _list_run_objects(
+    client: SigV4Client,
+    bucket: str,
+    prefixes: Sequence[str],
+) -> list[ObjectEntry]:
+    combined: list[ObjectEntry] = []
+    for prefix in prefixes:
+        combined.extend(list_objects_v2(client, bucket, prefix=prefix.rstrip("/") + "/"))
+    combined.sort(key=lambda row: row.key)
+    return combined
+
+
+def _wait_and_verify_warp(
+    label: str,
+    proc: ProcessHandle,
+    *,
+    timeout_sec: float,
+    max_warp_errors: int,
+) -> dict[str, Any]:
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired as exc:
+        proc.terminate()
+        tail = proc.read_output(max_bytes=4096).strip()
+        raise RuntimeError(
+            f"{label} warp timed out after {timeout_sec:.1f}s; output tail:\n{tail}"
+        ) from exc
+
+    output = proc.read_output()
+    parsed = parse_warp_output(output)
+    if rc != 0:
+        tail = output[-4096:].strip()
+        raise RuntimeError(f"{label} warp exited with non-zero code {rc}; output tail:\n{tail}")
+    if parsed["error_count"] > max_warp_errors:
+        raise RuntimeError(
+            f"{label} warp reported {parsed['error_count']} error(s) "
+            f"(max allowed {max_warp_errors}): {parsed['error_lines_sample']}"
+        )
+    return {"exit_code": rc, **parsed}
+
+
 def run_site_replication_warp_partition(
     config: PartitionTestConfig,
     *,
@@ -362,6 +596,14 @@ def run_site_replication_warp_partition(
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     timeline: dict[str, str] = {"started_at": utc_now_iso()}
+
+    run_id = config.run_id or f"run-{int(time.time())}-{secrets.token_hex(4)}"
+    effective_site1_prefix = f"{config.site1_prefix.rstrip('/')}/{run_id}"
+    effective_site2_prefix = f"{config.site2_prefix.rstrip('/')}/{run_id}"
+    run_prefixes = (effective_site1_prefix, effective_site2_prefix)
+
+    site1_wait_timeout = parse_duration_sec(config.site1_duration) + config.warp_wait_grace_sec
+    site2_wait_timeout = parse_duration_sec(config.site2_duration) + config.warp_wait_grace_sec
 
     if not site1_client.check_live():
         raise RuntimeError(f"site1 endpoint is not healthy: {config.site1_endpoint}")
@@ -389,6 +631,16 @@ def run_site_replication_warp_partition(
     )
     timeline["bucket_ready_at"] = utc_now_iso()
 
+    # Ensure isolated run prefixes start completely empty on both sites so pre-existing
+    # objects in a reused bucket can never mask failed PUTs as a false PASS.
+    for site_label, client in (("site1", site1_client), ("site2", site2_client)):
+        preexisting = _list_run_objects(client, config.bucket, run_prefixes)
+        if preexisting:
+            raise RuntimeError(
+                f"{site_label} already contains {len(preexisting)} object(s) under run prefixes "
+                f"{run_prefixes}; refuse to run without clean prefix isolation"
+            )
+
     site1_warp_host = config.site1_warp_host or (
         "127.0.0.1:9000" if config.site1_ssh else endpoint_hostport(config.site1_endpoint)
     )
@@ -402,7 +654,7 @@ def run_site_replication_warp_partition(
         access_key=config.access_key,
         secret_key=config.secret_key,
         bucket=config.bucket,
-        prefix=config.site1_prefix,
+        prefix=effective_site1_prefix,
         obj_size=config.obj_size,
         concurrent=config.concurrent,
         rps_limit=config.rps_limit,
@@ -416,7 +668,7 @@ def run_site_replication_warp_partition(
         access_key=config.access_key,
         secret_key=config.secret_key,
         bucket=config.bucket,
-        prefix=config.site2_prefix,
+        prefix=effective_site2_prefix,
         obj_size=config.obj_size,
         concurrent=config.concurrent,
         rps_limit=config.rps_limit,
@@ -425,15 +677,19 @@ def run_site_replication_warp_partition(
         ssh_target=config.site2_ssh,
     )
 
-    site1_proc = runner.start("site1", site1_cmd)
-    timeline["site1_warp_started_at"] = utc_now_iso()
-
-    if config.partition_delay_sec > 0:
-        sleep_fn(config.partition_delay_sec)
-
     partitioned = False
+    restored = False
+    site1_proc: ProcessHandle | None = None
     site2_proc: ProcessHandle | None = None
+    warp_results: dict[str, Any] = {}
+
     try:
+        site1_proc = runner.start("site1", site1_cmd)
+        timeline["site1_warp_started_at"] = utc_now_iso()
+
+        if config.partition_delay_sec > 0:
+            sleep_fn(config.partition_delay_sec)
+
         partitioner.partition()
         partitioned = True
         timeline["partition_started_at"] = utc_now_iso()
@@ -443,34 +699,56 @@ def run_site_replication_warp_partition(
 
         if config.partition_duration_sec > 0:
             sleep_fn(config.partition_duration_sec)
-    finally:
-        if partitioned:
-            partitioner.restore()
-            timeline["partition_restored_at"] = utc_now_iso()
 
-    if site2_proc is not None:
-        rc2 = site2_proc.wait()
-        if rc2 != 0:
-            raise RuntimeError(f"site2 warp exited with non-zero code {rc2}")
+        partitioner.restore()
+        restored = True
+        timeline["partition_restored_at"] = utc_now_iso()
+
+        warp_results["site2"] = _wait_and_verify_warp(
+            "site2",
+            site2_proc,
+            timeout_sec=site2_wait_timeout,
+            max_warp_errors=config.max_warp_errors,
+        )
         timeline["site2_warp_finished_at"] = utc_now_iso()
 
-    rc1 = site1_proc.wait()
-    if rc1 != 0:
-        raise RuntimeError(f"site1 warp exited with non-zero code {rc1}")
-    timeline["site1_warp_finished_at"] = utc_now_iso()
+        warp_results["site1"] = _wait_and_verify_warp(
+            "site1",
+            site1_proc,
+            timeout_sec=site1_wait_timeout,
+            max_warp_errors=config.max_warp_errors,
+        )
+        timeline["site1_warp_finished_at"] = utc_now_iso()
+    finally:
+        restore_error: BaseException | None = None
+        if partitioned and not restored:
+            try:
+                partitioner.restore()
+                restored = True
+                timeline["partition_restored_at"] = utc_now_iso()
+            except BaseException as exc:
+                restore_error = exc
+        for proc in (site2_proc, site1_proc):
+            if proc is not None:
+                try:
+                    proc.terminate()
+                finally:
+                    proc.close()
+        if restore_error is not None:
+            raise restore_error
 
     convergence_samples: list[dict[str, Any]] = []
     deadline = monotonic_fn() + config.converge_timeout_sec
     last_comparison: ManifestComparison | None = None
 
     while True:
-        s1_entries = list_objects_v2(site1_client, config.bucket)
-        s2_entries = list_objects_v2(site2_client, config.bucket)
+        s1_entries = _list_run_objects(site1_client, config.bucket, run_prefixes)
+        s2_entries = _list_run_objects(site2_client, config.bucket, run_prefixes)
         last_comparison = compare_manifests(
             s1_entries,
             s2_entries,
-            site1_prefix=config.site1_prefix,
-            site2_prefix=config.site2_prefix,
+            site1_prefix=effective_site1_prefix,
+            site2_prefix=effective_site2_prefix,
         )
         convergence_samples.append(
             {
@@ -496,10 +774,14 @@ def run_site_replication_warp_partition(
     return {
         "case_id": CASE_ID,
         "verdict": verdict,
+        "run_id": run_id,
         "bucket": config.bucket,
+        "site1_prefix": effective_site1_prefix,
+        "site2_prefix": effective_site2_prefix,
         "site1_endpoint": config.site1_endpoint,
         "site2_endpoint": config.site2_endpoint,
         "timeline": timeline,
+        "warp_results": warp_results,
         "comparison": last_comparison.to_dict(),
         "convergence_samples": convergence_samples,
     }
@@ -516,6 +798,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--site2-name", default="site2")
     parser.add_argument("--site1-prefix", default="site1")
     parser.add_argument("--site2-prefix", default="site2")
+    parser.add_argument("--run-id", default="", help="Optional per-run isolation suffix (auto-generated when empty)")
     parser.add_argument("--site1-warp-host", default="", help="Override warp --host for site1 (defaults to 127.0.0.1:9000 when --site1-ssh is set)")
     parser.add_argument("--site2-warp-host", default="", help="Override warp --host for site2 (defaults to 127.0.0.1:9000 when --site2-ssh is set)")
     parser.add_argument("--site1-ssh", default="", help="Optional SSH target to run site1 warp remotely")
@@ -528,6 +811,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--site2-duration", default="5m")
     parser.add_argument("--partition-delay-sec", type=float, default=60.0)
     parser.add_argument("--partition-duration-sec", type=float, default=300.0)
+    parser.add_argument("--warp-wait-grace-sec", type=float, default=120.0)
+    parser.add_argument("--max-warp-errors", type=int, default=0)
     parser.add_argument("--converge-timeout-sec", type=float, default=3600.0)
     parser.add_argument("--poll-interval-sec", type=float, default=30.0)
     parser.add_argument("--configure-site-replication", action="store_true")
@@ -535,6 +820,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--restore-cmd", required=True, help="Shell command that restores site1 <-> site2 connectivity")
     parser.add_argument("--site1-benchdata", default="")
     parser.add_argument("--site2-benchdata", default="")
+    parser.add_argument("--log-dir", type=Path, default=None, help="Directory to persist warp stdout/stderr logs")
     parser.add_argument("--output-json", type=Path, default=None)
     return parser.parse_args(argv)
 
@@ -551,6 +837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         site2_name=args.site2_name,
         site1_prefix=args.site1_prefix,
         site2_prefix=args.site2_prefix,
+        run_id=args.run_id,
         site1_warp_host=args.site1_warp_host,
         site2_warp_host=args.site2_warp_host,
         site1_ssh=args.site1_ssh,
@@ -563,6 +850,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         site2_duration=args.site2_duration,
         partition_delay_sec=args.partition_delay_sec,
         partition_duration_sec=args.partition_duration_sec,
+        warp_wait_grace_sec=args.warp_wait_grace_sec,
+        max_warp_errors=args.max_warp_errors,
         converge_timeout_sec=args.converge_timeout_sec,
         poll_interval_sec=args.poll_interval_sec,
         configure_site_replication=args.configure_site_replication,
@@ -571,13 +860,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     site1_client = SigV4Client(config.site1_endpoint, config.access_key, config.secret_key)
     site2_client = SigV4Client(config.site2_endpoint, config.access_key, config.secret_key)
-    result = run_site_replication_warp_partition(
-        config,
-        site1_client=site1_client,
-        site2_client=site2_client,
-        runner=SubprocessWarpRunner(),
-        partitioner=ShellPartitionController(args.partition_cmd, args.restore_cmd),
-    )
+    with install_termination_handlers():
+        result = run_site_replication_warp_partition(
+            config,
+            site1_client=site1_client,
+            site2_client=site2_client,
+            runner=SubprocessWarpRunner(log_dir=args.log_dir),
+            partitioner=ShellPartitionController(args.partition_cmd, args.restore_cmd),
+        )
     rendered = json.dumps(result, indent=2)
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
