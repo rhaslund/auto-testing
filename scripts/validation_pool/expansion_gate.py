@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -15,12 +15,14 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import boto3
@@ -29,7 +31,7 @@ from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
 from .expansion_console import apply_via_console
 from .expansion_disk import capture_object, capture_pools
@@ -85,9 +87,46 @@ CONFLICT_REJECTION = re.compile(
     r"maintenance|rebalance|decommission|conflict|already active|in progress|operation.*(?:active|running|blocked)",
     re.IGNORECASE,
 )
+DEPLOYMENT_ID_REJECTION = re.compile(
+    r"deployment.?id.{0,80}(?:mismatch|differ|conflict|invalid|does not match)",
+    re.IGNORECASE,
+)
+# Bug #15 & #18: unversioned overwrite-then-delete recovery failure markers.
+DELETE_RECOVERY_FAULT_RE = re.compile(
+    r"blocked_delete_generation_conflict|DeleteRecoveryLegacyAmbiguous",
+    re.IGNORECASE,
+)
+# Bug #17: retryable standby candidate pool mid-format-init diagnostics during hot preflight.
+PREFLIGHT_RETRYABLE_INIT = re.compile(
+    r"format(?:\.json)?.*(?:init|initializing|missing|not\s+(?:found|ready|initialized)|pending|in\s+progress)|"
+    r"(?:standby|candidate|joining).*(?:init|initializing|starting|not\s+ready|format|warming|booting)|"
+    r"unformatted|disk\s+(?:not\s+ready|initializing)|"
+    r"connection\s+refused|temporarily\s+unavailable|service\s+unavailable|retryable|"
+    r"peer.*(?:not\s+ready|unreachable|connecting|starting)",
+    re.IGNORECASE,
+)
+PREFLIGHT_FATAL_REJECTION = (
+    GEOMETRY_REJECTION,
+    PARITY_REJECTION,
+    CONFIG_PERSIST_REJECTION,
+    DEPLOYMENT_ID_REJECTION,
+)
+# Bug #19: post-hot-reload distributed lock client initialization failure marker.
+NO_LOCK_CLIENTS_RE = re.compile(
+    r"No lock clients available",
+    re.IGNORECASE,
+)
 
 
 admission_policy_commit = "7aac2a2c5b7c882e68c1ce017d8256be2feea27f"
+
+
+def _zip_strict(left, right):
+    left_items = list(left)
+    right_items = list(right)
+    if len(left_items) != len(right_items):
+        raise ValueError(f"zip() length mismatch: {len(left_items)} != {len(right_items)}")
+    return zip(left_items, right_items)
 
 
 def require(condition, message):
@@ -384,7 +423,24 @@ SCENARIOS: tuple[ExpansionScenario, ...] = (
     ),
 )
 
-SCENARIOS_BY_NAME: dict[str, ExpansionScenario] = {scenario.name: scenario for scenario in SCENARIOS}
+# Extended large-scale regression scenarios selectable explicitly via --scenario
+# (kept outside the default single-host CI runner full_selection to avoid
+# exceeding single-runner container/loop-device budgets).
+HETEROGENEOUS_3POOL_SCENARIO = ExpansionScenario(
+    "4x4-to-8x8-to-12x4", "4x4->+8x8->+12x4",
+    (
+        PoolSpec(4, 4, 4, set_count=1),
+        PoolSpec(8, 8, 4, set_count=4),
+        PoolSpec(12, 4, 4, set_count=3),
+    ),
+    modes=("hot", "hot-direct", "cold"),
+    required_matrix=False,
+)
+EXTENDED_SCENARIOS: tuple[ExpansionScenario, ...] = (
+    HETEROGENEOUS_3POOL_SCENARIO,
+)
+ALL_SCENARIOS: tuple[ExpansionScenario, ...] = SCENARIOS + EXTENDED_SCENARIOS
+SCENARIOS_BY_NAME: dict[str, ExpansionScenario] = {scenario.name: scenario for scenario in ALL_SCENARIOS}
 REQUIRED_MATRIX_SCENARIOS: tuple[ExpansionScenario, ...] = tuple(
     scenario for scenario in SCENARIOS if scenario.required_matrix
 )
@@ -541,7 +597,7 @@ def resolve_selection(
         invalid_by_label = {row[0]: row for row in INVALID_STARTUP_OVERRIDES}
         profile_by_name = {profile.name: profile for profile in PROFILES}
         scenario_aliases: dict[str, ExpansionScenario] = {}
-        for scenario in SCENARIOS:
+        for scenario in ALL_SCENARIOS:
             scenario_aliases[scenario.name] = scenario
             scenario_aliases[scenario.display_name] = scenario
 
@@ -601,7 +657,7 @@ def resolve_selection(
     ordered_profiles = tuple(profile for profile in PROFILES if profile in chosen_profiles)
     ordered_scenarios = tuple(
         (scenario, tuple(mode for mode in scenario.modes if mode in chosen_scenarios[scenario.name]))
-        for scenario in SCENARIOS
+        for scenario in ALL_SCENARIOS
         if scenario.name in chosen_scenarios
     )
     ordered_negatives = tuple(
@@ -659,7 +715,7 @@ def write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def wait_for(label: str, condition, timeout: int = READY_TIMEOUT):
+def wait_for(label: str, condition, timeout: float = READY_TIMEOUT, poll_interval: float = 0.5):
     deadline = time.monotonic() + timeout
     while True:
         result = condition()
@@ -667,7 +723,7 @@ def wait_for(label: str, condition, timeout: int = READY_TIMEOUT):
             return result
         if time.monotonic() >= deadline:
             raise AssertionError(f"Timed out waiting for {label}")
-        time.sleep(0.5)
+        time.sleep(poll_interval)
 
 
 class Fixture:
@@ -919,13 +975,20 @@ class Fixture:
             for start, profile in pools
         ]
 
-    def cleanup(self) -> None:
-        errors = []
-        for node in self.started:
+    def node_logs(self, nodes: Sequence[int]) -> dict[int, str]:
+        """Collect redacted container logs for the requested nodes."""
+        captured: dict[int, str] = {}
+        for node in nodes:
             result = subprocess.run(
                 ["docker", "logs", self.name(node)], capture_output=True, text=True, check=False
             )
-            log = (result.stdout + result.stderr).replace(self.secret, "[REDACTED]")
+            captured[node] = (result.stdout + result.stderr).replace(self.secret, "[REDACTED]")
+        return captured
+
+    def cleanup(self) -> None:
+        errors = []
+        for node in self.started:
+            log = self.node_logs((node,))[node]
             (self.evidence / f"node{node}.log").write_text(log, encoding="utf-8")
             try:
                 run("docker", "rm", "--force", "--volumes", self.name(node))
@@ -977,7 +1040,7 @@ def startup_rejected(cluster, label: str, nodes, diagnostic=GEOMETRY_REJECTION) 
 
     states = wait_for(f"{label} to exit", excluded)
     matched_any = False
-    for node, state in zip(nodes, states, strict=True):
+    for node, state in _zip_strict(nodes, states):
         require(state["ExitCode"] != 0, f"{label}: node{node} exited successfully")
         log = subprocess.run(["docker", "logs", cluster.name(node)], capture_output=True, text=True, check=True)
         if matches_diagnostic(log.stdout + log.stderr, diagnostic):
@@ -1245,7 +1308,7 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
 
     window: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=len(nodes)) as workers:
-        tasks = {node: workers.submit(exercise, node, signal) for node, signal in zip(nodes, ready, strict=True)}
+        tasks = {node: workers.submit(exercise, node, signal) for node, signal in _zip_strict(nodes, ready)}
         try:
             require(all(signal.wait(10) for signal in ready), "Live IO failed to establish before hot reload")
             yield window
@@ -1267,6 +1330,90 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
     )
 
 
+def classify_preflight_response(code: int, report) -> str:
+    """Classify a /pools/preflight response for Bug #17 mid-format-init retry handling.
+
+    Returns one of:
+    - "ready": preflight succeeded (`readyForHotReload` is True on HTTP 200)
+    - "retryable": transient standby candidate pool mid-format-init / HTTP 503 / explicit retryable flag
+    - "pending": HTTP 200 not-yet-ready without fatal rejection diagnostics
+    - "fatal": non-retryable geometry, parity, persistence, deployment-ID, or terminal 4xx rejection
+    """
+    if code == 200 and isinstance(report, dict) and report.get("readyForHotReload") is True:
+        return "ready"
+    text = diagnostic_messages(report)
+    if matches_diagnostic(text, PREFLIGHT_FATAL_REJECTION):
+        return "fatal"
+    if code == 503:
+        return "retryable"
+    if isinstance(report, dict) and report.get("retryable") is True:
+        return "retryable"
+    if code in (200, 409, 412, 503) and PREFLIGHT_RETRYABLE_INIT.search(text):
+        return "retryable"
+    if code == 200 and isinstance(report, dict):
+        return "pending"
+    return "fatal"
+
+
+def wait_for_hot_preflight(
+    cluster,
+    coordinator: int,
+    request: dict[str, object],
+    *,
+    artifact: str = "expand",
+    timeout: float = READY_TIMEOUT,
+    poll_interval: float = 0.5,
+) -> dict[str, object]:
+    """Poll /pools/preflight while retrying standby mid-format-init responses (Bug #17)
+    and failing fast on fatal geometry/parity/persistence errors."""
+    attempts: list[dict[str, object]] = []
+    last_report: dict[str, object] = {}
+
+    def poll():
+        nonlocal last_report
+        try:
+            report = cluster.admin_ok(coordinator, "POST", "/pools/preflight", request)
+            code = 200
+        except AssertionError as error:
+            message = str(error)
+            match = re.search(r"\bHTTP\s+(\d{3})\b", message)
+            code = int(match.group(1)) if match else 500
+            classification = classify_preflight_response(code, message)
+            attempts.append({"http": code, "classification": classification, "error": message})
+            write_json(cluster.evidence / f"{artifact}-preflight-attempts.json", {"attempts": attempts})
+            if classification == "retryable":
+                return False
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException, OSError) as error:
+            attempts.append({"http": 0, "classification": "retryable", "error": str(error)})
+            write_json(cluster.evidence / f"{artifact}-preflight-attempts.json", {"attempts": attempts})
+            return False
+
+        classification = classify_preflight_response(code, report)
+        last_report = report
+        write_json(cluster.evidence / f"{artifact}-preflight.json", report)
+        attempts.append({
+            "http": code,
+            "classification": classification,
+            "readyForHotReload": report.get("readyForHotReload"),
+            "retryable": report.get("retryable"),
+            "errors": report.get("errors"),
+        })
+        write_json(cluster.evidence / f"{artifact}-preflight-attempts.json", {"attempts": attempts})
+        if classification == "ready":
+            return True
+        if classification == "fatal":
+            raise AssertionError(f"{artifact}: hot preflight rejected fatally: {report}")
+        return False
+
+    wait_for(f"{artifact} hot preflight", poll, timeout=timeout, poll_interval=poll_interval)
+    return {
+        "report": last_report,
+        "attempts": attempts,
+        "retryCount": len(attempts) - 1,
+    }
+
+
 def hot_apply(cluster, coordinator: int, mode: str, candidate: str | None, prepare, traffic=None, label: str | None = None):
     artifact = label or mode
     entered = cluster.admin_ok(coordinator, "POST", "/pools/maintenance/enter", {"mode": mode})
@@ -1286,12 +1433,7 @@ def hot_apply(cluster, coordinator: int, mode: str, candidate: str | None, prepa
             f"{artifact}: candidate config rejected: {checked}",
         )
 
-        def preflight():
-            report = cluster.admin_ok(coordinator, "POST", "/pools/preflight", request)
-            write_json(cluster.evidence / f"{artifact}-preflight.json", report)
-            return report.get("readyForHotReload") is True
-
-        wait_for(f"{artifact} hot preflight", preflight)
+        wait_for_hot_preflight(cluster, coordinator, request, artifact=artifact)
         if traffic is not None:
             traffic["begin"] = time.monotonic()
         result = cluster.admin_ok(coordinator, "POST", "/pools/maintenance/exit", {**request, "apply": True})
@@ -1312,7 +1454,7 @@ def hot_apply(cluster, coordinator: int, mode: str, candidate: str | None, prepa
 def collect_disk_evidence(cluster, pools, corpus: dict[str, str], label: str, inspector):
     roots = cluster.disk_roots(pools)
     formats = capture_pools(roots)
-    for info, (_, profile) in zip(formats, pools, strict=True):
+    for info, (_, profile) in _zip_strict(formats, pools):
         require(
             info["setCount"] == profile.set_count
             and info["drivesPerSet"] == profile.stripe_width
@@ -1710,6 +1852,688 @@ def verify_2x2_quorum(cluster, initial, history) -> None:
     write_json(cluster.evidence / "node-outage-quorum.json", {"read": "verified-version", "write": outcome})
 
 
+# ---------------------------------------------------------------------------
+# Ephemeral Spot RSI regression helpers (Bugs #15-#20)
+# ---------------------------------------------------------------------------
+
+
+def audit_delete_recovery_logs(logs_by_node: Mapping[int, str]) -> dict[str, object]:
+    """Audit node logs for unversioned overwrite-then-delete recovery regressions (Bugs #15 & #18)."""
+    findings: list[dict[str, object]] = []
+    for node in sorted(logs_by_node):
+        text = logs_by_node[node] or ""
+        for line in text.splitlines():
+            match = DELETE_RECOVERY_FAULT_RE.search(line)
+            if match is not None:
+                findings.append({
+                    "node": node,
+                    "token": match.group(0),
+                    "line": line.strip()[:300],
+                })
+    return {
+        "clean": len(findings) == 0,
+        "checkedNodes": sorted(logs_by_node),
+        "findings": findings,
+    }
+
+
+def verify_unversioned_overwrite_delete_bucket_cleanup(
+    cluster,
+    active_nodes: Sequence[int],
+    fault_node: int,
+    *,
+    bucket: str = "regression-overwrite-delete",
+    key_prefix: str = "fault/unversioned",
+    label: str = "unversioned-overwrite-delete-cleanup",
+    logs_provider: Callable[[Sequence[int]], Mapping[int, str]] | None = None,
+) -> dict[str, object]:
+    """Bug #15 & #18 regression gate: unversioned overwrite-then-delete under
+    partition/lagging-disk fault followed by mandatory DeleteBucket cleanup.
+
+    Exercises both delete-during-fault and delete-after-rejoin (lagging gen-1
+    versus surviving gen-2 disks), then verifies zero zombie resurrection,
+    clean DeleteBucket (detecting BucketNotEmpty), and zero log occurrences of
+    blocked_delete_generation_conflict or DeleteRecoveryLegacyAmbiguous.
+    """
+    nodes = tuple(active_nodes)
+    require(len(nodes) >= 2 and fault_node in nodes, f"{label}: need >=2 active nodes containing fault_node={fault_node}")
+    coordinator = next(node for node in nodes if node != fault_node)
+
+    key_during = f"{key_prefix}/delete-during-fault.bin"
+    key_rejoin = f"{key_prefix}/delete-after-rejoin.bin"
+    v1_during = hashlib.shake_128(b"bug15-18-during-gen1").digest(16384)
+    v2_during = hashlib.shake_128(b"bug15-18-during-gen2").digest(24576)
+    v1_rejoin = hashlib.shake_128(b"bug15-18-rejoin-gen1").digest(16384)
+    v2_rejoin = hashlib.shake_128(b"bug15-18-rejoin-gen2").digest(24576)
+
+    with cluster.s3(coordinator) as s3:
+        s3.create_bucket(Bucket=bucket)
+        s3.put_object(Bucket=bucket, Key=key_during, Body=v1_during)
+        s3.put_object(Bucket=bucket, Key=key_rejoin, Body=v1_rejoin)
+
+    # Inject lagging-disk/partition fault by stopping fault_node, overwrite both
+    # unversioned keys to generation 2, and delete key_during while faulted.
+    cluster.stop((fault_node,))
+    try:
+        with cluster.s3(coordinator) as s3:
+            s3.put_object(Bucket=bucket, Key=key_during, Body=v2_during)
+            s3.put_object(Bucket=bucket, Key=key_rejoin, Body=v2_rejoin)
+            s3.delete_object(Bucket=bucket, Key=key_during)
+    finally:
+        cluster.start((fault_node,))
+        cluster.wait_ready(nodes)
+
+    # Now fault_node has rejoined with stale gen-1 while peers hold gen-2 for key_rejoin.
+    with cluster.s3(coordinator) as s3:
+        s3.delete_object(Bucket=bucket, Key=key_rejoin)
+
+    # Assert zero zombie resurrection across every node via HEAD and LIST.
+    for node in nodes:
+        with cluster.s3(node) as s3:
+            for key in (key_during, key_rejoin):
+                try:
+                    s3.head_object(Bucket=bucket, Key=key)
+                except ClientError as error:
+                    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    require(
+                        status == 404,
+                        f"{label}: node{node} HEAD {bucket}/{key} returned HTTP {status} instead of 404",
+                    )
+                else:
+                    raise AssertionError(
+                        f"{label}: node{node} resurrected deleted unversioned object {bucket}/{key} (Bug #15/#18)"
+                    )
+            listed = s3.list_objects_v2(Bucket=bucket)
+            leftover = [item["Key"] for item in listed.get("Contents", [])]
+            require(
+                not leftover,
+                f"{label}: node{node} LIST still exposes zombie keys after unversioned delete: {leftover!r}",
+            )
+
+    # Mandatory DeleteBucket cleanup assertion (detects BucketNotEmpty caused by orphaned metadata).
+    bucket_deleted = False
+    delete_bucket_error = None
+    with cluster.s3(coordinator) as s3:
+        try:
+            s3.delete_bucket(Bucket=bucket)
+            bucket_deleted = True
+        except ClientError as error:
+            err = error.response.get("Error", {})
+            delete_bucket_error = f"{err.get('Code', 'ClientError')}: {err.get('Message', '')}"
+            if err.get("Code") == "BucketNotEmpty":
+                raise AssertionError(
+                    f"{label}: DeleteBucket failed with BucketNotEmpty after unversioned overwrite-then-delete "
+                    f"(Bug #15/#18): {delete_bucket_error}"
+                ) from error
+            raise AssertionError(f"{label}: DeleteBucket failed unexpectedly: {delete_bucket_error}") from error
+        try:
+            s3.head_bucket(Bucket=bucket)
+        except ClientError as error:
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            require(status == 404, f"{label}: HEAD deleted bucket returned HTTP {status} instead of 404")
+        else:
+            raise AssertionError(f"{label}: deleted bucket {bucket!r} still existed after DeleteBucket")
+
+    logs = logs_provider(nodes) if logs_provider is not None else cluster.node_logs(nodes)
+    log_audit = audit_delete_recovery_logs(logs)
+    evidence = {
+        "bucket": bucket,
+        "coordinator": coordinator,
+        "faultNode": fault_node,
+        "keys": [key_during, key_rejoin],
+        "bucketDeleted": bucket_deleted,
+        "deleteBucketError": delete_bucket_error,
+        "logAudit": log_audit,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+    require(
+        log_audit["clean"],
+        f"{label}: detected Bug #15/#18 delete recovery fault markers in node logs: {log_audit['findings']}",
+    )
+    return evidence
+
+
+def validate_heterogeneous_pool_admission(
+    existing_pools: Sequence[PoolSpec],
+    candidate_pool: PoolSpec,
+) -> dict[str, object]:
+    """Bug #16 regression validator: verify uniform stripe width W and STANDARD EC parity M
+    admission across heterogeneous multi-set pools (e.g. 4x4 1x16 -> +8x8 4x16 -> +12x4 3x16)."""
+    require(len(existing_pools) >= 1, "existing_pools must contain at least one pool")
+    widths = {pool.stripe_width for pool in existing_pools}
+    parities = {pool.parity for pool in existing_pools}
+    require(len(widths) == 1, f"existing pools lack uniform stripe width W: {sorted(widths)}")
+    require(len(parities) == 1, f"existing pools lack uniform STANDARD parity M: {sorted(parities)}")
+
+    expected_width = next(iter(widths))
+    expected_parity = next(iter(parities))
+    require(
+        candidate_pool.stripe_width == expected_width,
+        f"stripe width mismatch: candidate pool {candidate_pool.name} has drivesPerSet="
+        f"{candidate_pool.stripe_width} != active W={expected_width}",
+    )
+    require(
+        candidate_pool.parity == expected_parity,
+        f"STANDARD parity mismatch: candidate pool {candidate_pool.name} has EC:{candidate_pool.parity} "
+        f"!= active EC:{expected_parity}",
+    )
+
+    combined = tuple(existing_pools) + (candidate_pool,)
+    return {
+        "admitted": True,
+        "uniformStripeWidth": expected_width,
+        "uniformParity": expected_parity,
+        "poolCount": len(combined),
+        "totalNodes": sum(pool.nodes for pool in combined),
+        "totalDrives": sum(pool.total_drives for pool in combined),
+        "totalSets": sum(pool.set_count for pool in combined),
+        "heterogeneous": len({(pool.nodes, pool.drives, pool.set_count) for pool in combined}) > 1,
+        "poolGeometries": [
+            {
+                "nodes": pool.nodes,
+                "drivesPerNode": pool.drives,
+                "setCount": pool.set_count,
+                "drivesPerSet": pool.stripe_width,
+                "parity": pool.parity,
+                "totalDrives": pool.total_drives,
+            }
+            for pool in combined
+        ],
+    }
+
+
+def verify_multi_pool_placement(
+    cluster,
+    node: int,
+    pools: Sequence[tuple[int, PoolSpec]],
+    target_pools: Sequence[int],
+    *,
+    limit: int = PLACEMENT_PROBE_LIMIT,
+    label: str = "multi-pool-placement",
+) -> dict[str, object]:
+    """Bug #16 helper: verify writes land on every target pool index (e.g. pools 1 and 2
+    in a heterogeneous 3-pool expansion) and clean up every probe object."""
+    required_targets = sorted(set(target_pools))
+    require(len(required_targets) >= 1, f"{label}: target_pools must not be empty")
+    roots = cluster.disk_roots(pools)
+    formats = capture_pools(roots)
+    observations: list[dict[str, object]] = []
+    observed_pools: set[int] = set()
+    with cluster.s3(node) as client:
+        try:
+            for number in range(limit):
+                key = f"placement-multi/{number:03d}"
+                payload = hashlib.shake_128(key.encode()).digest(4096)
+                client.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                observations.append({"key": key, "poolIndex": None, "setIndex": None})
+                located = capture_object(roots, BUCKET, key, formats=formats)
+                pool_index = located["poolIndex"]
+                observations[-1]["poolIndex"] = pool_index
+                observations[-1]["setIndex"] = located.get("setIndex")
+                observed_pools.add(pool_index)
+                if all(target in observed_pools for target in required_targets):
+                    break
+        finally:
+            for row in observations:
+                client.delete_object(Bucket=BUCKET, Key=row["key"])
+    missing = [target for target in required_targets if target not in observed_pools]
+    evidence = {
+        "targetPools": required_targets,
+        "observedPools": sorted(observed_pools),
+        "missingPools": missing,
+        "limit": limit,
+        "placedAll": not missing,
+        "attempts": observations,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+    require(not missing, f"{label}: no probed object landed on pool(s) {missing} within {limit} attempts")
+    return evidence
+
+
+def classify_expansion_transition(
+    initial_pools: Sequence[PoolSpec],
+    expanded_pools: Sequence[PoolSpec],
+) -> str:
+    """Classify an expansion transition for Bug #19 scanner & lock-client auditing."""
+    initial_nodes = sum(pool.nodes for pool in initial_pools)
+    expanded_nodes = sum(pool.nodes for pool in expanded_pools)
+    if initial_nodes == 1 and expanded_nodes > 1:
+        return "Local->DistErasure"
+    if initial_nodes > 1 and len(expanded_pools) > len(initial_pools):
+        return "DistErasure->+Pool"
+    return "Local->Local"
+
+
+def audit_no_lock_clients_logs(logs_by_node: Mapping[int, str], *, transition: str) -> dict[str, object]:
+    """Bug #19 log audit: assert zero 'No lock clients available' errors across all nodes."""
+    findings: list[dict[str, object]] = []
+    for node in sorted(logs_by_node):
+        text = logs_by_node[node] or ""
+        for line in text.splitlines():
+            match = NO_LOCK_CLIENTS_RE.search(line)
+            if match is not None:
+                findings.append({
+                    "node": node,
+                    "match": match.group(0),
+                    "line": line.strip()[:300],
+                })
+    return {
+        "transition": transition,
+        "clean": len(findings) == 0,
+        "checkedNodes": sorted(logs_by_node),
+        "findings": findings,
+    }
+
+
+def extract_scanner_progress(snapshot: Mapping[str, object]) -> dict[str, object]:
+    """Extract monotonic scanner cycle, epoch, timestamp, and object count from /datausageinfo."""
+    require(isinstance(snapshot, Mapping), "datausageinfo snapshot must be a JSON object")
+    cycle = snapshot.get("scanner_cycle", snapshot.get("scannerCycle"))
+    epoch = snapshot.get("scanner_epoch", snapshot.get("scannerEpoch"))
+    last_update = snapshot.get("last_update", snapshot.get("lastUpdate"))
+    objects_total = snapshot.get("objects_total_count", snapshot.get("objectsTotalCount"))
+    buckets_usage = snapshot.get("buckets_usage")
+    if objects_total is None and isinstance(buckets_usage, Mapping):
+        counts = [
+            entry.get("objects_count")
+            for entry in buckets_usage.values()
+            if isinstance(entry, Mapping) and isinstance(entry.get("objects_count"), int)
+        ]
+        objects_total = sum(counts) if counts else None
+    return {
+        "scanner_cycle": cycle if isinstance(cycle, int) and not isinstance(cycle, bool) else None,
+        "scanner_epoch": epoch if isinstance(epoch, int) and not isinstance(epoch, bool) else None,
+        "last_update": last_update if isinstance(last_update, str) else None,
+        "objects_total_count": objects_total if isinstance(objects_total, int) and not isinstance(objects_total, bool) else None,
+    }
+
+
+def verify_post_hot_reload_scanner_and_locks(
+    cluster,
+    nodes: Sequence[int],
+    *,
+    baseline_snapshot: Mapping[str, object] | None = None,
+    transition: str = "DistErasure->+Pool",
+    label: str = "post-hot-reload-scanner",
+    timeout: float = 60.0,
+    poll_interval: float = 0.5,
+    logs_provider: Callable[[Sequence[int]], Mapping[int, str]] | None = None,
+) -> dict[str, object]:
+    """Bug #19 regression gate: verify post-hot-reload scanner progression via /datausageinfo
+    and zero 'No lock clients available' log errors across Local->DistErasure and DistErasure->+Pool."""
+    node_list = tuple(nodes)
+    require(len(node_list) >= 1, f"{label}: nodes must not be empty")
+    coordinator = node_list[0]
+    baseline_raw = (
+        dict(baseline_snapshot)
+        if baseline_snapshot is not None
+        else cluster.admin_ok(coordinator, "GET", "/datausageinfo")
+    )
+    baseline = extract_scanner_progress(baseline_raw)
+    latest = baseline
+
+    def scanner_advanced() -> bool:
+        nonlocal latest
+        snapshot = cluster.admin_ok(coordinator, "GET", "/datausageinfo")
+        current = extract_scanner_progress(snapshot)
+        latest = current
+        base_epoch, cur_epoch = baseline["scanner_epoch"], current["scanner_epoch"]
+        if base_epoch is not None and cur_epoch is not None and cur_epoch < base_epoch:
+            raise AssertionError(
+                f"{label} ({transition}): scanner_epoch regressed from {base_epoch} to {cur_epoch}"
+            )
+        base_cycle, cur_cycle = baseline["scanner_cycle"], current["scanner_cycle"]
+        if base_cycle is not None and cur_cycle is not None:
+            if cur_cycle < base_cycle:
+                raise AssertionError(
+                    f"{label} ({transition}): scanner_cycle regressed from {base_cycle} to {cur_cycle}"
+                )
+            return cur_cycle > base_cycle
+        if base_cycle is None and cur_cycle is not None and cur_cycle > 0:
+            return True
+        if current["last_update"] and current["last_update"] != baseline["last_update"]:
+            return True
+        return False
+
+    wait_for(
+        f"{label} ({transition}) scanner progression",
+        scanner_advanced,
+        timeout=timeout,
+        poll_interval=poll_interval,
+    )
+    logs = logs_provider(node_list) if logs_provider is not None else cluster.node_logs(node_list)
+    log_audit = audit_no_lock_clients_logs(logs, transition=transition)
+    evidence = {
+        "transition": transition,
+        "nodes": list(node_list),
+        "baseline": baseline,
+        "after": latest,
+        "logAudit": log_audit,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+    require(
+        log_audit["clean"],
+        f"{label} ({transition}): found 'No lock clients available' in node logs (Bug #19): "
+        f"{log_audit['findings']}",
+    )
+    return evidence
+
+
+def _recv_exact(sock: socket.socket, buf: bytearray, count: int) -> bytes:
+    while len(buf) < count:
+        chunk = sock.recv(max(4096, count - len(buf)))
+        if not chunk:
+            raise EOFError(f"Socket closed with {len(buf)}/{count} body bytes received")
+        buf.extend(chunk)
+    out = bytes(buf[:count])
+    del buf[:count]
+    return out
+
+
+def _read_http11_final_response(
+    sock: socket.socket,
+    buf: bytearray | None = None,
+) -> tuple[int, dict[str, str], bytes, list[int]]:
+    """Read an HTTP/1.1 response from a raw TCP socket, consuming any 1xx interim responses."""
+    if buf is None:
+        buf = bytearray()
+    interim_statuses: list[int] = []
+    while True:
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("Socket closed before HTTP/1.1 response headers completed")
+            buf.extend(chunk)
+        header_end = buf.index(b"\r\n\r\n")
+        raw_head = bytes(buf[:header_end]).decode("latin-1")
+        del buf[: header_end + 4]
+        lines = raw_head.split("\r\n")
+        status_parts = lines[0].split(" ", 2)
+        require(len(status_parts) >= 2 and status_parts[0].startswith("HTTP/1."), f"Malformed HTTP/1.1 status line: {lines[0]!r}")
+        status_code = int(status_parts[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, _, value = line.partition(":")
+                key = name.strip().lower()
+                headers[key] = f"{headers[key]}, {value.strip()}" if key in headers else value.strip()
+        if 100 <= status_code < 200:
+            interim_statuses.append(status_code)
+            continue
+        body = b""
+        if "content-length" in headers:
+            length = int(headers["content-length"])
+            if length > 0:
+                body = _recv_exact(sock, buf, length)
+        elif headers.get("transfer-encoding", "").lower() == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                while b"\r\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise EOFError("Socket closed during chunked HTTP/1.1 body")
+                    buf.extend(chunk)
+                line_end = buf.index(b"\r\n")
+                size_hex = bytes(buf[:line_end]).decode("ascii").split(";", 1)[0].strip()
+                del buf[: line_end + 2]
+                size = int(size_hex, 16)
+                if size == 0:
+                    _recv_exact(sock, buf, 2)
+                    break
+                chunks.append(_recv_exact(sock, buf, size))
+                _recv_exact(sock, buf, 2)
+            body = b"".join(chunks)
+        return status_code, headers, body, interim_statuses
+
+
+def _signed_http11_request_bytes(
+    method: str,
+    endpoint: str,
+    path: str,
+    credentials: Credentials,
+    body: bytes = b"",
+    *,
+    extra_headers: Mapping[str, str] | None = None,
+) -> bytes:
+    url = endpoint.rstrip("/") + path
+    headers = {
+        "Content-Length": str(len(body)),
+        "x-amz-content-sha256": hashlib.sha256(body).hexdigest(),
+    }
+    request = AWSRequest(method=method, url=url, data=body, headers=headers)
+    S3SigV4Auth(credentials, "s3", "us-east-1").add_auth(request)
+    parsed = urllib.parse.urlsplit(url)
+    wire_headers = dict(request.headers)
+    wire_headers.setdefault("Host", parsed.netloc)
+    wire_headers["Content-Length"] = str(len(body))
+    if extra_headers:
+        wire_headers.update(extra_headers)
+    head_lines = [f"{method} {parsed.path} HTTP/1.1"]
+    head_lines.extend(f"{key}: {value}" for key, value in wire_headers.items())
+    return ("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1") + body
+
+
+def probe_http11_zero_byte_expect_continue(
+    endpoint: str,
+    credentials: Credentials,
+    bucket: str,
+    *,
+    empty_key: str = "regression/expect-100-zero.bin",
+    followup_key: str = "regression/expect-100-nonempty.bin",
+    followup_payload: bytes = b"non-empty follow-up payload after 0-byte expect-100-continue",
+    timeout: float = 5.0,
+) -> dict[str, object]:
+    """Bug #20 wire-level HTTP/1.1 regression probe:
+    1. Send a 0-byte PutObject (Content-Length: 0) with Expect: 100-continue and Connection: keep-alive.
+    2. Assert HTTP 200 AND Connection: close so keep-alive sockets cannot be poisoned.
+    3. Immediately follow with a non-empty PutObject + GetObject SHA-256 verification and cleanup.
+    """
+    parsed = urllib.parse.urlsplit(endpoint)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    empty_path = f"/{bucket}/{empty_key}"
+    followup_path = f"/{bucket}/{followup_key}"
+    expected_sha256 = hashlib.sha256(followup_payload).hexdigest()
+
+    # Step 1: raw HTTP/1.1 0-byte PUT with Expect: 100-continue.
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        raw_req = _signed_http11_request_bytes(
+            "PUT", endpoint, empty_path, credentials, b"",
+            extra_headers={"Expect": "100-continue", "Connection": "keep-alive"},
+        )
+        sock.sendall(raw_req)
+        zero_status, zero_headers, _, zero_interim = _read_http11_final_response(sock)
+
+    require(
+        zero_status == 200,
+        f"Bug #20: 0-byte Expect: 100-continue PUT returned HTTP {zero_status} (expected 200)",
+    )
+    connection_header = zero_headers.get("connection", "")
+    connection_tokens = {token.strip().lower() for token in connection_header.split(",") if token.strip()}
+    require(
+        "close" in connection_tokens,
+        f"Bug #20: 0-byte PUT with Expect: 100-continue omitted 'Connection: close' "
+        f"(got Connection={connection_header!r}), risking HTTP/1.1 keep-alive poisoning",
+    )
+
+    # Step 2: immediate follow-up non-empty PUT + GET + DELETE over HTTP/1.1 keep-alive.
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        buf = bytearray()
+        try:
+            sock.sendall(_signed_http11_request_bytes(
+                "PUT", endpoint, followup_path, credentials, followup_payload,
+                extra_headers={"Connection": "keep-alive"},
+            ))
+            followup_status, _, _, _ = _read_http11_final_response(sock, buf)
+            require(
+                followup_status == 200,
+                f"Bug #20: follow-up non-empty PUT returned HTTP {followup_status} (expected 200)",
+            )
+            sock.sendall(_signed_http11_request_bytes(
+                "GET", endpoint, followup_path, credentials, b"",
+                extra_headers={"Connection": "keep-alive"},
+            ))
+            get_status, _, get_body, _ = _read_http11_final_response(sock, buf)
+            require(get_status == 200, f"Bug #20: follow-up GET returned HTTP {get_status}")
+            require(
+                hashlib.sha256(get_body).hexdigest() == expected_sha256,
+                "Bug #20: follow-up non-empty object SHA-256 mismatch",
+            )
+        finally:
+            for cleanup_path in (empty_path, followup_path):
+                try:
+                    with socket.create_connection((host, port), timeout=timeout) as cleanup_sock:
+                        cleanup_sock.settimeout(timeout)
+                        cleanup_sock.sendall(_signed_http11_request_bytes(
+                            "DELETE", endpoint, cleanup_path, credentials, b"",
+                            extra_headers={"Connection": "close"},
+                        ))
+                        _read_http11_final_response(cleanup_sock)
+                except OSError:
+                    pass
+
+    return {
+        "zeroByteStatus": zero_status,
+        "zeroByteConnection": connection_header,
+        "zeroByteInterimStatuses": zero_interim,
+        "followupStatus": followup_status,
+        "followupSha256": expected_sha256,
+    }
+
+
+def probe_boto3_zero_byte_expect_continue_keepalive(
+    endpoint: str,
+    credentials: Credentials,
+    bucket: str,
+    *,
+    empty_key: str = "regression/expect-100-boto3-zero.bin",
+    followup_key: str = "regression/expect-100-boto3-nonempty.bin",
+    followup_payload: bytes = b"boto3 non-empty follow-up payload after 0-byte expect-100-continue",
+    timeout: float = 5.0,
+) -> dict[str, object]:
+    """Bug #20 shared HTTP/1.1 keep-alive boto3 client probe (max_pool_connections=1).
+
+    Forces Expect: 100-continue on a 0-byte PutObject (Content-Length: 0) and
+    immediately issues a non-empty PutObject on the same pooled HTTP/1.1 client,
+    failing cleanly on keep-alive poisoning or ReadTimeoutError.
+    """
+    expected_sha256 = hashlib.sha256(followup_payload).hexdigest()
+    client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name="us-east-1",
+        aws_access_key_id=credentials.access_key,
+        aws_secret_access_key=credentials.secret_key,
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            retries={"total_max_attempts": 1},
+            max_pool_connections=1,
+            connect_timeout=timeout,
+            read_timeout=timeout,
+            proxies={},
+        ),
+    )
+
+    def inject_expect_header(request, **_kwargs):
+        content_length = request.headers.get("Content-Length")
+        if content_length is not None:
+            is_zero = str(content_length).strip() == "0"
+        elif request.body is None:
+            is_zero = True
+        elif isinstance(request.body, (bytes, bytearray)):
+            is_zero = len(request.body) == 0
+        elif hasattr(request.body, "getbuffer"):
+            is_zero = request.body.getbuffer().nbytes == 0
+        else:
+            is_zero = False
+        if is_zero:
+            request.headers["Expect"] = "100-continue"
+
+    client.meta.events.register("before-send.s3.PutObject", inject_expect_header)
+    try:
+        with closing(client) as s3:
+            try:
+                zero_reply = s3.put_object(Bucket=bucket, Key=empty_key, Body=b"")
+                followup_reply = s3.put_object(Bucket=bucket, Key=followup_key, Body=followup_payload)
+                empty_body = s3.get_object(Bucket=bucket, Key=empty_key)["Body"]
+                try:
+                    require(empty_body.read() == b"", "Bug #20: 0-byte object did not read back empty")
+                finally:
+                    empty_body.close()
+                nonempty_body = s3.get_object(Bucket=bucket, Key=followup_key)["Body"]
+                try:
+                    require(
+                        hashlib.sha256(nonempty_body.read()).hexdigest() == expected_sha256,
+                        "Bug #20: boto3 follow-up non-empty object SHA-256 mismatch",
+                    )
+                finally:
+                    nonempty_body.close()
+            except (ReadTimeoutError, EndpointConnectionError, http.client.HTTPException, OSError) as error:
+                raise AssertionError(
+                    f"Bug #20: HTTP/1.1 keep-alive poisoning or read timeout after 0-byte "
+                    f"Expect: 100-continue PutObject: {error}"
+                ) from error
+            finally:
+                for key in (empty_key, followup_key):
+                    try:
+                        s3.delete_object(Bucket=bucket, Key=key)
+                    except Exception:
+                        pass
+    finally:
+        client.meta.events.unregister("before-send.s3.PutObject", inject_expect_header)
+
+    zero_meta = zero_reply.get("ResponseMetadata", {})
+    followup_meta = followup_reply.get("ResponseMetadata", {})
+    zero_conn = zero_meta.get("HTTPHeaders", {}).get("connection", "")
+    return {
+        "zeroByteHttpStatus": zero_meta.get("HTTPStatusCode"),
+        "zeroByteConnection": zero_conn,
+        "followupHttpStatus": followup_meta.get("HTTPStatusCode"),
+        "followupSha256": expected_sha256,
+    }
+
+
+def verify_zero_byte_expect_continue_keepalive(
+    cluster,
+    node: int,
+    *,
+    bucket: str = BUCKET,
+    prefix: str = "regression/expect-100",
+    timeout: float = 5.0,
+    label: str = "http11-expect-100-continue",
+) -> dict[str, object]:
+    """Bug #20 gate check combining wire-level Connection: close verification and shared
+    boto3 HTTP/1.1 keep-alive client verification."""
+    endpoint = cluster.endpoint(node)
+    wire = probe_http11_zero_byte_expect_continue(
+        endpoint,
+        cluster.credentials,
+        bucket,
+        empty_key=f"{prefix}/wire-zero.bin",
+        followup_key=f"{prefix}/wire-nonempty.bin",
+        timeout=timeout,
+    )
+    boto_result = probe_boto3_zero_byte_expect_continue_keepalive(
+        endpoint,
+        cluster.credentials,
+        bucket,
+        empty_key=f"{prefix}/boto3-zero.bin",
+        followup_key=f"{prefix}/boto3-nonempty.bin",
+        timeout=timeout,
+    )
+    evidence = {
+        "node": node,
+        "bucket": bucket,
+        "wire": wire,
+        "boto3": boto_result,
+    }
+    write_json(cluster.evidence / f"{label}.json", evidence)
+    return evidence
+
+
 def _invalid_mixed_width_candidate(source_volumes: str, stripe_width: int) -> str:
     mismatched_drives = 2 if stripe_width != 2 else 4
     # Use an RFC 5737 literal IPv4 so config/check hits stripe-width validation immediately without NXDOMAIN DNS retries.
@@ -1943,7 +2767,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     verify_objects(cluster, survivor_nodes, corpus)
     verify_history(cluster, survivor_nodes, history, "retired")
     retired_disk, _ = collect_disk_evidence(cluster, survivor_allocs, corpus, "retired", inspector)
-    for idx, (retired_pool, orig_pool) in enumerate(zip(retired_disk, expanded_disk[1:], strict=True)):
+    for idx, (retired_pool, orig_pool) in enumerate(_zip_strict(retired_disk, expanded_disk[1:])):
         require(retired_pool == (orig_pool | {"poolIndex": idx}), "Retirement rewrote a surviving pool format")
     require(all(not cluster.state(node)["Running"] for node in pool0_nodes), "Removed pool 0 services are still running")
 

@@ -14,6 +14,9 @@ from unittest.mock import Mock, patch
 from botocore.exceptions import ClientError
 
 from scripts.validation_pool import expansion_gate as gate
+from test_validation_pool_expansion_regressions import (  # noqa: F401
+    PoolExpansionRSIRegressionTests,
+)
 
 
 def _client_error(status_code: int, code: str = "NotFound") -> ClientError:
@@ -1086,6 +1089,107 @@ class ExpansionGateTests(unittest.TestCase):
             self.assertFalse(result["pass"])
             self.assertIn("does not match", result["error"])
             self.assertEqual(result["parityPolicyCommit"], gate.admission_policy_commit)
+
+    def test_live_io_tolerates_cutover_write_fence_503_and_rejects_other_client_errors(self):
+        payload = b"live-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class Body:
+            def read(self):
+                return payload
+
+            def close(self):
+                return None
+
+        put_calls = 0
+
+        class FencedClient:
+            def get_object(self, **_kwargs):
+                return {"Body": Body()}
+
+            def put_object(self, **_kwargs):
+                nonlocal put_calls
+                put_calls += 1
+                if put_calls in (2, 3):
+                    raise ClientError(
+                        {
+                            "Error": {
+                                "Code": "ServiceUnavailable",
+                                "Message": "pool topology cutover: write traffic is fenced",
+                            },
+                            "ResponseMetadata": {"HTTPStatusCode": 503},
+                        },
+                        "PutObject",
+                    )
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.s3.return_value = type("Session", (), {
+                "__enter__": lambda _s: FencedClient(), "__exit__": lambda _s, *_a: False,
+            })()
+            with gate.live_io(cluster, (1,), "before/00", digest, label="fenced") as window:
+                window["begin"] = time.monotonic()
+                time.sleep(0.15)
+                window["end"] = time.monotonic()
+            traffic = json.loads((Path(directory) / "fenced.json").read_text())
+            self.assertGreaterEqual(len(traffic["fencedWrites"]["1"]), 1)
+
+        broken_calls = 0
+
+        class BrokenClient:
+            def get_object(self, **_kwargs):
+                return {"Body": Body()}
+
+            def put_object(self, **_kwargs):
+                nonlocal broken_calls
+                broken_calls += 1
+                if broken_calls >= 2:
+                    raise ClientError(
+                        {"Error": {"Code": "InternalError", "Message": "unexpected"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+                        "PutObject",
+                    )
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.s3.return_value = type("Session", (), {
+                "__enter__": lambda _s: BrokenClient(), "__exit__": lambda _s, *_a: False,
+            })()
+            with self.assertRaises(ClientError):
+                with gate.live_io(cluster, (1,), "before/00", digest, label="broken") as window:
+                    window["begin"] = time.monotonic()
+                    time.sleep(0.05)
+                    window["end"] = time.monotonic()
+
+    def test_fixture_start_new_raises_nofile_ulimit_and_put_fixtures_exceeds_w16_inline_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "ca.pem"
+            bundle.touch()
+            fixture = gate.Fixture(root, root / "rustfs", "image", root, (1,), False)
+            with patch("ssl.get_default_verify_paths", return_value=Mock(cafile=str(bundle))), \
+                 patch.object(gate, "run") as invoke:
+                fixture.start_new((1,))
+            args = invoke.call_args.args
+            ulimit_idx = args.index("--ulimit")
+            self.assertEqual(args[ulimit_idx + 1], "nofile=65536:65536")
+
+        recorded_sizes = []
+
+        class SizeClient:
+            def put_object(self, Bucket, Key, Body):
+                recorded_sizes.append(len(Body))
+                return {}
+
+        cluster = Mock()
+        cluster.s3.return_value = type("Session", (), {
+            "__enter__": lambda _s: SizeClient(), "__exit__": lambda _s, *_a: False,
+        })()
+        gate.put_fixtures(cluster, 1, "before", 2)
+        self.assertEqual(len(recorded_sizes), 2)
+        # Must exceed DEFAULT_INLINE_BLOCK (128 KiB) * 16 = 2 MiB for W=16 external shards.
+        self.assertTrue(all(size > 2 * 1024 * 1024 for size in recorded_sizes))
 
 
 if __name__ == "__main__":

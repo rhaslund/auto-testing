@@ -16,6 +16,20 @@ FORBIDDEN_DECOMMISSION_SELECTORS = (
     "#target-volumes-decommission",
 )
 FAILURE_ALERT_SELECTOR = 'main [role="alert"]:visible, main [data-slot="alert"]:visible, main .alert-error:visible, main .text-destructive:visible'
+CONSOLE_PREFLIGHT_RETRYABLE = re.compile(
+    r"format(?:\.json)?.*(?:init|initializing|missing|not\s+(?:found|ready|initialized)|pending|in\s+progress)|"
+    r"(?:standby|candidate|joining).*(?:init|initializing|starting|not\s+ready|format|warming|booting)|"
+    r"unformatted|disk\s+(?:not\s+ready|initializing)|"
+    r"connection\s+refused|temporarily\s+unavailable|service\s+unavailable|retryable|"
+    r"peer.*(?:not\s+ready|unreachable|connecting|starting)",
+    re.IGNORECASE,
+)
+CONSOLE_PREFLIGHT_FATAL = re.compile(
+    r"(?:stripe|erasure|set).{0,60}(?:width|drives?.per.set).{0,60}(?:mismatch|incompatible|differ)|"
+    r"(?:parity|storage.class|\bEC[:= ]+\d).{0,80}(?:mismatch|differ|incompatible|conflict)|"
+    r"read.only|EROFS|deployment.?id.{0,60}(?:mismatch|differ)",
+    re.IGNORECASE,
+)
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -197,6 +211,49 @@ def _check_rebalance_page(
     }
 
 
+def _preflight_text(payload: dict) -> str:
+    parts = [payload[k] for k in ("message", "Message", "error") if isinstance(payload.get(k), str)]
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        parts.extend(item for item in errors if isinstance(item, str))
+    return "\n".join(parts)
+
+
+def _wait_for_console_preflight(
+    page,
+    candidate: dict,
+    *,
+    deadline_seconds: float = 45.0,
+    poll_interval: float = 1.0,
+) -> dict:
+    """Retry transient standby mid-format-init preflight responses (Bug #17) and fail fast on fatal rejections."""
+    deadline = time.monotonic() + deadline_seconds
+    while True:
+        status, preflight = _submit_response(
+            page,
+            "preflight",
+            _button(page, "Run Preflight Check").click,
+            sent=candidate,
+            require_ok=False,
+        )
+        if status == 200 and preflight.get("readyForHotReload") is True:
+            return preflight
+        text = _preflight_text(preflight)
+        if CONSOLE_PREFLIGHT_FATAL.search(text):
+            raise RuntimeError(f"Console preflight rejected candidate fatally (HTTP {status}): {preflight}")
+        is_retryable = (
+            status == 503
+            or preflight.get("retryable") is True
+            or (status in (200, 409, 412, 503) and bool(CONSOLE_PREFLIGHT_RETRYABLE.search(text)))
+            or status == 200
+        )
+        if not is_retryable:
+            raise RuntimeError(f"Console preflight failed with HTTP {status}: {preflight}")
+        if time.monotonic() >= deadline:
+            raise ValueError(f"Console candidate did not pass live preflight: HTTP {status}: {preflight}")
+        time.sleep(poll_interval)
+
+
 def apply_via_console(
     url: str,
     access_key: str,
@@ -260,14 +317,7 @@ def apply_via_console(
             config = _submit(page, "config/check", _button(page, "Check Configuration").click, sent=candidate)
             if config.get("valid") is not True or config.get("canExitMaintenance") is not True:
                 raise ValueError("Console candidate did not pass the configuration check")
-            deadline = time.monotonic() + 45
-            while True:
-                preflight = _submit(page, "preflight", _button(page, "Run Preflight Check").click, sent=candidate)
-                if preflight.get("readyForHotReload") is True:
-                    break
-                if time.monotonic() >= deadline:
-                    raise ValueError("Console candidate did not pass live preflight")
-                time.sleep(1)
+            _wait_for_console_preflight(page, candidate)
             _button(page, "Exit Maintenance & Hot-Reload").click()
             cutover_started = time.monotonic()
             result = _submit(
