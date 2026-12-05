@@ -135,6 +135,20 @@ The S3 script tests run the same live case when `RUSTFS_BIN` points to a candida
 
 Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
 
+## Site replication warp dual-write network partition
+
+Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:
+
+```bash
+python3 scripts/site_replication_warp_partition.py \
+  --site1-endpoint http://10.128.16.1:9000 \
+  --site2-endpoint http://10.128.16.2:9000 \
+  --site1-ssh rdma1 --site2-ssh rdma2 \
+  --configure-site-replication \
+  --partition-cmd "ssh rdma2 'iptables -I INPUT -s 10.128.16.1 -j DROP && iptables -I OUTPUT -d 10.128.16.1 -j DROP'" \
+  --restore-cmd "ssh rdma2 'iptables -D INPUT -s 10.128.16.1 -j DROP && iptables -D OUTPUT -d 10.128.16.1 -j DROP'"
+```
+
 ## LIST admission during a slow GET
 
 Case `s3.listing-budget.slow-get` runs a candidate image on a disposable single-drive Docker server. During a rate-limited GET, it checks that the primary GET slot is full, ListObjectsV2 returns the seeded key, and the cluster snapshot reports capacity in the independent LIST budget. It runs over HTTP/1.1 and HTTP/2 and checks that the GET slot reopens after disconnect.
