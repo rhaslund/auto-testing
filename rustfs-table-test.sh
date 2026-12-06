@@ -450,18 +450,58 @@ test_tbl105() {
   REST_OUT="$(signed_rest POST "${tbl_path}" '{"name":"cas","schema":{"type":"struct","fields":[{"id":1,"name":"id","required":true,"type":"long"}]}}')"
   [ "$(rest_code)" = "200" ] || { echo "table create failed: $(rest_body)"; return 1; }
   echo "tbl105: table created, parsing metadata"
-  local initial_location committed_location payload conflict
+  local initial_location committed_location base_payload payload writer winner conflict idx pid
+  local -a writers=(a b) payloads=() pids=()
   initial_location="$(rest_body | jq -er '.["metadata-location"] | strings | select(length > 0)')" || return 1
-  payload="$(rest_body | jq -ce --arg ns "${ns2}" '
+  base_payload="$(rest_body | jq -ce --arg ns "${ns2}" --arg loc "${initial_location}" '
     (.metadata["table-uuid"] | strings | select(length > 0)) as $uuid |
     (.["version-token"] // .config["version-token"]) as $token |
-    {identifier: {namespace: [$ns], name: "cas"}, requirements: [{type: "assert-table-uuid", uuid: $uuid}], updates: []}
+    {identifier: {namespace: [$ns], name: "cas"}, requirements: [{type: "assert-table-uuid", uuid: $uuid}],
+     "expected-metadata-location": $loc}
     + (if $token then {"expected-version-token": $token} else {} end)
   ')" || return 1
-  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${payload}")"
-  [ "$(rest_code)" = 200 ] || { echo "valid commit returned $(rest_code): $(rest_body)"; return 1; }
-  committed_location="$(rest_body | jq -er '.["metadata-location"] | strings | select(length > 0)')" || return 1
-  [ "${committed_location}" != "${initial_location}" ] || { echo "commit did not advance the metadata location"; return 1; }
+  for writer in "${writers[@]}"; do
+    payload="$(jq -ce --arg writer "${writer}" '
+      .updates = [{action: "set-properties", updates: {"rustfs-test-writer": $writer}}]
+    ' <<<"${base_payload}")" || return 1
+    payloads+=("${payload}")
+  done
+
+  # Both writers commit against the same initial table state.
+  for idx in "${!writers[@]}"; do
+    signed_rest POST "${tbl_path}/cas" "${payloads[idx]}" > "${TEST_TMP}/tbl105-${writers[idx]}.response" &
+    pids+=("$!")
+  done
+  local request_failed=0 successes=0
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || request_failed=1
+  done
+  [ "${request_failed}" -eq 0 ] || { echo "a commit request failed to run"; return 1; }
+
+  for writer in "${writers[@]}"; do
+    REST_OUT="$(cat "${TEST_TMP}/tbl105-${writer}.response")" || return 1
+    case "$(rest_code)" in
+      200)
+        committed_location="$(rest_body | jq -er --arg writer "${writer}" '
+          select(.metadata.properties["rustfs-test-writer"] == $writer)
+          | .["metadata-location"] | strings | select(length > 0)
+        ')" || { echo "writer ${writer} did not return its property and metadata location"; return 1; }
+        [ "${committed_location}" != "${initial_location}" ] || { echo "commit did not advance the metadata location"; return 1; }
+        winner="${writer}"
+        successes=$((successes + 1))
+        ;;
+      409)
+        rest_body | jq -e '.error.type == "CommitFailedException"' >/dev/null \
+          || { echo "writer ${writer} did not return CommitFailedException"; return 1; }
+        ;;
+      *)
+        echo "writer ${writer} returned unexpected HTTP $(rest_code): $(rest_body)"
+        return 1
+        ;;
+    esac
+  done
+  [ "${successes}" -eq 1 ] || { echo "expected one successful commit, observed ${successes}"; return 1; }
+  echo "tbl105: writer ${winner} committed and the other writer received CommitFailedException"
 
   # Both files exist. Only the incorrect token should prevent restoring the previous metadata.
   conflict="$(jq -nc --arg ns "${ns2}" --arg current "${committed_location}" --arg previous "${initial_location}" '{
@@ -472,7 +512,9 @@ test_tbl105() {
   [ "$(rest_code)" = 409 ] && rest_body | jq -e '.error.type == "CommitFailedException"' >/dev/null \
     || { echo "wrong token returned $(rest_code): $(rest_body)"; return 1; }
   REST_OUT="$(signed_rest GET "${tbl_path}/cas")"
-  [ "$(rest_code)" = 200 ] && rest_body | jq -e --arg loc "${committed_location}" '.["metadata-location"] == $loc' >/dev/null \
+  [ "$(rest_code)" = 200 ] && rest_body | jq -e --arg loc "${committed_location}" --arg writer "${winner}" '
+    .["metadata-location"] == $loc and .metadata.properties["rustfs-test-writer"] == $writer
+  ' >/dev/null \
     || { echo "rejected commit changed the table or prevented it from being reloaded"; return 1; }
   REST_OUT="$(signed_rest DELETE "${tbl_path}/cas")"; REST_OUT="$(signed_rest DELETE "${ns_path}/${ns2}")"
   return 0
