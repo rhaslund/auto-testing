@@ -2627,12 +2627,22 @@ test_s3c705() {
     cmp -s "${TEST_TMP}/s3c705-v1" "${TEST_TMP}/s3c705-got-v1" \
       || { echo "${phase}: GetObject v1 payload mismatch"; return 1; }
 
+    aws_run s3api head-object --bucket "${bucket}" --key f --version-id "${v1}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 2' >/dev/null \
+      || { echo "${phase}: HeadObject v1 TagCount != 2: ${AWS_OUT}"; return 1; }
+
     aws_run s3api get-object --bucket "${bucket}" --key f --version-id "${v2}" "${TEST_TMP}/s3c705-got-v2"
     assert_aws_ok || return 1
     printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
       || { echo "${phase}: GetObject v2 TagCount != 1: ${AWS_OUT}"; return 1; }
     cmp -s "${TEST_TMP}/s3c705-v2" "${TEST_TMP}/s3c705-got-v2" \
       || { echo "${phase}: GetObject v2 payload mismatch"; return 1; }
+
+    aws_run s3api head-object --bucket "${bucket}" --key f --version-id "${v2}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
+      || { echo "${phase}: HeadObject v2 TagCount != 1: ${AWS_OUT}"; return 1; }
 
     aws_run s3api get-object-tagging --bucket "${bucket}" --key f --version-id "${v1}"
     assert_aws_ok || return 1

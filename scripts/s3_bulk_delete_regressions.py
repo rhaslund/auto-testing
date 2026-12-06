@@ -893,7 +893,7 @@ def run_case(case_id, mode, count, endpoints, directory, workers=32, factory=Non
                                seconds=round(elapsed, 6) if elapsed is not None else None,
                                exceeded_reference_timeout=elapsed > 10 if elapsed is not None else None,
                                http_status=deletion.delete_http_status, entries=deletion.delete_entries)
-        if case_id == "S3C-1311" and observation["logical_outcome"] == "acknowledged" and observation["exceeded_reference_timeout"]:
+        if effective_profile == "client-10s" and observation["logical_outcome"] == "acknowledged" and observation["exceeded_reference_timeout"]:
             failed(RequestFailure("DeleteLatencyExceeded"), phase)
         delete_ok = (observation["logical_outcome"] == "acknowledged"
                      and not (effective_profile == "client-10s" and observation["exceeded_reference_timeout"]))
