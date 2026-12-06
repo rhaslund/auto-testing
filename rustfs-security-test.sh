@@ -1031,6 +1031,184 @@ case_sts_112_utf8_root_secret() {
   sts_root_startup_case secret-8-utf8
 }
 
+# Issue #9730: browser/SDK presigned POST signed with STS AssumeRole credentials
+# carries x-amz-security-token in the multipart form rather than an HTTP header.
+case_sts_113_post_object_form_session_token() {
+  local bucket="sts113-post-bucket" key="a.txt"
+  local tampered_key="tampered-token.txt" missing_key="missing-token.txt"
+  local downloaded="${TEST_TMP}/sts113-downloaded" expected="${TEST_TMP}/sts113-expected"
+  local creds sts_ak sts_sk sts_token sts_exp
+  local bucket_created=0 object_created=0 result=0
+
+  if new_bucket "${bucket}"; then
+    bucket_created=1
+    if creds="$(assume_role)"; then
+      IFS=$'\t' read -r sts_ak sts_sk sts_token sts_exp <<<"${creds}"
+      printf 'hello' > "${expected}" || result=1
+      if [ "${result}" -eq 0 ] && STS113_ENDPOINT="${ENDPOINT}" STS113_REGION="${REGION}" \
+        STS113_BUCKET="${bucket}" STS113_KEY="${key}" \
+        STS113_TAMPERED_KEY="${tampered_key}" STS113_MISSING_KEY="${missing_key}" \
+        STS113_AK="${sts_ak}" STS113_SK="${sts_sk}" STS113_TOKEN="${sts_token}" \
+        python3 - <<'PY'
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+
+def sign_part(key: bytes, value: str) -> bytes:
+    return hmac.new(key, value.encode("utf-8"), hashlib.sha256).digest()
+
+
+def signing_key(secret: str, day: str, region: str) -> bytes:
+    key = ("AWS4" + secret).encode("utf-8")
+    for part in (day, region, "s3", "aws4_request"):
+        key = sign_part(key, part)
+    return key
+
+
+def post_form(endpoint: str, region: str, bucket: str, ak: str, sk: str,
+              fields: list[tuple[str, str]], payload: bytes,
+              extra_headers: dict[str, str] | None = None) -> tuple[int, str]:
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = amz_date[:8]
+    credential = f"{ak}/{day}/{region}/s3/aws4_request"
+    expiration = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    all_fields = [
+        ("bucket", bucket),
+        ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
+        ("x-amz-credential", credential),
+        ("x-amz-date", amz_date),
+        *fields,
+    ]
+    conditions = [{name: value} for name, value in all_fields]
+    conditions.append(["content-length-range", 1, 1024])
+    policy_b64 = base64.b64encode(
+        json.dumps({"expiration": expiration, "conditions": conditions}, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    signature = hmac.new(signing_key(sk, day, region), policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    all_fields.extend([("policy", policy_b64), ("x-amz-signature", signature)])
+
+    boundary = "----RustFSSts113Boundary9730"
+    parts = bytearray()
+    for name, value in all_fields:
+        parts.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8"))
+    parts.extend(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n"
+        f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+    )
+    parts.extend(payload)
+    parts.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(parts))}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(f"{endpoint.rstrip('/')}/{bucket}", data=bytes(parts), headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=15) as resp:
+            return resp.status, ""
+    except urllib.error.HTTPError as err:
+        raw = err.read(65536)
+        code = ""
+        try:
+            code = ET.fromstring(raw).findtext(".//{*}Code", default="")
+        except ET.ParseError:
+            code = ""
+        return err.code, code
+
+
+endpoint = os.environ["STS113_ENDPOINT"]
+region = os.environ["STS113_REGION"]
+bucket = os.environ["STS113_BUCKET"]
+key = os.environ["STS113_KEY"]
+tampered_key = os.environ["STS113_TAMPERED_KEY"]
+missing_key = os.environ["STS113_MISSING_KEY"]
+ak = os.environ["STS113_AK"]
+sk = os.environ["STS113_SK"]
+token = os.environ["STS113_TOKEN"]
+allowed_denial_codes = {"InvalidAccessKeyId", "InvalidToken"}
+
+status, err_code = post_form(
+    endpoint, region, bucket, ak, sk,
+    [("key", key), ("x-amz-security-token", token)],
+    b"hello",
+)
+if status != 204:
+    print(f"STS-113 form-only PostObject expected HTTP 204, got {status} ({err_code or 'no-code'})", file=sys.stderr)
+    sys.exit(1)
+
+tampered = token[:-1] + ("a" if token[-1:] != "a" else "b")
+bad_status, bad_code = post_form(
+    endpoint, region, bucket, ak, sk,
+    [("key", tampered_key), ("x-amz-security-token", tampered)],
+    b"hello",
+    extra_headers={"x-amz-security-token": token},
+)
+if bad_status != 403 or bad_code not in allowed_denial_codes:
+    print(
+        f"STS-113 tampered form token expected HTTP 403 InvalidAccessKeyId/InvalidToken, got {bad_status} ({bad_code or 'no-code'})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+missing_status, missing_code = post_form(
+    endpoint, region, bucket, ak, sk,
+    [("key", missing_key)],
+    b"hello",
+    extra_headers={"x-amz-security-token": token},
+)
+if missing_status != 403 or missing_code not in allowed_denial_codes:
+    print(
+        f"STS-113 missing form token expected HTTP 403 InvalidAccessKeyId/InvalidToken, got {missing_status} ({missing_code or 'no-code'})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+      then
+        object_created=1
+        aws_run s3api get-object --bucket "${bucket}" --key "${key}" "${downloaded}"
+        if ! assert_aws_ok "read PostObject uploaded with STS form session token" || ! cmp -s "${expected}" "${downloaded}"; then
+          echo "STS-113 stored PostObject payload mismatch" >&2
+          result=1
+        fi
+        aws_run s3api head-object --bucket "${bucket}" --key "${tampered_key}"
+        assert_aws_denied "STS-113 tampered form token must not persist object" 404 NotFound NoSuchKey || result=1
+        aws_run s3api head-object --bucket "${bucket}" --key "${missing_key}"
+        assert_aws_denied "STS-113 missing form token must not persist object" 404 NotFound NoSuchKey || result=1
+      else
+        result=1
+      fi
+    else
+      echo "STS-113 AssumeRole failed" >&2
+      result=1
+    fi
+  else
+    result=1
+  fi
+
+  if [ "${bucket_created}" -eq 1 ]; then
+    if [ "${object_created}" -eq 1 ]; then
+      aws_run s3api delete-object --bucket "${bucket}" --key "${key}"
+      assert_aws_ok "cleanup STS-113 uploaded object" || result=1
+    else
+      aws_run s3api delete-object --bucket "${bucket}" --key "${key}" 2>/dev/null || true
+    fi
+    aws_run s3api delete-object --bucket "${bucket}" --key "${tampered_key}" 2>/dev/null || true
+    aws_run s3api delete-object --bucket "${bucket}" --key "${missing_key}" 2>/dev/null || true
+    aws_run s3api delete-bucket --bucket "${bucket}"
+    assert_aws_ok "cleanup STS-113 bucket" || result=1
+  fi
+  return "${result}"
+}
+
 # ==================== OIDC / SSO ====================
 
 case_oidc_102_validate_rejects_bad_config() {
@@ -1240,6 +1418,7 @@ run_security_cases() {
   run_test STS-110 "3-byte access key and 8-byte secret support AssumeRole (#9279)" case_sts_110_minimum_root_credentials
   run_test STS-111 "root with an 8-byte secret supports AssumeRole (#9279)" case_sts_111_eight_byte_root_secret
   run_test STS-112 "root secret minimum counts UTF-8 bytes (#9279)" case_sts_112_utf8_root_secret
+  run_test STS-113 "STS-signed PostObject accepts form x-amz-security-token (#9730)" case_sts_113_post_object_form_session_token
   run_test OIDC-102 "OIDC validate rejects bad provider config" case_oidc_102_validate_rejects_bad_config
   run_test OIDC-108 "STS rejects expired/garbage web identity token" case_oidc_108_reject_garbage_jwt
   if [ "${OIDC_LIVE}" -eq 1 ] && [ "${OIDC_RUN}" -eq 0 ]; then

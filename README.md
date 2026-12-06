@@ -518,6 +518,7 @@ The security suite runs STS-106 through STS-112 for [rustfs/rustfs#9279](https:/
 | STS-110 | Root access key: 3 bytes, secret: 8 bytes | Startup succeeds, usable STS credentials |
 | STS-111 | Access key `root`, secret: 8 bytes | Startup succeeds, usable STS credentials |
 | STS-112 | Root secret: 4 Unicode characters / 8 UTF-8 bytes | Startup succeeds, usable STS credentials |
+| STS-113 | `AssumeRole` credentials used on SigV4 `PostObject` with form-only `x-amz-security-token` (#9730) | Form token returns HTTP 204 and stores bytes; missing/tampered form token returns HTTP 403 even with a valid wire header token |
 
 Startup cases run the installed candidate binary on the topology's first node in separate loopback processes, with fresh temporary volumes and disposable credentials. They leave the topology's system service and credentials unchanged. The helper requires Python 3 and curl with `--aws-sigv4` support on that node. Keep `scripts/sts_root_regression.py` with the suite when copying the runner.
 
