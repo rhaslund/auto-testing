@@ -185,6 +185,22 @@ step7_analyze_results
             self.assertIn("HEAL-STEP 9 rollback-backup residue", step7_residue.stderr)
             self.assertIn("--endpoint-url http://rustfs-node1:9000", aws_log.read_text())
 
+            # 5) step7 HEAL-STEP 9 also searches for and dies on xl.meta.overwrite-aborted residue
+            ssh_log = Path(directory) / "ssh.log"
+            step7_receipt = subprocess.run(
+                ["bash", "-c", base + common + f'''
+admin_api() {{ printf '{{"summary":"finished","progress":{{"objectsFailed":0}},"items":[{{"bucket":"b1"}}]}}'; }}
+node_used_gb() {{ echo 15; }}
+aws() {{ return 0; }}
+ssh() {{ printf '%s\\n' "${{*: -1}}" >> "{ssh_log}"; printf '/data/rustfs1/mnmd/b1/obj/dir/xl.meta.overwrite-aborted\\n'; }}
+step7_analyze_results
+'''],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(step7_receipt.returncode, 0)
+            self.assertIn("xl.meta.overwrite-aborted", step7_receipt.stderr)
+            self.assertIn("-name 'xl.meta.overwrite-aborted'", ssh_log.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

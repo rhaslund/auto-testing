@@ -164,6 +164,55 @@ class DeleteObservationsTests(unittest.TestCase):
         self.assertTrue(first_list.is_set())
         self.assertGreater(result["load_overlap"]["successful_requests"], 0)
 
+    def test_s3c1307_timeout_reconciles_server_inventory_and_keeps_fail_verdict(self):
+        class LateWriteDelete(VersionedS3):
+            pending = None
+            observe_polls = 0
+
+            def delete_objects(self, **kwargs):
+                objects = kwargs["Delete"]["Objects"]
+                is_cleanup = all("VersionId" in obj for obj in objects) and (
+                    self.after_delete or any(obj["Key"] == probe.CONTROL for obj in objects)
+                )
+                if not is_cleanup and self.pending is None and not self.after_delete:
+                    with self.lock:
+                        self.observed_overlap |= self.load_active > 0
+                    self.bulk_entered.set()
+                    self.pending = kwargs
+                    self.after_delete = True
+                    raise ReadTimeoutError(endpoint_url="http://node1.invalid")
+                return super().delete_objects(**kwargs)
+
+            def list_objects_v2(self, **kwargs):
+                with self.lock:
+                    if self.pending is not None:
+                        self.observe_polls += 1
+                        if self.observe_polls >= 3:
+                            pending, self.pending = self.pending, None
+                            super().delete_objects(**pending)
+                    return super().list_objects_v2(**kwargs)
+
+        fake = LateWriteDelete()
+        with patch.object(probe.time, "sleep"), tempfile.TemporaryDirectory() as temporary:
+            result = probe.run_case(
+                "S3C-1307", "on", 4, self.endpoints, Path(temporary) / "timeout-reconcile",
+                workers=2, factory=lambda _: fake, profile="client-10s", observation_budget=5,
+            )
+        self.assertEqual(result["verdict"], "FAIL", result)
+        self.assertEqual(result["primary_verdict"], "FAIL")
+        self.assertEqual(result["error_code"], "ReadTimeoutError")
+        self.assertEqual(result["sub_verdicts"]["delete_latency"], "FAIL")
+        self.assertEqual(result["sub_verdicts"]["overlapping_puts"], "PASS")
+        self.assertEqual(result["sub_verdicts"]["pre_restart_inventory"], "PASS")
+        self.assertEqual(result["sub_verdicts"]["post_restart_inventory"], "NOT_RUN")
+        self.assertEqual(result["sub_verdicts"]["cleanup"], "PASS")
+        reconciliation = result["post_timeout_reconciliation"]
+        self.assertTrue(reconciliation["settled"])
+        self.assertIsNotNone(reconciliation["settled_at"])
+        self.assertGreaterEqual(len(reconciliation["rounds"]), 2)
+        self.assertEqual(result["recovery"], "PASS")
+        self.assertEqual(result["cleanup"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

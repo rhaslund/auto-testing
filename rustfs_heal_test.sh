@@ -1270,14 +1270,15 @@ step7_analyze_results() {
       die "HEAL-STEP 8 MRF intent leak: ${mrf_leak}"
     fi
 
-    # HEAL-STEP 9: inline-object heal rollback backups must not be stranded
-    # (rustfs#8608). A leftover rustfs_inline_rb/xl.meta.bkp under a live
-    # object keeps the durable MRF repair retrying that object with SlowDown
-    # forever; after a completed heal no such residue may remain.
+    # HEAL-STEP 9: inline-object heal rollback backups and overwrite-abort
+    # receipts must not be stranded (rustfs#8608, rustfs#9892). A leftover
+    # rustfs_inline_rb/xl.meta.bkp or xl.meta.overwrite-aborted under a live
+    # object keeps durable MRF repair retrying or strands rollback witnesses;
+    # after a completed heal no such residue may remain.
     local bkp_residue="" node_residue
     for node in "${NODES[@]}"; do
       node_residue="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
-        "find /data/rustfs* -name '.rustfs.sys' -prune -o \\( -name 'xl.meta.bkp' -o -type d -name 'rustfs_inline_rb' \\) -print 2>/dev/null" || true)"
+        "find /data/rustfs* -name '.rustfs.sys' -prune -o \\( -name 'xl.meta.bkp' -o -name 'xl.meta.overwrite-aborted' -o -type d -name 'rustfs_inline_rb' \\) -print 2>/dev/null" || true)"
       if [ -n "${node_residue}" ]; then
         bkp_residue="${bkp_residue}
 ${node}:
