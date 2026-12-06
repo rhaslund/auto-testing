@@ -5581,6 +5581,58 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-215",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteMixedDuplicateAndExplicitVersion executes the existing isolated compatibility procedure for S3C-215.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-215",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-215"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-216",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteDirAndNullVersionBothOrders executes the existing isolated compatibility procedure for S3C-216.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-216",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-216"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.s3c-301",
           "source_status": "procedure-ready",
           "priority": "P1",
@@ -5707,6 +5759,32 @@
             ],
             "case_ids": [
               "S3C-305"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-306",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "A SHA256 multipart upload rejects a missing part checksum and a CRC32 checksum with HTTP 400 InvalidRequest naming x-amz-checksum-sha256.",
+            "A wrong SHA256 returns HTTP 400 BadDigest naming SHA256. ListParts stays empty after the rejections, and a valid retry returns HTTP 200 and echoes the verified checksum."
+          ],
+          "probes": {
+            "sourceCase": "S3C-306",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-306"
             ]
           }
         },
@@ -6175,6 +6253,32 @@
             ],
             "case_ids": [
               "S3C-704"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-705",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "VersionedTagCountAfterRestart executes the existing isolated compatibility procedure for S3C-705.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-705",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-705"
             ]
           }
         },
@@ -7479,6 +7583,110 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-1308",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteCharsetAndDirFallback executes the existing isolated compatibility procedure for S3C-1308.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1308",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1308"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-1309",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteTailWindowContention executes the existing isolated compatibility procedure for S3C-1309.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1309",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1309"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-1310",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteSuspendedNullMarkerUnderV2 executes the existing isolated compatibility procedure for S3C-1310.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1310",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1310"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-1311",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "BulkDeleteExplicitVersionGetP99Isolation executes the existing isolated compatibility procedure for S3C-1311.",
+            "The procedure records its original response, payload, metadata and cleanup assertions and fails on an incomplete result."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1311",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1311"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.s3c-1401",
           "source_status": "procedure-ready",
           "priority": "P1",
@@ -7661,18 +7869,18 @@
           }
         },
         {
-          "id": "s3.compatibility.s3c-1408",
+          "id": "s3.compatibility.s3c-1420",
           "source_status": "procedure-ready",
           "priority": "P1",
           "channels": [
             "s3-api"
           ],
           "assertions": [
-            "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
-            "A delete of notification or logging configuration returns HTTP 501 NotImplemented, the existing configuration and object bytes survive, and an empty configuration clears that subresource."
+            "BucketConfigurationDelete uses a fresh bucket and object to verify configuration-only deletion.",
+            "Notification and logging DELETE return empty HTTP 204 responses on initial and repeated calls and remove the stored configuration. Request payment and acceleration DELETE return 501 NotImplemented and preserve the stored configuration. Supported PUT clears or resets all four configurations, and the fixture object bytes remain unchanged. Ordinary cleanup returns HTTP 204, followed by 404 NoSuchBucket for both supported configuration deletes."
           ],
           "probes": {
-            "sourceCase": "S3C-1408",
+            "sourceCase": "S3C-1420",
             "executionMode": "configured-endpoint",
             "runner": "rustfs-s3-compat-test.sh",
             "topology": "single-1disk"
@@ -7682,7 +7890,7 @@
               "rustfs-s3-compat-test.sh"
             ],
             "case_ids": [
-              "S3C-1408"
+              "S3C-1420"
             ]
           }
         },

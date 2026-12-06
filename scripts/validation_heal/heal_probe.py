@@ -414,7 +414,7 @@ class Probe:
                                     "ContentDisposition", "CacheControl", "Metadata", "StorageClass",
                                     "ServerSideEncryption", "SSEKMSKeyId", "SSECustomerAlgorithm", "SSECustomerKeyMD5",
                                     "ObjectLockMode", "ObjectLockRetainUntilDate",
-                                    "ObjectLockLegalHoldStatus") if key in response},
+                                    "ObjectLockLegalHoldStatus", "TagCount") if key in response},
                                 "tags": sorted(tags["response"].get("TagSet", []), key=lambda item: item["Key"])})
             require(count <= self.binding["maxInventoryObjects"], "inventory object budget exceeded")
         identities = [(entry["key"], entry["versionId"]) for entry in entries]

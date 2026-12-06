@@ -158,6 +158,7 @@ CASES_C2=(C2-1/read C2-1/write C2-2/read C2-2/write C2-3/read C2-3/write)
 CASES_D=(D1/read D1/write D2/read D2/write D3/read D3/write)
 CASES_E=(E1/read E1/write E2/read E2/write E3/read E3/write)
 CASES_F=(F1/rolling-put-readback F1/read F1/write F2/rolling-put-readback F2/ready F2/ready-fresh F2/ready-untouched F2/read F2/write F3/read F3/write)
+CASES_G=(G1/olock-bulk-delete G2/read-after-recovery)
 
 register_expected_cases() {
   local case_id
@@ -180,6 +181,7 @@ register_scenarios() {
       D)  register_expected_cases "${CASES_D[@]}" ;;
       E)  register_expected_cases "${CASES_E[@]}" ;;
       F)  register_expected_cases "${CASES_F[@]}" ;;
+      G)  register_expected_cases "${CASES_G[@]}" ;;
       *)  die "unknown scenario: ${scenario}" ;;
     esac
   done
@@ -272,6 +274,7 @@ trap 'finalize_results "$?"' EXIT
 S3_RC=0
 S3_CODE=""
 S3_DIAGNOSTIC=""
+S3_OUT=""
 S3_OPERATION_SEQ=0
 s3op() {
   local operation="$1" ep="$2" safe_operation out err responses status=()
@@ -281,6 +284,7 @@ s3op() {
   out="${EVIDENCE}/s3-${safe_operation}.stdout"
   err="${EVIDENCE}/s3-${safe_operation}.stderr"
   responses="${EVIDENCE}/s3-${safe_operation}.responses.jsonl"
+  S3_OUT="${out}"
   S3_DIAGNOSTIC=""
   if [ "${DRY_RUN}" -eq 1 ]; then log "DRY-RUN: aws s3api $* @ ${ep}"; S3_RC=0; S3_CODE=""; return 0; fi
   if AWS_EC2_METADATA_DISABLED=true \
@@ -523,6 +527,53 @@ expect_write() { # expect_write <case-id> <endpoint> <ok|fail> <key>
     verdict="UNEXPECTED"
   fi
   record "${verdict}" "${case_id}" "write ${key}: got=${got} ${detail}"
+}
+
+# Verify that DeleteObjects on an Object Lock protected version under degraded
+# read_quorum <= online < write_quorum preserves AccessDenied and never
+# clobbers it to ServiceUnavailable / ErasureWriteQuorum (rustfs#9892).
+expect_degraded_olock_bulk_delete() { # <case-id> <endpoint> <bucket> <key> <version-id>
+  local case_id="$1" ep="$2" bucket="$3" key="$4" version_id="$5"
+  local payload verdict detail deleted_count err_code err_summary
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: ${case_id} expects degraded olock DeleteObjects AccessDenied for ${bucket}/${key}@${version_id} @ ${ep}"
+    return 0
+  fi
+  payload="$(jq -cn --arg k "${key}" --arg v "${version_id}" \
+    '{Objects:[{Key:$k,VersionId:$v}],Quiet:false}')"
+  s3op "${case_id}" "${ep}" delete-objects --bucket "${bucket}" --delete "${payload}"
+  if s3_harness_failed; then
+    record "HARNESS_ERROR" "${case_id}" "olock bulk delete ${bucket}/${key}@${version_id}: aws-cli-rc=${S3_RC} code=${S3_CODE}"
+    return 0
+  fi
+  if [ "${S3_RC}" -ne 0 ]; then
+    detail="top-level aws-cli-rc=${S3_RC} code=${S3_CODE} ${S3_DIAGNOSTIC}"
+    if [ "${S3_CODE}" = "AccessDenied" ]; then
+      verdict="pass"
+    else
+      verdict="UNEXPECTED"
+      detail+=" (expected AccessDenied, not ${S3_CODE})"
+    fi
+    record "${verdict}" "${case_id}" "olock bulk delete ${bucket}/${key}@${version_id}: ${detail}"
+    return 0
+  fi
+  if [ ! -f "${S3_OUT}" ] || ! jq -e 'type == "object"' "${S3_OUT}" >/dev/null 2>&1; then
+    record "HARNESS_ERROR" "${case_id}" "olock bulk delete ${bucket}/${key}@${version_id}: missing or non-JSON DeleteObjects response"
+    return 0
+  fi
+  deleted_count="$(jq -r '(.Deleted // []) | length' "${S3_OUT}")"
+  err_code="$(jq -r --arg k "${key}" --arg v "${version_id}" \
+    '((.Errors // []) | map(select(.Key == $k and .VersionId == $v)) | .[0].Code) // ""' "${S3_OUT}")"
+  err_summary="$(jq -c '{deleted:(.Deleted // [] | length), errors:(.Errors // [])}' "${S3_OUT}")"
+  if [ "${deleted_count}" = "0" ] && [ "${err_code}" = "AccessDenied" ] \
+    && [ "$(jq -r '(.Errors // []) | length' "${S3_OUT}")" = "1" ]; then
+    verdict="pass"
+    detail="preserved per-entry AccessDenied under degraded quorum (${err_summary})"
+  else
+    verdict="UNEXPECTED"
+    detail="Object Lock AccessDenied clobbered or bypassed under degraded quorum (${err_summary})"
+  fi
+  record "${verdict}" "${case_id}" "olock bulk delete ${bucket}/${key}@${version_id}: ${detail}"
 }
 
 seed_baseline() { # seed_baseline <endpoint>
@@ -924,12 +975,46 @@ scenario_e() {
   do_cleanup
 }
 
+# --------------------------------------------------------------- scenario G
+# Object Lock AccessDenied preservation during bulk DeleteObjects under
+# degraded read_quorum <= online < write_quorum (4x1 EC:2: 2 online == readq,
+# < writeq 3) (rustfs#9892).
+scenario_g() {
+  log "=== G: degraded Object Lock bulk DeleteObjects AccessDenied preservation (4x1 EC:2) ==="
+  install_and_start "${VOLUMES_4X1}"
+  local olock_bucket="ft-olock-degraded" olock_key="locked.bin" olock_vid="dry-run-vid"
+  local probe_file="${TMP}/olock-locked.bin"
+  if [ "${DRY_RUN}" -eq 0 ]; then
+    head -c 16384 /dev/urandom > "${probe_file}"
+    OBJECT_SHA256["${olock_key}"]="$(sha256sum "${probe_file}" | awk '{print $1}')"
+    s3op "G-create-olock-bucket" "${EP1}" create-bucket --bucket "${olock_bucket}" --object-lock-enabled-for-bucket
+    [ "${S3_RC}" -eq 0 ] || die "create Object Lock bucket failed: ${S3_CODE}"
+    s3op "G-put-locked" "${EP1}" put-object --bucket "${olock_bucket}" --key "${olock_key}" \
+      --body "${probe_file}" --object-lock-legal-hold-status ON
+    [ "${S3_RC}" -eq 0 ] || die "put locked object failed: ${S3_CODE}"
+    olock_vid="$(jq -er '.VersionId // empty' "${S3_OUT}")" \
+      || die "put locked object returned no VersionId"
+  fi
+
+  stop_node "${NODES[3]}"
+  stop_node "${NODES[2]}"
+  settle                                              # G1: 2 online == readq < writeq (3)
+  capture_health "G1" "${EP1}"
+  expect_degraded_olock_bulk_delete "G1/olock-bulk-delete" "${EP1}" "${olock_bucket}" "${olock_key}" "${olock_vid}"
+
+  start_nodes "${NODES[2]}" "${NODES[3]}"
+  await_write_quorum "G2" "${EP1}"
+  capture_health "G2-recovered" "${EP1}"
+  BASELINE_BUCKET="${olock_bucket}" expect_read "G2/read-after-recovery" "${EP1}" "ok" "${olock_key}"
+  do_cleanup
+}
+
 # ------------------------------------------------------------------- main ---
 usage() {
   cat <<EOF
 Usage: $0 [options]
   --cleanup              stop services, unhide drives, purge data, then exit
-  --scenario A|B|C|C2|D|E|F|M  run one scenario (M = matrix sweep)
+  --scenario A|B|C|C2|D|E|F|G|M  run one scenario (M = matrix sweep)
   --all                  run all scenarios (A, B, C, C2, D, E)
   --package-url URL      .deb to install (required for test runs)
   --results-file FILE    write the machine-readable completeness result
@@ -1117,6 +1202,7 @@ main() {
       D)  scenario_d  ;;
       E)  scenario_e  ;;
       F)  scenario_f  ;;
+      G)  scenario_g  ;;
       M)  run_matrix "${matrix_topo}" ;;
       *)  die "unknown scenario: ${scenario}" ;;
     esac

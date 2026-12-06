@@ -176,6 +176,93 @@ class ReplicationContractTest(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, "failed"):
                         behavior.case_site_resync("site-replication.resync")
 
+    def test_delete_cancel_retry_convergence_verifies_unwedged_in_flight(self) -> None:
+        import io
+        with replication_behavior() as rb:
+            for wedge_v3 in (False, True):
+                with self.subTest(wedge_v3=wedge_v3):
+                    src_store: dict[str, list[tuple[str, bytes, bool]]] = {}
+                    dst_store: dict[str, list[tuple[str, bytes, bool]]] = {}
+                    counter = {"n": 0}
+
+                    class FakeReplicationS3:
+                        def __init__(self, store, mirror=None):
+                            self.store = store
+                            self.mirror = mirror
+
+                        def put_object(self, *, Bucket, Key, Body):
+                            counter["n"] += 1
+                            vid = f"v{counter['n']}"
+                            self.store.setdefault(Key, []).append((vid, Body, False))
+                            if self.mirror is not None:
+                                self.mirror.setdefault(Key, []).append((vid, Body, False))
+                            return {"VersionId": vid}
+
+                        def get_object(self, *, Bucket, Key, VersionId=None):
+                            rows = [r for r in self.store.get(Key, []) if VersionId is None or r[0] == VersionId]
+                            return {"Body": io.BytesIO(rows[-1][1])}
+
+                        def delete_objects(self, *, Bucket, Delete):
+                            deleted = []
+                            for obj in Delete["Objects"]:
+                                key, vid = obj["Key"], obj["VersionId"]
+                                self.store[key] = [r for r in self.store.get(key, []) if r[0] != vid]
+                                if self.mirror is not None:
+                                    self.mirror[key] = [r for r in self.mirror.get(key, []) if r[0] != vid]
+                                deleted.append(dict(obj))
+                            return {"Deleted": deleted, "Errors": []}
+
+                        def delete_object(self, *, Bucket, Key, VersionId=None):
+                            if VersionId is None:
+                                counter["n"] += 1
+                                mid = f"m{counter['n']}"
+                                self.store.setdefault(Key, []).append((mid, b"", True))
+                                if self.mirror is not None:
+                                    self.mirror.setdefault(Key, []).append((mid, b"", True))
+                                return {"DeleteMarker": True, "VersionId": mid}
+                            self.store[Key] = [r for r in self.store.get(Key, []) if r[0] != VersionId]
+                            if self.mirror is not None and not wedge_v3:
+                                self.mirror[Key] = [r for r in self.mirror.get(Key, []) if r[0] != VersionId]
+                            return {"VersionId": VersionId}
+
+                        def list_object_versions(self, *, Bucket, Prefix=""):
+                            versions, markers = [], []
+                            for key, rows in self.store.items():
+                                if key.startswith(Prefix):
+                                    for vid, _, is_marker in rows:
+                                        (markers if is_marker else versions).append({"Key": key, "VersionId": vid})
+                            return {"Versions": versions, "DeleteMarkers": markers, "IsTruncated": False}
+
+                    harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+                    harness.args = types.SimpleNamespace(site_b_stop_hook=None, site_b_start_hook=None)
+                    harness.client_a = FakeReplicationS3(src_store, mirror=dst_store)
+                    harness.client_b = FakeReplicationS3(dst_store)
+                    harness.setup_bucket_replication = mock.Mock(return_value=("src-b", "dst-b", "arn"))
+                    harness.wait_object = mock.Mock()
+                    harness.save_json = mock.Mock(return_value="delete-cancel-retry-final.json")
+
+                    def wait_once(_cid, desc, probe, **_kw):
+                        ok, detail = probe()
+                        if not ok:
+                            raise AssertionError(f"timed out waiting for {desc}; last={detail}")
+                        return detail
+
+                    harness.wait_until = wait_once
+                    self.assertIn("bucket-replication.delete-cancel-retry-convergence", harness.case_functions())
+                    if wedge_v3:
+                        with self.assertRaisesRegex(AssertionError, "not wedged in_flight"):
+                            harness.case_bucket_delete_cancel_retry_convergence(
+                                "bucket-replication.delete-cancel-retry-convergence"
+                            )
+                    else:
+                        evidence = harness.case_bucket_delete_cancel_retry_convergence(
+                            "bucket-replication.delete-cancel-retry-convergence"
+                        )
+                        self.assertEqual(evidence, ["delete-cancel-retry-final.json"])
+                        payload = harness.save_json.call_args.args[2]
+                        self.assertEqual(len(payload["converged"]), 4)
+                        self.assertTrue(payload["v3DeletedVersionId"].startswith("v"))
+
 
 if __name__ == "__main__":
     unittest.main()

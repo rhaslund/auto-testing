@@ -1108,30 +1108,77 @@ test_kms203() {
   rm_bucket kms203-b1
 }
 
-test_kms204() {
-  kms_create_key "k204" "env=ci" || return 1
-  local kid="${KMS_KEY_ID}" body code
-  new_bucket "kms204-b1" || return 1
-  make_test_file ${TEST_TMP}/kms-f1 65536
-  kms_sse_put kms204-b1 old ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
+kms204_key_generation() {
+  local kid="$1" body code query marker="" gen="" truncated="" next_marker=""
+  while :; do
+    query="limit=100"
+    [ -z "${marker}" ] || query="${query}&marker=$(jq -rn --arg m "${marker}" '$m | @uri')"
+    body="$(admin_api GET /rustfs/admin/v3/kms/keys "${query}")"; code="$(admin_api_code)"
+    [ "${code}" = 200 ] || { echo "could not list KMS keys: HTTP ${code}" >&2; return 1; }
+    gen="$(jq -er --arg kid "${kid}" '
+      [.keys[]? | select(.key_id == $kid) | .version] |
+      select(length == 1) | .[0] | select(type == "number" and . > 0)' <<< "${body}" 2>/dev/null || true)"
+    if [ -n "${gen}" ]; then
+      printf '%s\n' "${gen}"
+      return 0
+    fi
+    truncated="$(jq -r '.truncated // false' <<< "${body}")"
+    next_marker="$(jq -r '.next_marker // empty' <<< "${body}")"
+    if [ "${truncated}" != "true" ] || [ -z "${next_marker}" ] || [ "${next_marker}" = "${marker}" ]; then
+      echo "KMS key ${kid} not found in paginated key listing" >&2
+      return 1
+    fi
+    marker="${next_marker}"
+  done
+}
 
+kms204_version_roundtrip() {
+  local bucket="$1" kid="$2" old_version new_version before after body code
+  local -a probe=(python3 "${SCRIPT_DIR}/scripts/encrypted_version_reads.py")
+  aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+  assert_aws_ok || return 1
+  old_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v1)" || return 1
+  before="$(kms204_key_generation "${kid}")" || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rotate "" "{\"key_id\":\"${kid}\"}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
-    if printf '%s' "${body}" | grep -qiE "UnsupportedCapability|not supported|unsupported"; then
-      echo "note: rotate unsupported on ${KMS_BACKEND} (expected for this backend)"
-      rm_bucket kms204-b1
+    if [ "${KMS_BACKEND}" = local ] && grep -qiE 'UnsupportedCapability|not supported|unsupported' <<< "${body}"; then
+      echo "key rotation unsupported on ${KMS_BACKEND}"
       return 2
     fi
     echo "rotate -> HTTP ${code}: ${body}"; return 1
   fi
-  # old object still decryptable, new object encryptable
-  kms_sse_get kms204-b1 old ${TEST_TMP}/kms-dl1 "${kid}"
-  assert_aws_ok || return 1
-  [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "old object MD5 mismatch after rotation"; return 1; }
-  kms_sse_put kms204-b1 new ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
-  rm_bucket kms204-b1
+  jq -e --arg kid "${kid}" '.success == true and .key_id == $kid' <<< "${body}" >/dev/null || return 1
+  after="$(kms204_key_generation "${kid}")" || return 1
+  [ "${after}" -gt "${before}" ] || { echo "rotate acknowledged but generation stayed at ${before}"; return 1; }
+  new_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v2)" || return 1
+  [ "${old_version}" != "${new_version}" ] || { echo "overwrite reused VersionId"; return 1; }
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v1 --version "${old_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" --latest || return 1
+  echo "key ${kid} rotated from ${before} to ${after}"
+}
+
+test_kms204() {
+  local bucket="kms204-${RANDOM}-$$" objects result=0 cleanup_rc=0
+  kms_create_key "k204" "env=ci" || return 1
+  new_bucket "${bucket}" || return 1
+  kms204_version_roundtrip "${bucket}" "${KMS_KEY_ID}" || result=$?
+  # Include an acknowledged write whose response metadata failed its assertions.
+  aws_run s3api list-object-versions --bucket "${bucket}" --output json
+  if assert_aws_ok && objects="$(jq -ce '{Objects: [(.Versions[]?, .DeleteMarkers[]?) | {Key, VersionId}]}' <<< "${AWS_OUT}")"; then
+    if jq -e '.Objects | length > 0' <<< "${objects}" >/dev/null; then
+      aws_run s3api delete-objects --bucket "${bucket}" --delete "${objects}"
+      (assert_aws_ok && jq -e '(.Errors // []) | length == 0' <<< "${AWS_OUT}" >/dev/null) || cleanup_rc=1
+    fi
+    aws_run s3api delete-bucket --bucket "${bucket}"
+    assert_aws_ok || cleanup_rc=1
+  else
+    cleanup_rc=1
+  fi
+  if [ "${result}" -ne 0 ]; then
+    return "${result}"
+  fi
+  return "${cleanup_rc}"
 }
 
 test_kms205() {

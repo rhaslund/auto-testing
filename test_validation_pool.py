@@ -313,5 +313,123 @@ class HotReloadPoolCaseTests(unittest.TestCase):
             execute(True)
 
 
+class MultiPoolBulkDeleteContentionTests(unittest.TestCase):
+    def make_fake_cluster(self, *, fail_coalesce: bool = False, keep_v1: bool = False):
+        import io
+        import threading
+
+        class FakeMultiPoolS3:
+            def __init__(self) -> None:
+                self.lock = threading.RLock()
+                self.versioned = False
+                self.counter = 0
+                self.versions: dict[str, list[tuple[str, bytes, bool]]] = {}
+
+            def put_bucket_versioning(self, *, Bucket: str, VersioningConfiguration: dict) -> dict:
+                with self.lock:
+                    self.versioned = VersioningConfiguration["Status"] == "Enabled"
+                return {}
+
+            def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> dict:
+                with self.lock:
+                    self.counter += 1
+                    vid = f"v{self.counter}" if self.versioned else "null"
+                    rows = self.versions.setdefault(Key, [])
+                    if vid == "null":
+                        rows[:] = [row for row in rows if row[0] != "null"]
+                    rows.append((vid, Body, False))
+                    return {"VersionId": vid} if self.versioned else {}
+
+            def get_object(self, *, Bucket: str, Key: str, VersionId: str | None = None) -> dict:
+                with self.lock:
+                    rows = self.versions.get(Key, [])
+                    if VersionId is not None:
+                        rows = [row for row in rows if row[0] == VersionId]
+                    if not rows or rows[-1][2]:
+                        raise AssertionError(f"missing object {Key}@{VersionId}")
+                    return {"Body": io.BytesIO(rows[-1][1])}
+
+            def list_objects_v2(self, *, Bucket: str, Prefix: str = "") -> dict:
+                with self.lock:
+                    contents = [
+                        {"Key": key}
+                        for key, rows in sorted(self.versions.items())
+                        if key.startswith(Prefix) and rows and not rows[-1][2]
+                    ]
+                    return {"Contents": contents, "IsTruncated": False}
+
+            def list_object_versions(self, *, Bucket: str, Prefix: str = "") -> dict:
+                with self.lock:
+                    versions, markers = [], []
+                    for key, rows in sorted(self.versions.items()):
+                        if key.startswith(Prefix):
+                            for vid, _, is_marker in rows:
+                                (markers if is_marker else versions).append({"Key": key, "VersionId": vid})
+                    return {"Versions": versions, "DeleteMarkers": markers, "IsTruncated": False}
+
+            def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:
+                with self.lock:
+                    deleted = []
+                    marker_by_key: dict[str, str] = {}
+                    for obj in Delete["Objects"]:
+                        key = obj["Key"]
+                        ack = dict(obj)
+                        if "VersionId" in obj:
+                            if not keep_v1:
+                                self.versions[key] = [r for r in self.versions.get(key, []) if r[0] != obj["VersionId"]]
+                        elif not self.versioned:
+                            self.versions[key] = []
+                        else:
+                            if key in marker_by_key and not fail_coalesce:
+                                mid = marker_by_key[key]
+                            else:
+                                self.counter += 1
+                                mid = f"m{self.counter}"
+                                self.versions.setdefault(key, []).append((mid, b"", True))
+                                marker_by_key.setdefault(key, mid)
+                            ack.update(DeleteMarker=True, DeleteMarkerVersionId=mid)
+                        deleted.append(ack)
+                    return {"Deleted": deleted, "Errors": []}
+
+        return FakeMultiPoolS3()
+
+    def make_harness(self, fake) -> PoolHarness:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.args = SimpleNamespace(fixture_objects=16)
+        harness.client = fake
+        harness.node_clients = {"http://node1": fake, "http://node2": fake}
+        harness.seed_and_expand = Mock(return_value=("pool-bulk-bucket", []))
+        harness.pool_snapshot = Mock()
+        harness.save_json = Mock(return_value="multi-pool-bulk-delete-contention.json")
+        return harness
+
+    def test_multi_pool_bulk_delete_contention_exercises_all_three_paths(self) -> None:
+        from pool_behavior import select_pool_cases
+        self.assertEqual(
+            ("pool.multi-pool-bulk-delete-contention",),
+            select_pool_cases(["pool.multi-pool-bulk-delete-contention"]),
+        )
+        harness = self.make_harness(self.make_fake_cluster())
+        harness.case_multi_pool_bulk_delete_contention("pool.multi-pool-bulk-delete-contention")
+        harness.pool_snapshot.assert_called_once_with(
+            "pool.multi-pool-bulk-delete-contention", "multi-pool-bulk-delete-ready", 2
+        )
+        evidence = harness.save_json.call_args.args[2]
+        self.assertEqual(evidence["batchCount"], 16)
+        self.assertEqual(evidence["explicitVersionsDeleted"], 16)
+        self.assertEqual(evidence["duplicateSlots"], 16)
+        self.assertTrue(evidence["coalescedMarkerVersionId"].startswith("m"))
+
+    def test_multi_pool_bulk_delete_rejects_uncoalesced_markers_and_surviving_v1(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "coalesce"):
+            self.make_harness(self.make_fake_cluster(fail_coalesce=True)).case_multi_pool_bulk_delete_contention(
+                "pool.multi-pool-bulk-delete-contention"
+            )
+        with self.assertRaisesRegex(AssertionError, "left v1 entries"):
+            self.make_harness(self.make_fake_cluster(keep_v1=True)).case_multi_pool_bulk_delete_contention(
+                "pool.multi-pool-bulk-delete-contention"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

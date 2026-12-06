@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-KEY_SHAPES = ("short", "short-shallow", "long-shallow", "long-deep")
+KEY_SHAPES = ("short", "short-shallow", "long-shallow", "long-deep", "mixed-case", "with-dir")
 
 
 def long_key_bytes(shape: str, key_bytes: int | None = None) -> int | None:
@@ -27,6 +27,12 @@ def make_keys(count: int, shape: str, key_bytes: int | None = None) -> list[str]
     length = long_key_bytes(shape, key_bytes)
 
     prefix = "target/"
+    if shape == "mixed-case":
+        return [f"{prefix}Upper{index:04d}" for index in range(count)]
+    if shape == "with-dir":
+        if count == 0:
+            return []
+        return [f"{prefix}dir/", *(f"{prefix}dir/{index:04d}" for index in range(1, count))]
     if shape == "short-shallow":
         prefix += "k/k/k/"
     elif length is not None:

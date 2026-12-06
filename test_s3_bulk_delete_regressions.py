@@ -41,7 +41,8 @@ class VersionedS3:
         self.observed_overlap = False
 
     def load_request(self):
-        if threading.current_thread() is threading.main_thread():
+        thread = threading.current_thread()
+        if thread is threading.main_thread() or thread.name.startswith("s3-baseline"):
             return
         with self.lock:
             worker = threading.get_ident()
@@ -57,16 +58,24 @@ class VersionedS3:
                     raise S3Error("FixtureDeleteNotStarted", 500)
                 if self.mutation == "overlap-503":
                     raise S3Error("ServiceUnavailable")
+                if self.mutation == "slow-overlap-get":
+                    time.sleep(0.05)
             finally:
                 with self.lock:
                     self.load_active -= 1
 
     def append(self, key, body, marker=False):
         self.counter += 1
-        version = f"v{self.counter}" if self.status == "on" else "null"
+        if key.endswith("/"):
+            version = "null"
+        else:
+            version = f"v{self.counter}" if self.status == "on" else "null"
         rows = self.versions.setdefault(key, [])
         if version == "null":
-            rows[:] = [row for row in rows if row[0] != "null"]
+            if self.mutation == "duplicate-null-entry":
+                rows[:] = [row for row in rows if not (row[0] == "null" and row[2] == marker)]
+            else:
+                rows[:] = [row for row in rows if row[0] != "null"]
         rows.append((version, body, marker))
         return version
 
@@ -112,6 +121,8 @@ class VersionedS3:
     def head_object(self, **kwargs):
         with self.lock:
             rows = self.versions.get(kwargs["Key"], [])
+            if "VersionId" in kwargs:
+                rows = [row for row in rows if row[0] == kwargs["VersionId"]]
             if not rows or rows[-1][2]:
                 raise S3Error("404", 404)
             return {"ContentLength": len(rows[-1][1])}
@@ -133,36 +144,44 @@ class VersionedS3:
                         result["DeleteMarkers" if marker else "Versions"].append({"Key": key, "VersionId": version})
             return result
 
-    def delete_object(self, *, Bucket, Key, VersionId):
+    def delete_object(self, *, Bucket, Key, VersionId=None):
         self.calls.append(("single-delete", {"Key": Key, "VersionId": VersionId}))
         if self.mutation == "cleanup-single-denied":
             raise S3Error("AccessDenied", 403)
-        self.versions[Key] = [row for row in self.versions.get(Key, []) if row[0] != VersionId]
-        return {}
+        with self.lock:
+            if VersionId is None:
+                if self.status == "off":
+                    self.versions[Key] = []
+                    return {}
+                marker = self.append(Key, b"", marker=True)
+                return {"DeleteMarker": True, "VersionId": marker}
+            self.versions[Key] = [row for row in self.versions.get(Key, []) if row[0] != VersionId]
+            return {}
 
     def delete_objects(self, **kwargs):
-        if "VersionId" not in kwargs["Delete"]["Objects"][0]:
+        objects = kwargs["Delete"]["Objects"]
+        all_explicit = all("VersionId" in obj for obj in objects)
+        is_cleanup = all_explicit and (self.after_delete or any(obj["Key"] == probe.CONTROL for obj in objects))
+        if not is_cleanup:
             with self.lock:
                 self.observed_overlap |= self.load_active > 0
             self.bulk_entered.set()
         with self.lock:
-            objects = kwargs["Delete"]["Objects"]
             self.calls.append(("delete", objects))
-            explicit = "VersionId" in objects[0]
-            self.after_delete |= not explicit
-            if explicit and self.mutation in ("cleanup-response-lost", "cleanup-single-denied"):
+            self.after_delete |= not is_cleanup
+            if is_cleanup and self.mutation in ("cleanup-response-lost", "cleanup-single-denied"):
                 first = objects[0]
                 self.versions[first["Key"]] = [row for row in self.versions[first["Key"]]
                                                if row[0] != first["VersionId"]]
                 self.calls.append(("deleted-before-timeout", first))
                 raise probe.RequestFailure("ReadTimeoutError")
-            if not explicit and self.mutation == "http503":
+            if not is_cleanup and self.mutation == "http503":
                 self.mutation = None
                 raise S3Error("ServiceUnavailable")
-            if not explicit and self.mutation == "interrupt":
+            if not is_cleanup and self.mutation == "interrupt":
                 raise KeyboardInterrupt()
-            failed = self.mutation in ("object-error", "incomplete-object-error") and not explicit
-            if explicit and self.mutation in ("cleanup-retry", "cleanup-blocked"):
+            failed = self.mutation in ("object-error", "incomplete-object-error") and not is_cleanup
+            if is_cleanup and self.mutation in ("cleanup-retry", "cleanup-blocked"):
                 failed = self.mutation == "cleanup-blocked" or self.cleanup_failures == 0
                 self.cleanup_failures += 1
             response = {"Deleted": [], "Errors": [], "ResponseMetadata": {
@@ -170,21 +189,28 @@ class VersionedS3:
             marker_versions = {}
             for index, obj in enumerate(objects):
                 key = obj["Key"]
-                if failed and (explicit or index == 0):
+                row_explicit = "VersionId" in obj
+                if failed and (is_cleanup or index == 0):
                     code = "AccessDenied" if self.mutation == "cleanup-blocked" else "ServiceUnavailable"
                     response["Errors"].append({**obj, "Code": code})
                     continue
                 acknowledged = dict(obj)
-                if explicit:
+                if row_explicit:
                     self.versions[key] = [row for row in self.versions.get(key, []) if row[0] != obj["VersionId"]]
+                    if self.mutation == "wrong-row-version-id" and not is_cleanup:
+                        acknowledged.pop("VersionId", None)
                 elif self.mutation in ("residue", "hidden-residue") and index == 0:
                     pass
+                elif key.endswith("/"):
+                    self.versions[key] = [row for row in self.versions.get(key, []) if row[0] != "null"]
                 elif self.status == "off" or self.mutation == "lost-history":
                     self.versions[key] = []
                 else:
                     if key in marker_versions and self.mutation == "phantom-marker-ids" and self.status == "on":
                         marker_version = f"uncommitted-{index}"
-                    elif key in marker_versions and self.mutation == "coalesced-marker-ids":
+                    elif key in marker_versions and self.mutation == "distinct-marker-ids":
+                        marker_version = self.append(key, b"", marker=True)
+                    elif key in marker_versions:
                         marker_version = marker_versions[key]
                     else:
                         marker_version = self.append(key, b"", marker=True)
@@ -192,7 +218,7 @@ class VersionedS3:
                     if self.mutation != "missing-marker-fields":
                         acknowledged.update(DeleteMarker=True, DeleteMarkerVersionId=marker_version)
                 response["Deleted"].append(acknowledged)
-            if not explicit and self.mutation in ("missing-ack", "incomplete-object-error"):
+            if not is_cleanup and self.mutation in ("missing-ack", "incomplete-object-error"):
                 response["Deleted"].pop()
             return response
 
@@ -826,6 +852,211 @@ test_s3c213
         for node in ("configured-b", "configured-c", "configured-d"):
             self.assertIn(f"http://{node}:9000", arguments)
         self.assertNotIn("must-not-appear-in-arguments", arguments)
+
+    def test_delete_once_verifies_per_row_key_and_version_id_in_mixed_batches(self):
+        fake = VersionedS3()
+        fake.status = "on"
+        v1 = fake.append("target/0000", probe.V1_PAYLOAD)
+        fake.append("target/0000", probe.V2_PAYLOAD)
+        session = probe.Requests("http://node.invalid", self.root / "mixed-ok", 30, "delete", lambda _: fake)
+        batch = [{"Key": "target/0000"}, {"Key": "target/0000", "VersionId": v1}]
+        self.assertEqual(probe.delete_once(session, "owned", batch), [])
+        self.assertEqual(len(session.delete_acknowledgments), 2)
+        self.assertTrue(any(row.get("VersionId") == v1 for row in session.delete_acknowledgments))
+        self.assertTrue(any(row.get("VersionId") is None and row.get("DeleteMarker") is True
+                            for row in session.delete_acknowledgments))
+
+        bad = VersionedS3("wrong-row-version-id")
+        bad.status = "on"
+        bad_v1 = bad.append("target/0000", probe.V1_PAYLOAD)
+        bad_session = probe.Requests("http://node.invalid", self.root / "mixed-bad", 30, "delete", lambda _: bad)
+        with self.assertRaises(probe.RequestFailure) as err:
+            probe.delete_once(bad_session, "owned", [{"Key": "target/0000"}, {"Key": "target/0000", "VersionId": bad_v1}])
+        self.assertEqual(err.exception.code, "IncompleteDeleteResponse")
+
+    def test_s3c215_mixed_duplicate_and_explicit_version_enforces_single_marker_and_v2_integrity(self):
+        for mode in ("on", "suspended"):
+            with self.subTest(mode=mode):
+                result, fake, _ = self.run_probe("S3C-215", mode, count=4)
+                self.assertEqual(result["verdict"], "PASS", result)
+                self.assertEqual(result["delete_error_entries"], 0)
+                self.assertEqual(result["requested_entries"], probe.REPEATED_KEY_ENTRIES + 1 + 3)
+                for view in result["duplicate_marker_views"]:
+                    self.assertEqual(view["receipt_count"], probe.REPEATED_KEY_ENTRIES)
+                    self.assertEqual(len(view["reported_marker_ids"]), 1)
+                    self.assertEqual(view["outcome"], "listed")
+                self.assertTrue(fake.deleted_bucket)
+        # Distinct markers across 16 duplicate slots must fail S3C-215.
+        distinct, _, _ = self.run_probe("S3C-215", "on", "distinct-marker-ids", count=4)
+        self.assertEqual(distinct["verdict"], "FAIL", distinct)
+        self.assertEqual(distinct["error_code"], "MultipleDeleteMarkersCreated")
+        self.assertEqual(distinct["cleanup"], "PASS")
+
+    def test_s3c216_dir_and_null_version_both_orders_preserves_children(self):
+        for mode in probe.MODES:
+            with self.subTest(mode=mode):
+                result, fake, _ = self.run_probe("S3C-216", mode)
+                self.assertEqual(result["verdict"], "PASS", result)
+                self.assertEqual(result["delete_error_entries"], 0)
+                orders = result["dir_null_orders"]
+                self.assertEqual(len(orders["versionless_first"]["deleted"]), 2)
+                self.assertEqual(orders["versionless_first"]["errors"], [])
+                self.assertEqual(len(orders["null_first"]["deleted"]), 2)
+                self.assertEqual(orders["null_first"]["errors"], [])
+                self.assertTrue(fake.deleted_bucket)
+        bad, _, _ = self.run_probe("S3C-216", "on", "wrong-row-version-id")
+        self.assertEqual(bad["verdict"], "FAIL", bad)
+        self.assertEqual(bad["error_code"], "IncompleteDeleteResponse")
+        self.assertEqual(bad["cleanup"], "PASS")
+
+    def test_s3c1307_accepts_mixed_case_and_with_dir_and_s3c1308_runs_client_10s(self):
+        for shape in ("mixed-case", "with-dir"):
+            with self.subTest(shape=shape):
+                fake = VersionedS3()
+                result = probe.run_case("S3C-1307", "on", 4, ["http://node1.invalid", "http://node2.invalid"],
+                                        self.root / f"1307-{shape}", workers=2, factory=lambda _: fake, key_shape=shape)
+                self.assertEqual(result["verdict"], "PASS", result)
+                self.assertEqual(result["key_shape"], shape)
+                self.assertEqual(result["recovery"], "PASS")
+                self.assertEqual(result["cleanup"], "PASS")
+        fake_1308 = VersionedS3()
+        res_1308 = probe.run_case("S3C-1308", "on", 4, ["http://node1.invalid", "http://node2.invalid"],
+                                  self.root / "1308-default", workers=2, factory=lambda _: fake_1308)
+        self.assertEqual(res_1308["verdict"], "PASS", res_1308)
+        self.assertEqual(res_1308["profile"], "client-10s")
+        self.assertEqual(res_1308["delete_observation"]["read_timeout_seconds"], 10)
+        seeded = [key for op, key in fake_1308.calls if op == "put" and key.startswith("target/")]
+        self.assertIn("target/dir/", seeded)
+        self.assertTrue(any("Upper" in key for key in seeded))
+        # CLI accepts mixed-case and with-dir for S3C-1307 while rejecting long-deep.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        for shape in ("mixed-case", "with-dir"):
+            with patch.object(probe, "credentials"), \
+                    patch.object(probe, "run_case", return_value={"verdict": "PASS", "cleanup": "PASS"}) as runner, \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                code = probe.main(["--endpoint", "http://node.invalid", "--result-dir", str(self.root / f"cli-{shape}"),
+                                   "--case", "S3C-1307", "--mode", "on", "--key-shape", shape])
+            self.assertEqual(code, 0)
+            self.assertEqual(runner.call_args.kwargs["key_shape"], shape)
+
+    def test_s3c1309_tail_window_contention_and_per_group_upfront_barrier(self):
+        keys_128 = probe.make_keys(128, "short")
+        self.assertEqual(probe.select_tail_keys(keys_128, keys_128[0]), keys_128[112:128])
+        keys_985 = probe.make_keys(985, "short")
+        self.assertEqual(probe.select_tail_keys(keys_985, keys_985[0]), keys_985[950:985])
+
+        # LoadWindow.begin_delete enforces the upfront barrier across ALL target groups.
+        window = probe.LoadWindow(2, worker_groups=["hot", "tail"])
+        window.begin_request(0)
+        window.finish_worker(1)
+        with self.assertRaises(probe.RequestFailure) as err:
+            window.begin_delete(time.monotonic() + 1)
+        self.assertEqual(err.exception.code, "LoadNotActive")
+
+        # S3C-1309 exercises both hot and tail groups and records per-group overlap.
+        fake = VersionedS3()
+        result = probe.run_case("S3C-1309", "on", 8, ["http://node1.invalid", "http://node2.invalid"],
+                                self.root / "1309-run", workers=4, factory=lambda _: fake)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["put_targets"], "hot-and-tail")
+        by_group = result["load_overlap"]["by_target_group"]
+        self.assertEqual(set(by_group), {"hot", "tail"})
+        self.assertGreater(by_group["hot"]["successful_requests"], 0)
+        self.assertGreater(by_group["tail"]["successful_requests"], 0)
+        self.assertEqual(result["sub_verdicts"]["overlapping_puts"], "PASS")
+        self.assertEqual(result["recovery"], "PASS")
+        self.assertEqual(result["cleanup"], "PASS")
+
+    def test_s3c1310_suspended_null_marker_under_v2_enforces_single_null_and_v2_integrity(self):
+        result, fake, _ = self.run_probe("S3C-1310", "suspended", count=4)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["mode"], "suspended")
+        self.assertEqual(result["sub_verdicts"]["delete_latency"], "PASS")
+        self.assertEqual(result["sub_verdicts"]["overlapping_puts"], "PASS")
+        self.assertEqual(result["sub_verdicts"]["pre_restart_inventory"], "PASS")
+        self.assertEqual(result["sub_verdicts"]["cleanup"], "PASS")
+        for view in result["duplicate_marker_views"]:
+            self.assertEqual(view["receipt_count"], probe.REPEATED_KEY_ENTRIES)
+            self.assertEqual(view["reported_marker_ids"], ["null"])
+            self.assertIn(view["outcome"], ("listed", "null_data_after_overlap"))
+        self.assertTrue(fake.deleted_bucket)
+
+        # Duplicate null entries across Versions + DeleteMarkers must fail S3C-1310.
+        dup_null, _, _ = self.run_probe("S3C-1310", "suspended", "duplicate-null-entry", count=4)
+        self.assertEqual(dup_null["verdict"], "FAIL", dup_null)
+        self.assertEqual(dup_null["error_code"], "DuplicateNullVersionEntry")
+        self.assertEqual(dup_null["cleanup"], "PASS")
+
+    def test_s3c1311_explicit_version_get_p99_isolation_measures_and_enforces_bounds(self):
+        fake = VersionedS3()
+        result = probe.run_case("S3C-1311", "on", 8, ["http://node1.invalid", "http://node2.invalid"],
+                                self.root / "1311-pass", workers=4, factory=lambda _: fake)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["delete_error_entries"], 0)
+        iso = result["get_latency_isolation"]
+        self.assertGreater(iso["baseline"]["count"], 0)
+        self.assertGreater(iso["overlapped"]["count"], 0)
+        self.assertIsNotNone(iso["baseline"]["p50_ms"])
+        self.assertIsNotNone(iso["baseline"]["p95_ms"])
+        self.assertIsNotNone(iso["baseline"]["p99_ms"])
+        self.assertIsNotNone(iso["overlapped"]["p99_ms"])
+        self.assertIsNotNone(iso["p99_ratio"])
+        self.assertTrue(fake.deleted_bucket)
+
+        # Exceeding P99 bound must fail S3C-1311 cleanly while completing cleanup.
+        slow = VersionedS3("slow-overlap-get")
+        failed = probe.run_case("S3C-1311", "on", 4, ["http://node1.invalid", "http://node2.invalid"],
+                                self.root / "1311-slow", workers=2, factory=lambda _: slow,
+                                max_get_p99_ms=20.0, max_get_p99_ratio=2.0)
+        self.assertEqual(failed["verdict"], "FAIL", failed)
+        self.assertEqual(failed["error_code"], "GetP99IsolationExceeded")
+        self.assertEqual(failed["cleanup"], "PASS")
+
+    def test_restart_hook_re_verifies_cross_endpoint_inventory_and_emits_sub_verdicts(self):
+        restarted = []
+        fake = VersionedS3()
+        result = probe.run_case(
+            "S3C-1307", "on", 4, ["http://node1.invalid", "http://node2.invalid"],
+            self.root / "restart-pass", workers=2, factory=lambda _: fake,
+            restart_hook=lambda: restarted.append("restarted"),
+        )
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(restarted, ["restarted"])
+        self.assertEqual(result["sub_verdicts"], {
+            "delete_latency": "PASS",
+            "overlapping_puts": "PASS",
+            "pre_restart_inventory": "PASS",
+            "post_restart_inventory": "PASS",
+            "cleanup": "PASS",
+        })
+        self.assertEqual(result["post_restart_inventory"]["verdict"], "PASS")
+        self.assertTrue(result["restart_hook"]["executed"])
+
+        # Corrupting CONTROL during restart must fail post_restart_inventory.
+        corrupt_fake = VersionedS3()
+        def corrupt_on_restart():
+            corrupt_fake.mutation = "corrupt"
+        bad = probe.run_case(
+            "S3C-1307", "on", 4, ["http://node1.invalid", "http://node2.invalid"],
+            self.root / "restart-corrupt", workers=2, factory=lambda _: corrupt_fake,
+            restart_hook=corrupt_on_restart,
+        )
+        self.assertEqual(bad["verdict"], "FAIL", bad)
+        self.assertEqual(bad["sub_verdicts"]["pre_restart_inventory"], "PASS")
+        self.assertEqual(bad["sub_verdicts"]["post_restart_inventory"], "FAIL")
+        self.assertEqual(bad["cleanup"], "PASS")
+
+        # Non-zero shell restart hook fails post_restart_inventory with RestartHookFailed.
+        hook_fail_fake = VersionedS3()
+        hook_fail = probe.run_case(
+            "S3C-214", "on", 3, ["http://node1.invalid"],
+            self.root / "restart-hook-fail", workers=2, factory=lambda _: hook_fail_fake,
+            restart_hook="exit 7",
+        )
+        self.assertEqual(hook_fail["verdict"], "FAIL", hook_fail)
+        self.assertEqual(hook_fail["sub_verdicts"]["post_restart_inventory"], "FAIL")
+        self.assertEqual(hook_fail["post_restart_inventory"]["error_code"], "RestartHookFailed")
+        self.assertEqual(hook_fail["cleanup"], "PASS")
 
 
 if __name__ == "__main__":
