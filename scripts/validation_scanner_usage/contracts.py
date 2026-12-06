@@ -60,7 +60,8 @@ CASES = (
         ("native", "A mixture of current and old source values does not inherit an unrelated whole-bucket certificate."))),
     Case(10, "checkpoint-recovery", "Checkpoint and mixed EOF crash recovery", None, (
         ("native", "Crashes before and after mixed EOF CAS keep the observation, cleared cursor and fresh-sweep debt atomic."),
-        ("native", "A successor rejects late old-leader writes and never clears responsibility after losing an observation."))),
+        ("native", "A successor rejects late old-leader writes and never clears responsibility after losing an observation."),
+        ("native", "A periodic checkpoint RetryBucket requeues the bucket within its reload budget without recording a hard failure."))),
     Case(11, "bucket-recreation", "Same-name bucket recreation", "recreation", (
         ("public", "Deleting and recreating the suite-owned bucket converges to the successor's exact keys and bytes."),
         ("native", "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation."))),
