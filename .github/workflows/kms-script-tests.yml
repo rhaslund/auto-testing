@@ -6,6 +6,9 @@ on:
       - rustfs-kms-test.sh
       - test_rustfs_kms_presign.py
       - scripts/sse_contract_cases.py
+      - rustfs-tier-test.sh
+      - scripts/encrypted_version_reads.py
+      - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
       - .github/workflows/kms-script-tests.yml
@@ -15,6 +18,9 @@ on:
       - rustfs-kms-test.sh
       - test_rustfs_kms_presign.py
       - scripts/sse_contract_cases.py
+      - rustfs-tier-test.sh
+      - scripts/encrypted_version_reads.py
+      - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
       - .github/workflows/kms-script-tests.yml
@@ -35,6 +41,6 @@ jobs:
       - name: Test presigned KMS case without a server
         run: python3 -m unittest test_rustfs_kms_presign.py
       - name: Test strict SSE contract cases without a server
-        run: python3 -B -m unittest test_sse_contract_cases.py
+        run: python3 -B -m unittest test_sse_contract_cases.py test_encrypted_version_reads.py
       - name: Test canonical KMS round trip without a server
         run: bash test_validation_kms.sh
