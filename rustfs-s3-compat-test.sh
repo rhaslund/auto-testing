@@ -1363,6 +1363,11 @@ test_s3c1408() (
     [ "${status}" = "${delete_status}" ] || { echo "delete ${subresource} returned HTTP ${status}, expected ${delete_status}"; exit 1; }
     if [ "${delete_status}" = 204 ]; then
       [ ! -s "${TEST_TMP}/curl.out" ] || { echo "delete ${subresource} returned a body"; exit 1; }
+      status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 204 ] || [ -s "${TEST_TMP}/curl.out" ]; then
+        echo "repeat delete ${subresource} did not return an empty HTTP 204"
+        exit 1
+      fi
     else
       grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out" || { echo "incorrect refusal for ${subresource}"; exit 1; }
     fi
@@ -1402,6 +1407,13 @@ test_s3c1408() (
   status="$(s3_signed_curl DELETE "/${bucket}")" || exit 1
   [ "${status}" = 204 ] || { echo "ordinary bucket deletion returned HTTP ${status}"; exit 1; }
   trap - EXIT
+  for subresource in notification logging; do
+    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucket</Code>' "${TEST_TMP}/curl.out"; then
+      echo "delete ${subresource} on the removed fixture bucket did not return 404 NoSuchBucket"
+      exit 1
+    fi
+  done
 )
 
 test_s3c104() {
