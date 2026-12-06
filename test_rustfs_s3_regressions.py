@@ -279,7 +279,8 @@ aws_run() {
       attempts=$((attempts + 1))
       AWS_OUT="An error occurred ($FIRST_CODE) when calling the PutObject operation: retry hint (SlowDown)"
       if [ "$SCENARIO" = recovery ] && [ "$attempts" -eq 2 ]; then AWS_CODE=0; fi ;;
-    *"--key b.tar"*) AWS_OUT="InvalidRequest: quota exceeded" ;;
+    *"--key b.tar"*) AWS_OUT="${OVER_QUOTA_ERR:-InvalidRequest: quota exceeded}" ;;
+    *"--key c.tar"*) AWS_OUT="${IGNORE_ERRORS_ERR:-InvalidRequest: quota exceeded}" ;;
     *"--key big.txt"*) AWS_OUT="404" ;;
     *) return 1 ;;
   esac
@@ -298,6 +299,23 @@ exit "$result"
                                      capture_output=True, text=True, timeout=20)
                 self.assertEqual(run.returncode, expected_exit, run.stdout + run.stderr)
                 self.assertEqual(run.stdout.splitlines()[-1], f"attempts={attempts}")
+
+        for env_key in ("OVER_QUOTA_ERR", "IGNORE_ERRORS_ERR"):
+            with self.subTest(misclassified=env_key):
+                run = subprocess.run(
+                    ["bash", "-c", harness, "_", str(SCRIPT)],
+                    env={
+                        **os.environ,
+                        "FIRST_CODE": "SlowDown",
+                        "SCENARIO": "recovery",
+                        env_key: "An error occurred (IncompleteBody) when calling the PutObject operation",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("misclassified as IncompleteBody", run.stdout + run.stderr)
 
     def run_case(self, case, scenario):
         with tempfile.TemporaryDirectory() as directory:

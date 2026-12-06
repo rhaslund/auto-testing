@@ -3952,9 +3952,23 @@ tf.close()
 PY
   aws_run s3api put-object --bucket "snw110-b1" --key "b.tar" --body "${TEST_TMP}/snw110-big.tar" \
     --metadata '{"snowball-auto-extract":"true"}'
-  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted"; return 1; }
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted or wrong error: ${AWS_OUT}"; return 1; }
   aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
   assert_aws_fails_with "404|NoSuchKey" || { echo "partial entries stored after quota rejection"; return 1; }
+  # quota violations must remain fatal even when snowball-ignore-errors is enabled
+  aws_run s3api put-object --bucket "snw110-b1" --key "c.tar" --body "${TEST_TMP}/snw110-big.tar" \
+    --metadata '{"snowball-auto-extract":"true","snowball-ignore-errors":"true"}'
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota ignore-errors extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract bypassed with ignore-errors: ${AWS_OUT}"; return 1; }
+  aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
+  assert_aws_fails_with "404|NoSuchKey" || { echo "over-quota entry stored with ignore-errors"; return 1; }
   rc_run quota clear "local/snw110-b1"
   rm_bucket "snw110-b1"
 }
