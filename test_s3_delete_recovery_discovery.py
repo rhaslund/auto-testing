@@ -2,7 +2,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.s3_delete_recovery_discovery import deferred_source_violations, log_text
+from scripts.s3_delete_recovery_discovery import (
+    deferred_source_violations,
+    discovery_complete_record,
+    log_text,
+    reset_logs,
+    wait_for_discovery,
+)
 
 
 class DeleteRecoveryDiscoveryLogTests(unittest.TestCase):
@@ -45,6 +51,72 @@ class DeleteRecoveryDiscoveryLogTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(len(deferred_source_violations(log_text(root))), 1)
+
+    def test_discovery_complete_record_parses_counters(self):
+        line = ('{"level":"INFO","target":"rustfs_ecstore::store::delete_recovery_runtime",'
+                '"event":"delete_recovery_status","state":"discovery_complete",'
+                '"deferred_sources":0,"pending_keys":0,"completed_scans":1}')
+        record = discovery_complete_record(line)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["deferred_sources"], 0)
+        self.assertEqual(record["pending_keys"], 0)
+        self.assertEqual(record["completed_scans"], 1)
+
+    def test_discovery_complete_record_requires_all_counters(self):
+        line = ('{"target":"rustfs_ecstore::store::delete_recovery_runtime",'
+                '"state":"discovery_complete","deferred_sources":0,"pending_keys":0}')
+        self.assertIsNone(discovery_complete_record(line))
+
+    def test_wait_for_discovery_returns_completion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "server.log").write_text(
+                '{"target":"rustfs_ecstore::store::delete_recovery_runtime",'
+                '"state":"discovery_complete","deferred_sources":0,"pending_keys":0,"completed_scans":1}',
+                encoding="utf-8",
+            )
+            record = wait_for_discovery(root, 0.5)
+            self.assertEqual(record["deferred_sources"], 0)
+            self.assertEqual(record["completed_scans"], 1)
+
+    def test_wait_for_discovery_fails_without_completion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "server.log").write_text('{"level":"INFO","message":"startup"}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "did not complete a clean full sweep"):
+                wait_for_discovery(root, 0.05)
+
+    def test_wait_for_discovery_fails_without_a_completed_scan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "server.log").write_text(
+                '{"target":"rustfs_ecstore::store::delete_recovery_runtime",'
+                '"state":"discovery_complete","deferred_sources":0,"pending_keys":0,"completed_scans":0}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "without scanning a source"):
+                wait_for_discovery(root, 0.5)
+
+    def test_wait_for_discovery_fails_on_violation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "server.log").write_text(
+                '{"target":"rustfs_ecstore::store::delete_recovery_runtime",'
+                '"deferred_sources":1,"pending_keys":0}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "deferred sources"):
+                wait_for_discovery(root, 0.5)
+
+    def test_reset_logs_truncates_server_and_obs_logs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "server.log").write_text("old server log", encoding="utf-8")
+            (root / "logs").mkdir()
+            (root / "logs" / "rustfs.log").write_text("old obs log", encoding="utf-8")
+            reset_logs(root)
+            self.assertEqual((root / "server.log").read_text(encoding="utf-8"), "")
+            self.assertEqual((root / "logs" / "rustfs.log").read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":
