@@ -1,0 +1,29 @@
+apiVersion: rustfs.com/s3chaos/v1alpha1
+kind: ProtocolSuite
+metadata:
+  name: rustfs-spot-protocol-smoke
+selector:
+  cases:
+    - compat-bucket-list-create-delete
+    - compat-object-put-get-delete
+execution:
+  profile: custom
+  parallelism: 1
+  defaultIsolation: case
+  cleanup: always
+  timeouts:
+    caseSeconds: 45
+    suiteSeconds: 120
+target:
+  endpoint: http://127.0.0.1:9000
+  region: us-east-1
+  credentials:
+    adminProfile: root
+    provider: env
+  ownership:
+    mode: dedicated-tenant
+    resourcePrefixes:
+      bucket: s3c-spot
+      identity: s3chaos-spot
+  safety:
+    dedicatedTarget: required

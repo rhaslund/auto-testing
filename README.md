@@ -169,6 +169,16 @@ scripts/validation_retention/retention_admission.sh <rustfs-candidate-image>
 
 The case requires Docker, OpenSSL, and a curl version with AWS SigV4 support. The PR Smoke Gate runs it when dispatched with a candidate image.
 
+## Inter-node HTTP/2 during distributed startup
+
+Case `s3.http2-peer-bootstrap` starts three RustFS containers with four fresh volumes each and configures peer endpoints using Docker DNS. As soon as all nodes are ready, six concurrent workers issue signed S3 PUTs and ListObjectsV2 requests on different coordinators. The case checks that another node lists each acknowledged key and returns the original bytes. It also checks the fresh startup logs from all nodes for `ENHANCE_YOUR_CALM`.
+
+```bash
+scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS candidate image>
+```
+
+Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
+
 ## Multipart cancellation after a member rejoins
 
 The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.
@@ -302,6 +312,8 @@ The legacy S3 topology suite also checks historical regressions: fresh bucket cr
 Run `python3 -m unittest test_rustfs_s3_regressions.py` to exercise the assertions
 with mutated responses without a cluster. This validates the test oracles and
 cleanup logic, not live RustFS behavior.
+
+`S3C-306` signs 5 MiB UploadPart requests against an upload that declares SHA256. It checks the exact client errors for missing, different, and incorrect checksums, verifies an empty ListParts after the rejections, and checks the checksum echoed by a successful retry. The validation catalog selects it as `s3.compatibility.s3c-306`.
 
 ## Deep WORM / Object Lock
 

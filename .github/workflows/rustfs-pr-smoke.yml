@@ -13,6 +13,7 @@ on:
       - scripts/validation_scanner_all_in_one/**
       - scripts/validation_listing/**
       - scripts/validation_retention/**
+      - scripts/validation_transport/**
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -61,6 +62,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/validation_listing/slow_get_budget.sh
           bash -n scripts/validation_retention/retention_admission.sh
+          bash -n scripts/validation_transport/h2_peer_bootstrap.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -110,6 +112,21 @@ jobs:
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
         run: scripts/validation_retention/retention_admission.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify inter-node HTTP/2 during DNS-backed startup
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_transport/h2_peer_bootstrap.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Upload distributed startup evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: http2-peer-bootstrap
+          path: |
+            ${{ runner.temp }}/h2-peer-bootstrap.*/image
+            ${{ runner.temp }}/h2-peer-bootstrap.*/*.log
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:
