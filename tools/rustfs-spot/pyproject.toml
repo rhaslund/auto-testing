@@ -16,4 +16,4 @@ rustfs-spot = "rustfs_spot.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-rustfs_spot = ["deploy.sh"]
+rustfs_spot = ["deploy.sh", "protocol-smoke.yaml"]

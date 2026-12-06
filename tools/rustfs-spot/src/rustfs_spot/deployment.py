@@ -1,4 +1,4 @@
-"""Deploy the verified candidate over Session Manager and run scanner blackbox."""
+"""Deploy the verified candidate over Session Manager and run the selected suite."""
 
 import base64
 from contextlib import ExitStack, contextmanager
@@ -20,6 +20,8 @@ from urllib.request import ProxyHandler, build_opener
 from .journal import write_json
 from .lifecycle import wait_for
 from .plan import entries
+from .process import bounded
+from .protocol import run_protocol
 from .run_config import session_profile
 
 
@@ -41,24 +43,6 @@ def user_data(key: Path) -> str:
         f"    ssh_authorized_keys:\n      - {' '.join(public)}\n"
     )
     return base64.b64encode(body.encode()).decode()
-
-
-def bounded(command, logfile, seconds, *, stdin=None, env=None):
-    with logfile.open("w") as log:
-        child = subprocess.Popen(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                 stdout=log, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
-        try:
-            child.communicate(stdin, timeout=seconds)
-        except BaseException:
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            child.wait()
-            raise
-    if child.returncode:
-        raise ValueError(f"Process exited {child.returncode}. See {logfile}.")
 
 
 @contextmanager
@@ -248,13 +232,22 @@ class DeploymentRunner:
                 return False
         wait_for(healthy, self.remaining(90), "RustFS health")
         write_json(self.logs / "deployed-candidate.json", self.candidate)
+        self.life.state["test"] = "running"
+        self.life.journal.save()
+        if self.settings.suite == "s3chaos-protocol":
+            self.life.state["protocol"] = run_protocol(self.preflight["s3chaos"], endpoint, access, secret,
+                                                       self.logs / "protocol", self.remaining)
+        else:
+            self.run_scanner(endpoint, access, secret)
+        self.life.state["test"] = "passed"
+        self.life.journal.save()
+
+    def run_scanner(self, endpoint, access, secret):
         runner = self.settings.testing_repo / "rustfs-scanner-usage-test.sh"
         command = ["bash", str(runner), "--endpoint", endpoint, "--admin-endpoint", endpoint,
                    "--candidate-manifest", str(self.logs / "deployed-candidate.json"), "--artifacts-dir",
                    str(self.logs / "scanner"), "--cases", "blackbox", "--testing-commit", self.preflight["testing_commit"],
                    "--aws-bin", self.preflight["aws"], "--rc-bin", self.preflight["rc"], "--yes"]
-        self.life.state["test"] = "running"
-        self.life.journal.save()
         self.run_command(command, "scanner.log", self.remaining(3600),
                          env={**os.environ, "RUSTFS_ACCESS_KEY": access, "RUSTFS_SECRET_KEY": secret})
         cases = {row["case_id"]: row for path in (self.logs / "scanner/cases").glob("*.json")
@@ -263,5 +256,3 @@ class DeploymentRunner:
             row.get("verdict") != "PASS" or row.get("cleanup_status") != "PASS" for row in cases.values()
         ):
             raise ValueError("Scanner did not produce passing results and cleanup for both blackbox cases.")
-        self.life.state["test"] = "passed"
-        self.life.journal.save()

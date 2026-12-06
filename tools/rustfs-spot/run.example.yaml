@@ -36,4 +36,5 @@ run:
   download_seconds: 190
   aws_bin: aws
   rc_bin: rc
+  s3chaos_bin: s3chaos
   session_cli: ali-instance-cli
