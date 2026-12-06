@@ -4567,7 +4567,9 @@
           ],
           "assertions": [
             "Crashes before and after mixed EOF CAS keep the observation, cleared cursor and fresh-sweep debt atomic.",
-            "A successor rejects late old-leader writes and never clears responsibility after losing an observation."
+            "A successor rejects late old-leader writes and never clears responsibility after losing an observation.",
+            "A periodic checkpoint RetryBucket requeues the bucket within its reload budget without recording a hard failure.",
+            "A bucket that exhausts its checkpoint reload budget records a hard failure instead of requeueing again."
           ],
           "probes": {
             "designCode": "USAGE-10",

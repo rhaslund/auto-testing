@@ -422,7 +422,7 @@ class MrfCorruptionTests(unittest.TestCase):
                 "validate_version_receipts": lambda *args: {"bucketIncarnationId": original.incarnation},
                 "idle_fleet": lambda *args: None, "map_target": lambda *args, **kwargs: {"cohort": [{"node": "node", "disk": 0}]}}.items():
                 stack.enter_context(patch.object(suite, name, replacement))
-            stack.enter_context(patch.dict(os.environ, {"GITHUB_RUN_ID": "12345"}))
+            stack.enter_context(patch.dict(os.environ, {"GITHUB_RUN_ID": "12345", "GITHUB_RUN_ATTEMPT": "1"}))
             stack.enter_context(patch.object(suite.records, "verify_reference", return_value={}))
             stack.enter_context(patch.object(suite.mrf, "acknowledge", return_value=(expected, [original.obligation()], {})))
             stack.enter_context(patch.object(suite.mrf, "read_checkpoints", return_value={}))
