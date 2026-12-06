@@ -77,10 +77,15 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             '<testsuite><testcase classname="s3tests.functional.test_s3" '
             'name="test_bucket_list_empty"/></testsuite>'
         )
+        failing_xml = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"><failure message="boom"/></testcase></testsuite>'
+        )
         scenarios = (
             ("stale report", 0, None, "did not produce JUnit"),
             ("interrupted report", 2, passing_xml, "pytest exited with status 2"),
             ("inconsistent test failure", 1, passing_xml, "no failure or error results"),
+            ("inconsistent zero exit with failure", 0, failing_xml, "exited with status 0 despite reporting failure or error results"),
             ("successful execution", 0, passing_xml, None),
         )
         for name, status, result_xml, error in scenarios:

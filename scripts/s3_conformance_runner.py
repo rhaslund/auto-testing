@@ -723,9 +723,15 @@ def execute_ceph_s3_tests(
         raise ConformanceConfigError(
             f"pytest exited with status {completed.returncode}. Inspect ceph-s3-tests-execution.log."
         )
-    if completed.returncode == 1 and not any(case.raw_status in ("fail", "error") for case in cases):
+    has_failure_or_error = any(case.raw_status in ("fail", "error") for case in cases)
+    if completed.returncode == 1 and not has_failure_or_error:
         raise ConformanceConfigError(
             "pytest exited with status 1 but reported no failure or error results. "
+            "Inspect ceph-s3-tests-execution.log."
+        )
+    if completed.returncode == 0 and has_failure_or_error:
+        raise ConformanceConfigError(
+            "pytest exited with status 0 despite reporting failure or error results. "
             "Inspect ceph-s3-tests-execution.log."
         )
     return cases
