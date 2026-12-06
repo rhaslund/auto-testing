@@ -594,7 +594,7 @@ def enc_209(c):
 
 
 def _listed_etags(c, bucket, schemes):
-    """No listing shows the MD5 of an encrypted object's plaintext as its ETag."""
+    """Single PUTs use a content MD5 for plain and SSE-S3 objects and an opaque ETag for SSE-C and KMS."""
     md5 = {}
     for name, headers in schemes.items():
         data = plain(f"{c.case_id} etag {name}", SIZE)
@@ -608,11 +608,11 @@ def _listed_etags(c, bucket, schemes):
             c.need(listed is not None, "the listing was refused")
             etags = {key: etag for key, (_, etag) in listed.items()}
             c.check(sorted(etags) == sorted(schemes), f"the listing names {sorted(etags)}, expected {sorted(schemes)}")
-            # The plaintext object is the control: its ETag is its MD5, which is what a leak would look like.
-            c.check(etags.get("plain") == md5["plain"],
-                    f"plaintext object: listed ETag {etags.get('plain')!r} is not its MD5, so the comparison proves nothing")
             for scheme in schemes:
-                if scheme != "plain":
+                if scheme in ("plain", "sse-s3"):
+                    c.check(etags.get(scheme) == md5[scheme],
+                            f"{scheme} object: listed ETag {etags.get(scheme)!r} differs from its content MD5")
+                else:
                     c.check(etags.get(scheme) not in (None, "", md5[scheme]),
                             f"{scheme} object: the listed ETag {etags.get(scheme)!r} is missing or is the MD5 of the plaintext")
 
@@ -800,7 +800,7 @@ CASES = {
     "ENC-207": ("SseCMultipartExact", False, enc_207),
     "ENC-208": ("SseCPartKeyMismatch", False, enc_208),
     "ENC-209": ("SseReadHeaderMismatch", False, enc_209),
-    "ENC-210": ("ListingEtagNotPlaintextMd5", False, enc_210),
+    "ENC-210": ("ListingEtagByEncryptionScheme", False, enc_210),
     "KMS-601": ("SseS3KeyNotNamed", True, kms_601),
     "KMS-602": ("SseKmsKeyResolutionExact", True, kms_602),
     "KMS-603": ("SseKmsRangeExact", True, kms_603),

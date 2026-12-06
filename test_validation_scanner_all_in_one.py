@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ from scripts.validation_scanner_all_in_one.oracles import (
     SCANNER_WORK_SOURCES,
     correlate_scanner_deep_heal_journal,
     evaluate_case_oracles,
+    normalize_scanner_source_counters,
     verify_inv1_heal_before_propagate,
     verify_inv2_no_resurrection,
     verify_inv3_worm_supremacy,
@@ -44,7 +46,7 @@ from scripts.validation_scanner_all_in_one.topology import (
     render_systemd_env,
     validate_topology_spec,
 )
-from scripts.validation_scanner_usage.client import Evidence, ProbeError
+from scripts.validation_scanner_usage.client import Evidence, ProbeError, utc_now
 from unittest.mock import Mock
 
 
@@ -177,6 +179,24 @@ def _make_journal_events(bucket: str, key: str, *, scan_mode: str = "Deep", sour
     }
 
 
+def _checkpoint_events(bucket, pids, epochs):
+    position = dict(event="scanner_cache_load_state", target="rustfs::scanner::data_usage",
+                    state="bucket_checkpoint_prepared", bucket=bucket, pool=0, set=0,
+                    cycle=11, resume_position=True)
+    return [dict(position, timestamp="2026-11-30T01:00:00Z", journal_pid=pids[0], leader_epoch=epochs[0]),
+            dict(position, timestamp="2026-11-30T01:00:05Z", journal_pid=pids[1], leader_epoch=epochs[1],
+                 previous_cycle=11, previous_leader_epoch=epochs[0])]
+
+
+def _failed_shard_heal(bucket, key, timestamp):
+    return [
+        dict(target="rustfs::heal::manager", event="heal_queue_admission", message="Heal queue request accepted",
+             request_id="bad-shard-task", source="scanner", result="accepted", timestamp=timestamp),
+        dict(target="rustfs::heal::task", event="heal_object_result", result="failed", error="Insufficient read quorum",
+             task_id="bad-shard-task", bucket=bucket, object=key, timestamp=timestamp),
+    ]
+
+
 def _healthy_observations() -> dict:
     payload_sha = _sha("cold-bitrot-payload")
     worm_sha = _sha("worm-payload")
@@ -184,6 +204,9 @@ def _healthy_observations() -> dict:
         "aio-test-usage-ilm": {"count": 10, "size": 40960, "versions": 14, "markers": 2},
         "aio-test-site-repl": {"count": 6, "size": 24576, "versions": 6, "markers": 0},
     }
+    events = _make_journal_events("aio-test-bitrot-heal", "cold/object-01.bin")
+    events["vm000"].extend(_checkpoint_events("aio-test-usage-ilm", (101, 203), (1, 2)))
+    events["vm000"].extend(_failed_shard_heal("aio-test-bitrot-heal", "bad.bin", "2026-11-30T01:00:07Z"))
     return {
         "scanner_status_before": _make_scanner_status(base=10, checked=0, queued=0, executed=0),
         "scanner_status_after": _make_scanner_status(base=10, checked=40, queued=12, executed=12),
@@ -193,7 +216,7 @@ def _healthy_observations() -> dict:
             {"leader_epoch": 2, "scanner_cycle": 12},
         ],
         "require_checkpoint_resume": True,
-        "checkpoint_resumed": True,
+        "rolling_restart": {"pids": {"vm000": [101, 203]}, "before_epoch": 1, "after_epoch": 2},
         "lock_timeout_503_count": 0,
         "bitrot_propagated_objects": [
             {
@@ -286,6 +309,8 @@ def _healthy_observations() -> dict:
             "ground_truth_buckets": ground_truth,
         },
         "unrecoverable_bitrot": {
+            "bucket": "aio-test-bitrot-heal", "key": "bad.bin", "corruption_boundary": "2026-11-30T01:00:06Z",
+            "observed_until": "2026-11-30T01:00:08Z",
             "corrupted_shards": 5,
             "parity_shards": 4,
             "unrecoverable_object_count": 1,
@@ -296,7 +321,7 @@ def _healthy_observations() -> dict:
             "healthy_duties_unblocked": True,
         },
         "journal": {
-            "events_by_node": _make_journal_events("aio-test-bitrot-heal", "cold/object-01.bin"),
+            "events_by_node": events,
             "targets": [{"bucket": "aio-test-bitrot-heal", "key": "cold/object-01.bin"}],
         },
         "cleanup": {
@@ -310,6 +335,363 @@ def _healthy_observations() -> dict:
 
 
 class TopologyAndLeaseTests(unittest.TestCase):
+
+    def test_site_add_lost_reply_removes_only_the_group_created_by_this_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = build_topology(run_prefix="lost-add")
+            sites = (spec.site_a.endpoints[0], spec.site_b.endpoints[0])
+            joined = {
+                "enabled": True, "serviceAccountAccessKey": "case-service",
+                "sites": [{"endpoint": endpoint, "deploymentID": f"deployment-{i}", "sync": "enable"} for i, endpoint in enumerate(sites)],
+            }
+            for outcome in ("committed", "unchanged", "partial", "foreign", "already-active", "remove-kept-active", "remove-lost-reply"):
+                with self.subTest(outcome=outcome):
+                    driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)))
+                    source, peer = Mock(), Mock()
+                    driver._make_client = lambda *_: peer
+                    snapshots = [joined, joined] if outcome == "already-active" else [{"enabled": False}, {"enabled": False}]
+                    mutations = []
+
+                    def admin(client, method, path, **kwargs):
+                        if path.endswith("/info"):
+                            return snapshots[0 if client is source else 1]
+                        if path.endswith("/add"):
+                            mutations.append("add")
+                            if outcome in {"committed", "remove-kept-active", "already-active", "remove-lost-reply"}:
+                                snapshots[:] = [joined, joined]
+                            elif outcome == "partial":
+                                snapshots[0] = joined
+                            elif outcome == "foreign":
+                                other = {**joined, "sites": [{"endpoint": "https://foreign.invalid", "deploymentID": "other"}]}
+                                snapshots[:] = [other, other]
+                            raise ProbeError("lost response")
+                        self.assertTrue(path.endswith("/remove"))
+                        mutations.append("remove")
+                        if outcome != "remove-kept-active":
+                            snapshots[:] = [{"enabled": False}, {"enabled": False}]
+                        if outcome == "remove-lost-reply":
+                            raise ProbeError("lost remove response")
+                        return {}
+
+                    driver._admin_request = admin
+                    with self.assertRaises(ProbeError):
+                        driver._configure_site_replication(source)
+                    errors = driver._teardown_control_plane(source)
+                    expected = [] if outcome == "already-active" else ["add"]
+                    if outcome in {"committed", "remove-kept-active", "remove-lost-reply"}:
+                        expected.append("remove")
+                    self.assertEqual(mutations, expected)
+                    self.assertEqual(bool(errors), outcome not in {"committed", "already-active", "remove-lost-reply"})
+                    if outcome == "committed":
+                        self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
+
+    def test_single_put_shard_selector_rejects_integrity_files_and_ambiguous_versions(self):
+        import shlex
+        for files, expected in (
+            ({"a/part.1.integrity.1": b"sidecar"}, None),
+            ({"a/part.2": b"other part"}, None),
+            ({"a/part.1": b"first", "b/part.1": b"second"}, None),
+            ({"a/part.1": b"", "a/part.1.integrity.1": b"sidecar"}, None),
+            ({"a/part.1.integrity.1": b"sidecar", "a/part.1": b"data"}, b"data"),
+        ):
+            with self.subTest(files=list(files)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shell = LiveAllInOneDriver._shard_command(1, "bucket", "key", 'cat "$f"')
+                for disk in ("/data/rustfs1", "/data/disk1", "/tmp/rustfs-smoke/site-a/disk1"):
+                    shell = shell.replace(disk, shlex.quote(str(root)))
+                for rel, data in files.items():
+                    path = root / "bucket/key" / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                proc = subprocess.run(["sh", "-c", shell], capture_output=True)
+                self.assertEqual(proc.returncode == 0, expected is not None)
+                if expected is not None:
+                    self.assertEqual(proc.stdout, expected)
+
+    def test_paired_usage_rejects_stale_counts_and_changing_version_ids(self):
+        truth = {"count": 1, "size": 3, "versions": 1, "markers": 1}
+        listing = {"Versions": [{"Key": "obj", "VersionId": "v1", "Size": 3}],
+                   "DeleteMarkers": [{"Key": "obj", "VersionId": "m1"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            for scenario, reason in (("stale", "markers mismatch"), ("changing", "inventory changed")):
+                with self.subTest(scenario=scenario):
+                    now = [0]
+                    driver = LiveAllInOneDriver(build_topology(run_prefix="paired"), Evidence(Path(tmp)),
+                                                clock_fn=lambda: now[0], poll_interval=1,
+                                                sleep_fn=lambda delay: now.__setitem__(0, now[0] + delay))
+                    driver.owned_site_a = {"bucket"}
+                    changed = {**listing, "DeleteMarkers": [{"Key": "obj", "VersionId": "m2"}]}
+                    driver._s3_call = Mock(side_effect=[listing, changed] * 2 if scenario == "changing" else None,
+                                           return_value=listing)
+                    stats = dict(truth, markers=0) if scenario == "stale" else truth
+                    snap = _make_certified_usage_snapshot(12, 2, {"bucket": stats})
+                    driver._admin_request = Mock(return_value=snap)
+                    samples = []
+                    with self.assertRaisesRegex(ProbeError, reason):
+                        driver._wait_for_usage_inventory(object(), samples, 11, 2, deadline=2)
+                    self.assertEqual(len(samples), 2)
+                    self.assertEqual(now[0], 2)
+
+    def test_reads_lifetime_source_work_from_admin_metrics(self):
+        row = {"source": "usage", "checked": 19, "queued": 5, "executed": 4, "failed": 1, "skipped": 2, "missed": 3}
+        metrics = {"source_work": [row], "current_cycle_source_work": [dict(row, checked=0)]}
+        parsed = normalize_scanner_source_counters({"metrics": metrics})
+        self.assertEqual(parsed["usage"]["checked"], 19)
+        self.assertEqual(parsed["usage"]["failed"], 1)
+        self.assertEqual(parsed["heal"]["present"], 0)
+        metrics["source_work"] = [dict(row, failed=False)]
+        self.assertEqual(normalize_scanner_source_counters({"metrics": metrics})["usage"]["present"], 0)
+
+    def test_corrupt_shard_must_regain_its_original_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            part = root / "bucket/cold/object/version/part.1"
+            part.parent.mkdir(parents=True)
+            payload = bytes(range(128))
+            part.write_bytes(payload)
+            def ssh(_node, command):
+                command = command.replace("/data/rustfs1 /data/disk1 /tmp/rustfs-smoke/site-a/disk1", str(root))
+                result = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+                return {"exit_code": result.returncode, "stdout": result.stdout}
+            driver = LiveAllInOneDriver(build_topology(run_prefix="shard"), Evidence(root / "evidence"),
+                                        ssh_runner=ssh, convergence_timeout=0.02)
+            digest = driver._inject_shard_bitrot("vm000", 1, "bucket", "cold/object")
+            self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+            self.assertNotEqual(part.read_bytes(), payload)
+            self.assertFalse(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
+            part.write_bytes(payload)
+            self.assertTrue(driver._observe_shard_repair("vm000", 1, "bucket", "cold/object", digest, threading.Event()))
+
+    def test_unrecoverable_fixture_requires_a_shared_above_parity_window(self):
+        for scenario in ("stable", "repaired", "restored_between_reads", "missing", "different_versions", "replaced_version"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                topology = build_topology(run_prefix="window")
+                driver = LiveAllInOneDriver(topology, Evidence(Path(tmp)))
+                goal = topology.parity_shards + 1
+                slots = [(node, drive) for drive in range(1, topology.site_a.disks_per_node + 1)
+                         for node in topology.site_a.nodes]
+                if scenario == "missing":
+                    slots = slots[:goal - 1]
+                originals = {slot: _sha(str(slot)) for slot in slots}
+                current = dict(originals)
+                mutated = set()
+                reads = {}
+                lock = threading.Lock()
+
+                def inject(node, drive, bucket, key):
+                    slot = node, drive
+                    with lock:
+                        if slot not in originals:
+                            return None
+                        mutated.add(slot)
+                        if scenario != "repaired":
+                            current[slot] = _sha("damaged" + str(slot))
+                        return originals[slot]
+
+                def observe(node, drive, bucket, key):
+                    slot = node, drive
+                    with lock:
+                        observed = current.get(slot)
+                        if slot in mutated:
+                            reads[slot] = reads.get(slot, 0) + 1
+                            if scenario == "restored_between_reads" and reads[slot] == 1:
+                                current[slot] = originals[slot]
+                        generation = "second" if slot == slots[0] and (
+                            scenario == "different_versions" or (scenario == "replaced_version" and slot in mutated)
+                        ) else "first"
+                        return (generation, observed) if observed else None
+
+                driver._inject_shard_bitrot = inject
+                driver._shard_sample = observe
+                if scenario == "stable":
+                    count, boundary = driver._inject_unrecoverable_shards("bucket", "key")
+                    self.assertEqual(count, goal)
+                    self.assertTrue(boundary)
+                    self.assertEqual(len(mutated), goal)
+                else:
+                    with self.assertRaises(ProbeError):
+                        driver._inject_unrecoverable_shards("bucket", "key")
+
+    def test_existing_bucket_sample_requires_completed_site_copy_and_empty_operator_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="existing"), Evidence(Path(tmp)), convergence_timeout=0)
+            sample = {"key": "repl/before-rule.bin", "version_id": "v1", "sha256": _sha("existing")}
+            driver._put_payload = Mock(return_value=sample)
+            driver._get_payload_sha256 = Mock(return_value=sample["sha256"])
+            driver._s3_call = Mock(return_value={"ReplicationStatus": "PENDING"})
+            with self.assertRaisesRegex(ProbeError, "Site replication did not finish"):
+                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+            driver._get_payload_sha256.assert_not_called()
+            driver._s3_call.side_effect = [{"ReplicationStatus": "COMPLETED"}, {"Versions": [{"Key": sample["key"]}]}]
+            with self.assertRaisesRegex(ProbeError, "already exists"):
+                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+            driver._get_payload_sha256.assert_called_once_with("b", "src", sample["key"], "v1")
+
+    def test_fleet_metrics_include_work_done_on_a_follower_and_keep_missing_sources_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
+            def admin(_client, _method, path, endpoint_index=0):
+                if path.endswith("datausageinfo"):
+                    return {"scanner_epoch": 9, "scanner_cycle": 12}
+                row = dict(source="heal", checked=endpoint_index, queued=1, executed=int(endpoint_index == 3),
+                           failed=0, skipped=0, missed=0)
+                return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1, "source_work": [row]}}
+            driver._admin_request = admin
+            status = driver._fleet_scanner_status(object())
+            self.assertEqual((status["leader_epoch"], status["scanner_cycle"]), (9, 12))
+            parsed = normalize_scanner_source_counters(status)
+            self.assertEqual((parsed["heal"]["checked"], parsed["heal"]["executed"]), (6, 1))
+            self.assertEqual(parsed["bitrot"]["present"], 0)
+
+    def test_restart_waits_for_the_specific_peer_to_serve_signed_admin_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="restart"), Evidence(Path(tmp)), sleep_fn=lambda _: None)
+            peers = []
+            def admin(_client, _method, _path, endpoint_index=0):
+                peers.append(endpoint_index)
+                if endpoint_index == 1 and peers.count(1) == 1:
+                    raise ProbeError("Admin returned HTTP 500")
+                return {"enabled": True}
+            driver._admin_request = admin
+            driver._wait_site_a_ready(object(), 1)
+            self.assertEqual(peers, [1, 1])
+
+    def test_fleet_waits_for_a_published_root_before_reporting_a_scanner_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            observed = {"scanner_epoch": 9, "scanner_cycle": 90, "usage_snapshot_observational": True}
+            root = {"scanner_epoch": 2, "scanner_cycle": 5}
+            samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
+
+            def admin(_client, _method, path, endpoint_index=0):
+                if path.endswith("datausageinfo"):
+                    return samples()
+                return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
+
+            driver._admin_request = admin
+            status = driver._fleet_scanner_status(object())
+            self.assertEqual((status["leader_epoch"], status["scanner_cycle"]), (2, 5))
+            self.assertEqual(samples.call_count, 2)
+
+    def test_rolling_restart_refuses_an_observation_only_sample_before_touching_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="published"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(return_value={"scanner_epoch": 1, "scanner_cycle": 5,
+                                                        "usage_snapshot_observational": True})
+            with self.assertRaisesRegex(ProbeError, "No published Scanner epoch and cycle"):
+                driver._wait_for_published_usage(object(), 2.0)
+            self.assertEqual(ticks[0], 2.0)
+
+    def test_restart_fence_waits_for_a_new_epoch_at_or_beyond_the_previous_cycle(self):
+        previous = {"scanner_epoch": 4, "scanner_cycle": 16}
+        current = {"scanner_epoch": 5, "scanner_cycle": 18}
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="epoch"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(side_effect=[previous, current])
+            self.assertEqual(driver._restart_usage_fence(object(), previous, 4.0), current)
+            for invalid in (previous, {"scanner_epoch": 3, "scanner_cycle": 20},
+                            {"scanner_epoch": 5, "scanner_cycle": 15}, {"scanner_epoch": True}):
+                with self.subTest(invalid=invalid):
+                    ticks[0] = 0.0
+                    driver._admin_request = Mock(return_value=invalid)
+                    with self.assertRaises(ProbeError):
+                        driver._restart_usage_fence(object(), previous, 2.0)
+
+    def test_restart_fence_follows_the_authoritative_publication_behind_observed_usage(self):
+        previous = {"scanner_epoch": 1, "scanner_cycle": 10, "usage_snapshot_observational": True,
+                    "usage_snapshot_authoritative_baseline": {"scanner_epoch": 1, "scanner_cycle": 8}}
+        observation = {**previous, "scanner_epoch": 3, "scanner_cycle": 12}
+        certified = {"scanner_epoch": 3, "scanner_cycle": 8}
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0.0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="rolling"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: ticks[0],
+                                        sleep_fn=lambda delay: ticks.__setitem__(0, ticks[0] + delay))
+            driver._admin_request = Mock(side_effect=[observation, certified])
+            self.assertEqual(driver._restart_usage_fence(object(), previous, 4.0), certified)
+            self.assertEqual(driver._admin_request.call_count, 2)
+
+            anchored = {**observation, "usage_snapshot_authoritative_baseline": certified}
+            driver._admin_request = Mock(return_value=anchored)
+            accepted = driver._restart_usage_fence(object(), previous, 4.0)
+            self.assertEqual(accepted, anchored)
+            self.assertEqual(driver._published_usage_identity(accepted), certified)
+
+            for baseline in ({"scanner_epoch": 1, "scanner_cycle": 7},
+                             {"scanner_epoch": 0, "scanner_cycle": 12}):
+                with self.subTest(regression=baseline):
+                    driver._admin_request = Mock(return_value={**observation, "usage_snapshot_authoritative_baseline": baseline})
+                    with self.assertRaisesRegex(ProbeError, "regressed"):
+                        driver._restart_usage_fence(object(), previous, 4.0)
+
+            for baseline in (None, {}, {"scanner_epoch": True, "scanner_cycle": 8}):
+                with self.subTest(missing=baseline):
+                    driver._admin_request = Mock(return_value=certified)
+                    with self.assertRaisesRegex(ProbeError, "Missing published"):
+                        driver._restart_usage_fence(object(), {**previous, "usage_snapshot_authoritative_baseline": baseline}, 4.0)
+                    driver._admin_request.assert_not_called()
+
+    def test_rolling_restart_selects_the_measured_active_leader_and_a_distinct_follower(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = [0]
+            driver = LiveAllInOneDriver(build_topology(run_prefix="roles"), Evidence(Path(tmp)),
+                                        poll_interval=1, clock_fn=lambda: clock[0],
+                                        sleep_fn=lambda delay: clock.__setitem__(0, clock[0] + delay))
+            roles = [False, False, False, True]
+            active = [True]
+            def status(_site, _method, _path, endpoint_index=0):
+                return {"metrics": {"leader_lock_held_by_this_process": roles[endpoint_index],
+                                    "current_cycle_active": active[0], "current_cycle": 27}}
+            driver._admin_request = status
+            leader, _, owner, cycle = driver._rolling_restart_target(object(), set(), 4)
+            self.assertEqual(leader, 3)
+            self.assertEqual((owner, cycle), (3, 27))
+            roles = [True, False, False, False]
+            follower, _, owner, cycle = driver._rolling_restart_target(object(), {leader}, 4)
+            self.assertNotIn(follower, (leader, owner))
+            self.assertEqual((owner, cycle), (0, 27))
+            for leaders, busy in [([True, False, False, True], True), (roles, False), ([None] * 4, True)]:
+                with self.subTest(leaders=leaders, busy=busy):
+                    roles, active[0], clock[0] = leaders, busy, 0
+                    with self.assertRaises(ProbeError):
+                        driver._rolling_restart_target(object(), set(), 2)
+            single = LiveAllInOneDriver(build_topology("smoke", run_prefix="single"), Evidence(Path(tmp)))
+            with self.assertRaisesRegex(ProbeError, "distinct leader and follower"):
+                single._rolling_restart_target(object(), set(), 2)
+
+    def test_teardown_cleans_both_mirrors_before_releasing_the_tier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="teardown"), Evidence(Path(tmp)))
+            driver._configured_tier_name = "WARM_FIXTURE"
+            driver.owned_site_a = {"src"}
+            driver.owned_site_b = {"dst"}
+            driver.owned_tier = {"warm-bucket"}
+            driver._mirror_candidates = {"src", "dst"}
+            calls = []
+            driver._s3_call = lambda *_args: {}
+            driver._listed_bucket_names = lambda _client: {"src", "dst", "unrelated"}
+            def cleanup(client, buckets, **_kwargs):
+                calls.append((client, sorted(buckets)))
+                buckets.clear()
+                return []
+            driver._cleanup_buckets = cleanup
+            driver._admin_request = lambda _client, method, path, **_kw: calls.append((method, path))
+            driver._scan_orphan_files_on_nodes = lambda _prefix: []
+            lease = Mock(entered=False)
+            lease.finish.return_value = {"state": "clean"}
+            self.assertEqual(driver._finish_case("a", "b", "tier", lease, 0)["status"], "PASS")
+            self.assertEqual(calls, [("a", ["dst", "src"]), ("b", ["dst", "src"]),
+                                     ("DELETE", "/rustfs/admin/v3/tier/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
+
     def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
         run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
         spec = build_topology(run_prefix="operator")
@@ -454,6 +836,189 @@ class TopologyAndLeaseTests(unittest.TestCase):
 
 
 class InvariantOracleTests(unittest.TestCase):
+    def test_containment_requires_a_scanner_failure_for_the_injected_object(self):
+        from scripts.validation_scanner_all_in_one.oracles import scanner_containment_failure
+
+        fault = {"bucket": "damaged", "key": "corrupt.bin", "corruption_boundary": "2026-12-02T00:00:01Z"}
+        admitted, failed = _failed_shard_heal("damaged", "corrupt.bin", "2026-12-02T00:00:02Z")
+        def check(adm, result):
+            return scanner_containment_failure({"vm0": [adm, result]}, fault)
+        self.assertTrue(check(admitted, failed))
+        for changes in ({"bucket": "different"}, {"object": "wrong"}, {"task_id": "another"},
+                        {"error": "Object damaged/corrupt.bin not found"}, {"result": "ok"}, {"timestamp": "2026-12-02T00:00:00Z"}):
+            with self.subTest(changes=changes):
+                self.assertFalse(check(admitted, dict(failed, **changes)))
+        self.assertFalse(check(dict(admitted, source="manual"), failed))
+        self.assertFalse(scanner_containment_failure({"vm0": [admitted, failed]}, dict(fault, observed_until="2026-12-02T00:00:01Z")))
+        self.assertFalse(scanner_containment_failure({"vm0": [admitted], "vm1": [failed]}, fault))
+        obs = _healthy_observations()
+        obs["journal"]["events_by_node"].clear()
+        self.assertFalse(verify_inv7_unrecoverable_bitrot_containment(obs).passed)
+
+    def test_late_journal_work_is_read_before_teardown_within_the_case_deadline(self):
+        from unittest.mock import Mock
+        target = dict(bucket="bucket", key="cold")
+        fault = dict(bucket="bucket", key="damaged", corruption_boundary="2026-11-30T01:00:00Z")
+        early = _make_journal_events("bucket", "cold")
+        del early["vm000"][-1]
+        late = _make_journal_events("bucket", "cold")
+        late["vm000"].extend(_failed_shard_heal("bucket", "damaged", "2026-11-30T01:00:07Z"))
+        driver = object.__new__(LiveAllInOneDriver)
+        for until, expected in ((2, late), (0, early)):
+            now = [0]
+            driver.poll_interval = 1
+            driver._clock_fn = lambda: now[0]
+            driver._sleep_fn = lambda n: now.__setitem__(0, now[0] + n)
+            driver._read_fleet_journal = Mock(side_effect=[early, late])
+            result = driver._wait_for_heal_journal("start", early, target, fault, until)
+            self.assertEqual(result, expected)
+            self.assertEqual(driver._read_fleet_journal.call_count, 2 if until else 0)
+
+    def test_resumed_cursor_requires_the_same_checkpoint_across_real_processes(self):
+        from scripts.validation_scanner_all_in_one.oracles import resumed_bucket_checkpoint
+
+        old = dict(event="scanner_cache_load_state", target="rustfs::scanner::data_usage",
+                   state="bucket_checkpoint_prepared", bucket="wide", pool=0, set=0,
+                   cycle=11, leader_epoch=2, resume_position=True, journal_pid=101,
+                   timestamp="2026-12-01T10:00:00Z")
+        new = dict(old, journal_pid=203, leader_epoch=3, previous_cycle=11,
+                   previous_leader_epoch=2, timestamp="2026-12-01T10:00:05Z")
+        def resume(before, after, **kw):
+            return resumed_bucket_checkpoint({"vm1": [before, after]}, {"vm1": (101, 203)},
+                                             {"wide"}, kw.get("before_epoch", 2), kw.get("after_epoch", 3))
+
+        self.assertEqual(resume(old, new)["bucket"], "wide")
+        for field, value in {"bucket": "other", "set": 1, "pool": 1, "journal_pid": 101,
+                             "previous_cycle": 0, "previous_leader_epoch": 3, "resume_position": False,
+                             "timestamp": old["timestamp"], "target": "other"}.items():
+            with self.subTest(field=field):
+                self.assertIsNone(resume(old, dict(new, **{field: value})))
+        self.assertIsNone(resume(dict(old, journal_pid=202), new))
+        self.assertIsNone(resume(dict(old, resume_position=False), new))
+        self.assertIsNone(resume(old, new, after_epoch=2))
+        cross_peer_restarted = resumed_bucket_checkpoint(
+            {"vm2": [dict(new, journal_pid=250)], "vm1": [old]},
+            {"vm1": (101, 203), "vm2": (150, 250)},
+            {"wide"}, 2, 3,
+        )
+        self.assertEqual((cross_peer_restarted["old_node"], cross_peer_restarted["node"], cross_peer_restarted["new_pid"]),
+                         ("vm1", "vm2", 250))
+        self.assertIsNone(resumed_bucket_checkpoint(
+            {"vm2": [dict(new, journal_pid=150)], "vm1": [old]},
+            {"vm1": (101, 203), "vm2": (150, 250)},
+            {"wide"}, 2, 3,
+        ))
+        cross_peer_unrestarted = resumed_bucket_checkpoint(
+            {"vm3": [dict(new, journal_pid=305)], "vm1": [old]},
+            {"vm1": (101, 203)},
+            {"wide"}, 2, 3,
+        )
+        self.assertEqual((cross_peer_unrestarted["old_node"], cross_peer_unrestarted["node"], cross_peer_unrestarted["new_pid"]),
+                         ("vm1", "vm3", 305))
+        obs = _healthy_observations()
+        del obs["rolling_restart"], obs["require_checkpoint_resume"]
+        obs["checkpoint_resumed"] = True
+        self.assertFalse(evaluate_case_oracles("scanner.all-in-one.restart-and-recovery", obs)["passed"])
+
+    def test_site_a_inventory_paginates_object_versions_and_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="inv-page"), Evidence(Path(tmp)))
+            driver.owned_site_a = {"bucket"}
+            calls = []
+
+            def s3_call(_client, op, *args, **_kw):
+                calls.append((op, args))
+                if "--key-marker" not in args:
+                    return {
+                        "IsTruncated": True,
+                        "NextKeyMarker": "k1000",
+                        "NextVersionIdMarker": "v1000",
+                        "Versions": [{"Key": f"k{i:04d}", "VersionId": f"v{i:04d}", "Size": 10} for i in range(1, 1001)],
+                        "DeleteMarkers": [{"Key": "m1", "VersionId": "dm1", "IsLatest": True}],
+                    }
+                return {
+                    "IsTruncated": False,
+                    "Versions": [{"Key": "k1001", "VersionId": "v1001", "Size": 25}],
+                    "DeleteMarkers": [{"Key": "m2", "VersionId": "dm2", "IsLatest": False}],
+                }
+
+            driver._s3_call = s3_call
+            listings, _identities, totals = driver._site_a_inventory(object())
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--no-paginate", calls[0][1])
+            self.assertIn("--key-marker", calls[1][1])
+            self.assertIn("k1000", calls[1][1])
+            self.assertIn("--version-id-marker", calls[1][1])
+            self.assertIn("v1000", calls[1][1])
+            self.assertFalse(listings["bucket"]["IsTruncated"])
+            self.assertEqual(totals["bucket"], {"count": 1001, "size": 10025, "versions": 1001, "markers": 2})
+
+            driver._s3_call = Mock(return_value={"IsTruncated": True, "Versions": []})
+            with self.assertRaisesRegex(ProbeError, "NextKeyMarker"):
+                driver._site_a_inventory(object())
+
+    def test_successful_access_logs_are_filtered_before_ssh_returns(self):
+        import os
+
+        success = {"target": "rustfs::server::http", "event": "http_request_completed",
+                   "level": "INFO", "status_code": 200, "result": "success", "message": "HTTP request completed"}
+        retained = [
+            dict(success, status_code=503), dict(success, http_status=503),
+            dict(success, level="WARN"), dict(success, result="error"),
+            dict(success, message="namespace_lock_timeout"),
+            dict(success, message="replication_loop detected"),
+            dict(success, target="rustfs::scanner"), dict(success, status_code="unknown"),
+            {"target": "rustfs::scanner::data_usage", "event": "scanner_cache_load_state"},
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            rows = root / "rows"
+            records = [json.dumps({"_PID": "417", "MESSAGE": json.dumps(e)}) for e in [success] * 512 + retained]
+            rows.write_text("\n".join(records) + "\n")
+            journal = root / "journalctl"
+            journal.write_text('#!/bin/sh\ncat "$ROWS"\nexit "$JOURNAL_EXIT"\n')
+            journal.chmod(0o700)
+            env = {**os.environ, "PATH": scratch + os.pathsep + os.environ["PATH"],
+                   "ROWS": str(rows), "JOURNAL_EXIT": "0"}
+            returned = []
+            def run_remote(_node, command):
+                process = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, check=False)
+                returned.append(len(process.stdout.splitlines()))
+                return {"exit_code": process.returncode, "timed_out": False, "stdout": process.stdout}
+            driver = object.__new__(LiveAllInOneDriver)
+            driver._exec_ssh = run_remote
+            self.assertEqual(driver._ssh_json_journal("vm1", "2026-12-02 02:00:00 UTC"),
+                             [dict(event, journal_pid=417) for event in retained])
+            self.assertEqual(returned, [len(retained)])
+            env["JOURNAL_EXIT"] = "3"
+            with self.assertRaises(ProbeError):
+                driver._ssh_json_journal("vm1", "2026-12-02 02:00:00 UTC")
+
+    def test_journal_counts_published_503_status_fields(self):
+        from scripts.validation_scanner_all_in_one import runner
+
+        for key in ("status_code", "status", "http_status"):
+            for code in (503, "503"):
+                with self.subTest(key=key, code=code):
+                    self.assertTrue(runner.journal_lock_timeout(json.dumps({"span": {key: code}})))
+        self.assertTrue(runner.journal_lock_timeout(json.dumps({"error": "Namespace_Lock_Timeout"})))
+        for value in ({"status_code": 200}, {"status": 5030}, {"object_size": 503}, {"message": "tier 503"}):
+            self.assertFalse(runner.journal_lock_timeout(json.dumps(value)))
+
+    def test_journal_requires_success_and_reads_pid_from_journald(self):
+        import unittest.mock as mock
+
+        driver = object.__new__(LiveAllInOneDriver)
+        service = json.dumps({"event": "scanner_cache_load_state", "journal_pid": 999})
+        wrapped = json.dumps({"MESSAGE": service, "_PID": "118"})
+        row = dict(exit_code=0, timed_out=False, stdout=wrapped)
+        driver._exec_ssh = mock.Mock(return_value=row)
+        self.assertEqual(driver._ssh_json_journal("vm1", "date")[0]["journal_pid"], 118)
+        for failed in (dict(row, exit_code=1), dict(row, timed_out=True)):
+            driver._exec_ssh.return_value = failed
+            with self.assertRaises(ProbeError):
+                driver._ssh_json_journal("vm1", "date")
+
     def test_all_eight_invariants_and_journal_pass_on_healthy_fixture(self) -> None:
         obs = _healthy_observations()
         self.assertTrue(verify_inv1_heal_before_propagate(obs).passed)
@@ -746,7 +1311,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
     def test_live_driver_releases_lease_and_populates_all_invariants(self) -> None:
         from scripts.validation_scanner_usage.client import Evidence, ProbeError
 
-        topo = build_topology("smoke", seed_objects=4, run_prefix="aio-live")
+        topo = replace(build_topology("full", seed_objects=4, run_prefix="aio-live"), use_fleet_lease=False)
 
         class FakeClusterState:
             def __init__(self) -> None:
@@ -759,6 +1324,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.admin_ops: list[tuple[str, str]] = []
                 self.wide_max_keys_seen = 0
                 self.clock = 100.0
+                self.journal_reads = 0
+                self.late_miss = False
 
             def propagate_background_duties(self) -> None:
                 site_a = self.sites[topo.site_a.endpoints[0]]
@@ -807,6 +1374,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.versioned: dict[str, bool] = {}
                 self.admin_calls = 0
                 self.usage_polls = 0
+                self.reported_late_expiry = False
                 self.epoch = 1
                 self.cycle = 2
 
@@ -878,6 +1446,10 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         self.cluster.wide_max_keys_seen = max(
                             self.cluster.wide_max_keys_seen, len(self.buckets[bkt])
                         )
+                    if bkt == topo.buckets.bucket_repl_source and self.cluster.site_repl_enabled:
+                        peer = self.cluster.sites[topo.site_b.endpoints[0]]
+                        peer.buckets.setdefault(bkt, {})[new_vid] = copy.deepcopy(self.buckets[bkt][new_vid])
+                        self.buckets[bkt][new_vid]["replication_status"] = "COMPLETED"
                     return {"VersionId": new_vid}
                 if op == "head-object":
                     entries = [
@@ -891,6 +1463,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         "VersionId": entries[-1]["VersionId"],
                         "ContentLength": entries[-1]["Size"],
                         "StorageClass": entries[-1]["storage_class"],
+                        "ReplicationStatus": entries[-1].get("replication_status"),
                     }
                 if op == "get-object":
                     out_file = Path(tokens[-1])
@@ -986,9 +1559,23 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 if method == "PUT" and path == "/rustfs/admin/v3/site-replication/remove":
                     self.cluster.site_repl_enabled = False
                     return {"status": "ok"}
+                if method == "GET" and path == "/rustfs/admin/v3/site-replication/info":
+                    if not self.cluster.site_repl_enabled:
+                        return {"enabled": False}
+                    return {
+                        "enabled": True, "serviceAccountAccessKey": "case-service",
+                        "sites": [
+                            {"endpoint": site.endpoints[0], "deploymentID": site.role, "sync": "enable"}
+                            for site in (topo.site_a, topo.site_b)
+                        ],
+                    }
                 if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
                     return {"enabled": True, "Metrics": {"failedCount": 0}}
-                return self.admin(path)
+                response = self.admin(path)
+                if path.endswith("/scanner/status") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
+                    response["metrics"] = {"leader_lock_held_by_this_process": _kw.get("endpoint_index", 0) == 3,
+                                           "current_cycle_active": True, "current_cycle": self.cycle}
+                return response
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
@@ -1004,6 +1591,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         executed=10,
                         failed=(1 if self.cluster.current_case == "scanner.all-in-one.cross-feature-races" else 0),
                     )
+                    if self.cluster.late_miss and self.cluster.journal_reads >= 2:
+                        st["work_sources"]["bitrot"]["missed"] += 1
                     st.update(
                         {
                             "leader_epoch": self.epoch,
@@ -1020,10 +1609,13 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 buckets_usage = {}
                 for bkt, vers in self.buckets.items():
                     dms = self.markers.get(bkt, [])
-                    dm_latest = {m["Key"] for m in dms if m.get("IsLatest")}
+                    if not self.reported_late_expiry and any(m["VersionId"] == "late-ilm" for m in dms):
+                        # The first published scan still predates the marker visible in S3.
+                        dms = [m for m in dms if m["VersionId"] != "late-ilm"]
+                        self.reported_late_expiry = True
                     buckets_usage[bkt] = {
                         "size": sum(v["Size"] for v in vers.values()),
-                        "objects_count": len({v["Key"] for v in vers.values() if v["Key"] not in dm_latest}),
+                        "objects_count": len({v["Key"] for v in vers.values()}),
                         "versions_count": len(vers),
                         "delete_markers_count": len(dms),
                         "usage_value_state": "certified",
@@ -1046,7 +1638,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 }
 
         journal_lines = "\n".join(
-            json.dumps(ev)
+            json.dumps({"MESSAGE": json.dumps(ev), "_PID": "100"})
             for ev in [
                 {
                     "timestamp": "2026-11-30T01:00:00Z",
@@ -1095,12 +1687,16 @@ class EndToEndReceiptGateTests(unittest.TestCase):
             ]
         )
 
-        # Exercise all 3 canonical cases through LiveAllInOneDriver!
-        for case_id in ALL_IN_ONE_CASES:
-            with self.subTest(case_id=case_id):
+        scenarios = [(case, False) for case in ALL_IN_ONE_CASES] + [("scanner.all-in-one.cross-feature-races", True)]
+        for case_id, late_miss in scenarios:
+            with self.subTest(case_id=case_id, late_miss=late_miss):
                 cluster = FakeClusterState()
+                cluster.late_miss = late_miss
                 cluster.current_case = case_id  # type: ignore[attr-defined]
                 lease_outcomes: list[str] = []
+                damaged_drives = set()
+                restarted_pids = {}
+                restarted_epochs = {}
 
                 def make_client(eps: tuple[str, ...], _adm: tuple[str, ...]) -> FakeS3AdminClient:
                     if eps[0] not in cluster.sites:
@@ -1109,16 +1705,38 @@ class EndToEndReceiptGateTests(unittest.TestCase):
 
                 def fake_ssh(_node: str, cmd: str) -> dict:
                     if "journalctl" in cmd:
-                        return {"exit_code": 0, "timed_out": False, "stdout": journal_lines}
+                        if _node == topo.site_a.nodes[0]:
+                            cluster.journal_reads += 1
+                        # ILM may expire the current key after the peer-convergence poll.
+                        site_a = cluster.sites[topo.site_a.endpoints[0]]
+                        markers = site_a.markers[topo.buckets.usage_ilm_bucket]
+                        if not any(m["VersionId"] == "late-ilm" for m in markers):
+                            markers.append({"Key": "exp/worm-comp.bin", "VersionId": "late-ilm", "IsLatest": True})
+                        positions = _checkpoint_events(topo.buckets.usage_ilm_bucket, restarted_pids[_node],
+                                                       restarted_epochs[_node]) if _node in restarted_pids else []
+                        extra = [json.dumps({"_PID": str(ev["journal_pid"]), "MESSAGE": json.dumps(ev)}) for ev in positions]
+                        if case_id == "scanner.all-in-one.cross-feature-races":
+                            failures = _failed_shard_heal(topo.buckets.bitrot_heal_bucket, "unrecoverable/corrupt.bin", utc_now())
+                            extra.extend(json.dumps({"_PID": "100", "MESSAGE": json.dumps(ev)}) for ev in failures)
+                        return {"exit_code": 0, "timed_out": False, "stdout": "\n".join([journal_lines, *extra])}
                     if "systemctl restart rustfs" in cmd:
                         site_a = cluster.sites[topo.site_a.endpoints[0]]
+                        restarted_epochs[_node] = (site_a.epoch, site_a.epoch + 1)
                         site_a.epoch += 1
+                        restarted_pids[_node] = (100, 100 + site_a.epoch)
                         site_a.cycle += 1
-                        return {"exit_code": 0, "timed_out": False, "stdout": ""}
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"100 {100 + site_a.epoch}"}
                     if "SHARDS=" in cmd:
                         return {"exit_code": 0, "timed_out": False, "stdout": "SHARDS=4 CORRUPT=0\n"}
+                    drive = (_node, cmd.partition(";")[0])
                     if "FLIPPED" in cmd:
-                        return {"exit_code": 0, "timed_out": False, "stdout": "FLIPPED\n"}
+                        if "unrecoverable/corrupt.bin" in cmd:
+                            damaged_drives.add(drive)
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"FLIPPED {_sha('shard')}\n"}
+                    if "sha256sum" in cmd:
+                        damaged = "unrecoverable/corrupt.bin" in cmd and drive in damaged_drives
+                        digest = _sha("damaged" if damaged else "shard")
+                        return {"exit_code": 0, "timed_out": False, "stdout": f"{digest}  /data/fixture/generation/part.1\n"}
                     return {"exit_code": 0, "timed_out": False, "stdout": ""}
 
                 class TrackingLease(FleetLease):
@@ -1126,7 +1744,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         lease_outcomes.append(cleanup_outcome)
                         return super().finish(cleanup_outcome)
 
-                ev = Evidence(self.root / f"live-driver-{case_id}")
+                ev = Evidence(self.root / f"live-driver-{case_id}-{late_miss}")
                 driver = LiveAllInOneDriver(
                     topo,
                     ev,
@@ -1144,11 +1762,21 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self.assertIn(("PUT", "/rustfs/admin/v3/tier"), cluster.admin_ops)
                 self.assertIn(("PUT", "/rustfs/admin/v3/set-remote-target"), cluster.admin_ops)
                 self.assertIn(("PUT", "/rustfs/admin/v3/site-replication/add"), cluster.admin_ops)
+                self.assertLess(cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/site-replication/add")),
+                                cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/set-remote-target")))
                 self.assertEqual(obs["cleanup"]["status"], "PASS")
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])
+                paired = obs["usage_convergence"]["snapshots"][-2:]
+                self.assertEqual([s["snapshot"]["buckets_usage"][topo.buckets.usage_ilm_bucket]["delete_markers_count"]
+                                  for s in paired], [0, 1])
                 evaluated = evaluate_case_oracles(case_id, obs)
-                self.assertTrue(evaluated["passed"], evaluated["violations"])
+                if late_miss:
+                    self.assertGreaterEqual(cluster.journal_reads, 2)
+                    self.assertFalse(evaluated["passed"], "The last journal poll reported a missed bitrot job")
+                    self.assertTrue(any("'bitrot' recorded missed=1" in reason for reason in evaluated["violations"]))
+                else:
+                    self.assertTrue(evaluated["passed"], evaluated["violations"])
 
         # Verify failed bitrot injection raises ProbeError instead of being masked!
         cluster_fail = FakeClusterState()
@@ -1160,7 +1788,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
             client_factory=lambda eps, _adm: cluster_fail.sites.setdefault(
                 eps[0], FakeS3AdminClient(eps[0], cluster_fail)
             ),
-            ssh_runner=lambda _node, _cmd: {"exit_code": 1, "timed_out": False, "stdout": ""},
+            ssh_runner=lambda _node, cmd: ({"exit_code": 0, "stdout": "SHARDS=4 CORRUPT=0"}
+                                            if "SHARDS=" in cmd else {"exit_code": 1, "stdout": ""}),
         )
         with self.assertRaisesRegex(ProbeError, "Failed to inject single-shard silent bitrot"):
             fail_driver.run_case("scanner.all-in-one.steady-convergence")

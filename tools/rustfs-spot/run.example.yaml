@@ -1,0 +1,40 @@
+# Example for the Hong Kong 1x4 scanner run. Confirm the actual budget and
+# account-wide Cloud Assistant change before using it for a live run.
+cloud:
+  profile: rustfs-spot
+  expected_account_id: null
+  regions: [cn-hongkong]
+  spot:
+    bid_strategy: SpotWithPriceLimit
+    duration_hours: 0
+    price_limit_per_type:
+      ecs.c7.large: '0.16'
+
+deployment:
+  architecture: x86_64
+  instance_types: [ecs.c7.large]
+  image_name: ubuntu_24_04_x64_20G_alibase_*.vhd
+  system_disk: {category: cloud_essd, size_gib: 40, performance_level: PL0}
+  data_disks: {category: cloud_essd, size_gib: 20, performance_level: PL0}
+
+budget:
+  currency: CNY
+  max_estimated_hourly_cost: '0.35'
+  max_estimated_run_cost: '0.40'
+  max_lifetime_minutes: 60
+
+limits:
+  max_nodes: 1
+  max_disks_per_node: 4
+
+run:
+  zone: cn-hongkong-b
+  cleanup_reserve_minutes: 15
+  manage_cloud_assistant: true
+  assistant_readback_regions: [cn-hangzhou]
+  artifact_transport: public-download
+  download_seconds: 190
+  aws_bin: aws
+  rc_bin: rc
+  s3chaos_bin: s3chaos
+  session_cli: ali-instance-cli

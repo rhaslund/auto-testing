@@ -20,7 +20,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from uuid import NAMESPACE_DNS, uuid5
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.validation_catalog import catalog_modules, validate_snapshot
 from scripts.validation_report import check_result
@@ -30,7 +30,7 @@ from scripts.validation_scanner_usage.contracts import CASES, assertion_id, cata
 from scripts.validation_scanner_usage.cycle import CycleTracker
 from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
 from scripts.validation_scanner_usage.native import run_native
-from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, render_report
+from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, PublicProbe, render_report
 
 ROOT = Path(__file__).resolve().parent
 
@@ -293,6 +293,82 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(check_result(catalog_module()["cases"][0], result, gate=True,
                                      artifacts_root=self.directory, target_environments=["configured-endpoint"]))
         self.assertIn("USAGE-01-A03", render_report([result]))
+
+    def test_freshness_samples_new_publications_and_checks_carried_counters(self):
+        for carried_size in (48, 47):
+            with self.subTest(carried_size=carried_size):
+                fixture, evidence = Mock(), Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"size": 48}, "listed")
+                probe = PublicProbe(Mock(), fixture, evidence, options(
+                    endpoints=["node0", "node1"], convergence_timeout=10, poll_interval=0, freshness_samples=2))
+                frames = iter([(8, "certified", 32, 1)] * 4 + [(9, "certified", 48, 2), (10, "carried", carried_size, 2)])
+
+                def sample(_bucket):
+                    cycle, state, size, certificate = next(frames)
+                    probe.observed.append({"scanner_cycle": cycle})
+                    return {"state": state, "size": size, "count": 1, "certificate": certificate, "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle, patch.object(probe, "sample", sample):
+                    if carried_size != 48:
+                        with self.assertRaisesRegex(ProbeError, "Carried counters changed"):
+                            probe.freshness()
+                        continue
+                    probe.freshness()
+                self.assertEqual(evidence.save.call_args.args[1]["published_cycles"], [9, 10])
+                self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
+                self.assertEqual(settle.call_count, 2)
+
+    def test_freshness_distinguishes_an_unsampled_certificate_from_a_replacement(self):
+        original = certificate(94)
+        changed_time = {**original, "certified_at": {**original["certified_at"], "nanos_since_epoch": 1}}
+        cases = [
+            (certificate(95), "BLOCKED"),
+            (changed_time, "FAIL"),
+            (certificate(93), "FAIL"),
+            (certificate(101), "FAIL"),
+            (certificate(102), "FAIL"),
+            ({**certificate(95), "epoch": 2}, "FAIL"),
+            (None, "FAIL"),
+        ]
+        for carried, verdict in cases:
+            with self.subTest(carried=carried):
+                fixture = Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"count": 64, "size": 67552}, "listed")
+                probe = PublicProbe(Mock(), fixture, Mock(), options(poll_interval=0, freshness_samples=1))
+                frames = iter([(94, "certified", original), (101, "carried", carried)])
+
+                def sample(_bucket):
+                    cycle, state, cert = next(frames)
+                    probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+                    return {"state": state, "certificate": cert, "count": 64, "size": 67552,
+                            "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+                    with self.assertRaises(ProbeError) as error:
+                        probe.freshness()
+                self.assertEqual(error.exception.verdict, verdict)
+                self.assertFalse(probe.passed)
+
+    def test_freshness_requires_the_requested_number_of_distinct_publications(self):
+        fixture = Mock()
+        fixture.create.return_value = "bucket"
+        fixture.oracle.return_value = ({"count": 1, "size": 8}, "listed")
+        probe = PublicProbe(Mock(), fixture, Mock(), options(convergence_timeout=10, freshness_samples=2))
+        frames = iter([(94, "certified", certificate(94)), (95, "observed", None)])
+
+        def sample(_bucket):
+            cycle, state, cert = next(frames)
+            probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+            return {"state": state, "certificate": cert, "count": 1, "size": 8, "metadata_available": True}
+
+        with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+            with patch("scripts.validation_scanner_usage.runner.time.monotonic", side_effect=[0, 0, 0, 20]):
+                with self.assertRaisesRegex(ProbeError, "1 of 2") as error:
+                    probe.freshness()
+        self.assertEqual(error.exception.verdict, "BLOCKED")
+        self.assertFalse(probe.passed)
 
     def test_versioned_scenario_preserves_historical_payloads_and_marker_counts(self):
         result = self.run_case(CASES[19])
@@ -691,6 +767,18 @@ class NativeTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ProbeError) as error:
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
+
+    def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
+        for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
+            with self.subTest(inherited=inherited), patch.dict(os.environ):
+                os.environ.pop("RUST_MIN_STACK", None)
+                if inherited is not None:
+                    os.environ["RUST_MIN_STACK"] = inherited
+                with patch("scripts.validation_scanner_usage.native.run_command", wraps=run_command) as run:
+                    self.run_native(self.manifest())
+                command = run.call_args
+                self.assertEqual(command.args[2]["RUST_MIN_STACK"], expected)
+                self.assertEqual(os.environ.get("RUST_MIN_STACK"), inherited)
 
     def test_native_identity_and_capability_fail_closed(self):
         with self.assertRaises(ProbeError) as error:

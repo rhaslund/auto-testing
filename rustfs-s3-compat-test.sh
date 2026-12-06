@@ -206,6 +206,9 @@ RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
+  if [ -n "${RUSTFS_OUTBOUND_ALLOW_ORIGINS:-}" ]; then
+    printf 'RUSTFS_OUTBOUND_ALLOW_ORIGINS=%s\n' "${RUSTFS_OUTBOUND_ALLOW_ORIGINS}"
+  fi
 }
 
 write_rustfs_config() {
@@ -242,6 +245,27 @@ start_and_wait_nodes() {
   for node in "${nodes[@]}"; do wait_service_active "${node}"; done
 }
 
+# Retry only dpkg lock contention. Other failures may have changed package state.
+retry_dpkg_lock() {
+  local deadline=$((SECONDS + $1)) output status
+  shift
+  while true; do
+    if output=$("$@" 2>&1); then
+      [[ -z "$output" ]] || printf '%s\n' "$output"
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$output" >&2
+    case "$output" in
+      *"dpkg: error: dpkg frontend lock was locked by "*|*"dpkg: error: dpkg database lock was locked by "*) ;;
+      *) return "$status" ;;
+    esac
+    (( SECONDS < deadline )) || return "$status"
+    sleep 1
+  done
+}
+
 # Clean a node: purge rustfs + remove data dirs (from the setup note's cleanup).
 cleanup_node() {
   local node="$1"
@@ -250,7 +274,8 @@ cleanup_node() {
     printf 'set -euo pipefail\n'
     printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
     printf '${SUDO} systemctl stop %s 2>/dev/null || true\n' "${RUSTFS_SERVICE}"
-    printf 'if ${SUDO} dpkg -l %s 2>/dev/null | grep -q "^ii"; then ${SUDO} dpkg -P %s; fi\n' "${RUSTFS_PACKAGE_NAME}" "${RUSTFS_PACKAGE_NAME}"
+    declare -f retry_dpkg_lock
+    printf 'if ${SUDO} dpkg -l %s 2>/dev/null | grep -q "^ii"; then retry_dpkg_lock 120 ${SUDO} env LC_ALL=C dpkg -P %s; fi\n' "${RUSTFS_PACKAGE_NAME}" "${RUSTFS_PACKAGE_NAME}"
     printf 'for i in 1 2 3 4; do ${SUDO} rm -rf /data/rustfs${i}/mnmd; done\n'
     printf '${SUDO} rm -rf /var/log/rustfs\n'
   } | run_remote "${node}"
@@ -332,10 +357,11 @@ EOF
   printf '%s\n' "${script}" | run_remote_all
 
   # Install on the nodes used by this topology.
-  script="$(cat <<'EOF'
+  script="$(declare -f retry_dpkg_lock
+cat <<'EOF'
 set -euo pipefail
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
-${SUDO} dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
+retry_dpkg_lock 120 ${SUDO} env LC_ALL=C dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
 ${SUDO} systemctl daemon-reload
 EOF
 )"
@@ -502,6 +528,20 @@ run_test() {
   fi
 }
 
+validation_observe_topology() {
+  VALIDATION_BINARY_SHA256="$(run_remote "${NODES[0]}" <<'REMOTE' | awk '{print $1}'
+set -eu
+pid=$(systemctl show -p MainPID --value rustfs)
+[ "$pid" -gt 1 ]
+if [ "$(id -u)" -eq 0 ]; then sha256sum "/proc/$pid/exe"; else sudo -n sha256sum "/proc/$pid/exe"; fi
+REMOTE
+  )" || { VALIDATION_BINARY_SHA256=""; return 1; }
+  [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { VALIDATION_BINARY_SHA256=""; return 1; }
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+    --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+    --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json"
+}
+
 validation_write_evidence() {
   local evidence_dir="${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}"
   local item
@@ -512,6 +552,19 @@ validation_write_evidence() {
       if [ -f "${TEST_TMP}/${item}" ]; then cp "${TEST_TMP}/${item}" "${evidence_dir}/${item}"; fi
     done
   fi
+}
+
+validation_setup_exit() {
+  local status="$1" topo="$2" cleanup=PASS
+  trap - EXIT
+  cat "${TEST_TMP}/setup.log" >&2
+  # Keep the setup diagnostic even if the service never started.
+  cp "${TEST_TMP}/setup.log" "${TEST_TMP}/test.out"
+  env_teardown "$topo" || cleanup=FAIL
+  validation_write_evidence
+  validation_write_result INFRA_ERROR "environment setup failed (exit $status)" "$cleanup"
+  rm -rf "${TEST_TMP}"
+  exit "$status"
 }
 
 validation_write_result() {
@@ -533,8 +586,8 @@ validation_write_result() {
       --candidate-manifest "${VALIDATION_CANDIDATE_MANIFEST}"
       --rc-bin "$(command -v rc)"
       --testing-commit "${VALIDATION_TESTING_COMMIT}"
-      --binary-sha256 "${VALIDATION_BINARY_SHA256}"
     )
+    if [ -n "${VALIDATION_BINARY_SHA256}" ]; then args+=(--binary-sha256 "${VALIDATION_BINARY_SHA256}"); fi
     args+=(--evidence "evidence/${VALIDATION_CASE}/test.log")
   fi
   if [ "${verdict}" = PASS ]; then
@@ -994,6 +1047,7 @@ run_all_tests() {
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
   run_test S3C-304 "AbortMultipartUpload"    test_s3c304
   run_test S3C-305 "MultipartBadComplete"    test_s3c305
+  run_test S3C-306 "UploadPartChecksum"      test_s3c306
   run_test S3C-401 "ListObjectsV2"           test_s3c401
   run_test S3C-402 "PrefixDelimiter"         test_s3c402
   run_test S3C-403 "Pagination"              test_s3c403
@@ -1038,7 +1092,7 @@ run_all_tests() {
   run_test ENC-207 "SseCMultipartExact"      test_enc207
   run_test ENC-208 "SseCPartKeyMismatch"     test_enc208
   run_test ENC-209 "SseReadHeaderMismatch"   test_enc209
-  run_test ENC-210 "ListingEtagNotPlaintextMd5" test_enc210
+  run_test ENC-210 "ListingEtagByEncryptionScheme" test_enc210
   run_test S3C-1001 "SigV4Basics"            test_s3c1001
   run_test S3C-1002 "SigV2Compatibility"     test_s3c1002
   run_test S3C-1003 "PresignedUrl"           test_s3c1003
@@ -1070,6 +1124,7 @@ run_all_tests() {
   run_test S3C-1405 "CreateBucketUnderLoad"  test_s3c1405
   run_test S3C-1406 "BucketDeletableAfterEmpty" test_s3c1406
   run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407
+  run_test S3C-1408 "UnsupportedBucketConfigDelete" test_s3c1408
   run_test SNW-101 "BasicTarExtract"         test_snw101
   run_test SNW-102 "PrefixNormalization"     test_snw102
   run_test SNW-103 "IgnoreDirs"              test_snw103
@@ -1259,6 +1314,83 @@ test_s3c1407() {
   [ "${cleanup_rc}" -eq 0 ] || echo "version-only bucket cleanup failed"
   [ "${case_rc}" -eq 0 ] && [ "${cleanup_rc}" -eq 0 ]
 }
+
+test_s3c1408() (
+  local bucket status subresource root marker configuration replacement
+  local xml="${TEST_TMP}/s3c1408-config.xml" payload="${TEST_TMP}/s3c1408-object"
+  bucket="s3c1408-$(openssl rand -hex 8)" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture bucket creation returned HTTP ${status}"; exit 1; }
+  trap 's3_signed_curl DELETE "/${bucket}/fixture" >/dev/null; s3_signed_curl DELETE "/${bucket}" >/dev/null' EXIT
+
+  printf 'objects must survive refused configuration operations\n' > "${payload}" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
+
+  for subresource in notification logging requestPayment accelerate; do
+    replacement=''
+    case "${subresource}" in
+      notification)
+        root=NotificationConfiguration
+        marker='<EventBridgeConfiguration'
+        configuration='<EventBridgeConfiguration/>'
+        ;;
+      logging)
+        root=BucketLoggingStatus
+        marker='<LoggingEnabled'
+        configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
+        ;;
+      requestPayment)
+        root=RequestPaymentConfiguration
+        configuration='<Payer>Requester</Payer>'
+        marker="${configuration}"
+        replacement='<Payer>BucketOwner</Payer>'
+        ;;
+      accelerate)
+        root=AccelerateConfiguration
+        configuration='<Status>Enabled</Status>'
+        marker="${configuration}"
+        replacement='<Status>Suspended</Status>'
+        ;;
+    esac
+    printf '<%s>%s</%s>' "${root}" "${configuration}" "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
+
+    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 501 ] || ! grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out"; then
+      echo "unsupported ${subresource} operation returned HTTP ${status}, expected 501 NotImplemented"
+      exit 1
+    fi
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
+      echo "${subresource} configuration did not survive the refusal"
+      exit 1
+    fi
+
+    printf '<%s>%s</%s>' "${root}" "${replacement}" "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "reset ${subresource} returned HTTP ${status}"; exit 1; }
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Fq "<${root}" "${TEST_TMP}/curl.out" \
+      || grep -Fq "${marker}" "${TEST_TMP}/curl.out" \
+      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${TEST_TMP}/curl.out"; }; then
+      echo "${subresource} configuration was not reset by PUT"
+      exit 1
+    fi
+  done
+
+  status="$(s3_signed_curl GET "/${bucket}/fixture")" || exit 1
+  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${TEST_TMP}/curl.out"; then
+    echo "configuration operations changed object bytes"
+    exit 1
+  fi
+  status="$(s3_signed_curl DELETE "/${bucket}/fixture")" || exit 1
+  [ "${status}" = 204 ] || { echo "fixture object cleanup returned HTTP ${status}"; exit 1; }
+  status="$(s3_signed_curl DELETE "/${bucket}")" || exit 1
+  [ "${status}" = 204 ] || { echo "ordinary bucket deletion returned HTTP ${status}"; exit 1; }
+  trap - EXIT
+)
 
 test_s3c104() {
   new_bucket "s3c104-b1" || return 1
@@ -1822,6 +1954,68 @@ PY_RESULT
   rm_bucket "${bucket}"
   return "${rc}"
 }
+
+# UploadPart with a checksum algorithm declared at initiation (backlog #3434).
+test_s3c306() (
+  local bucket="s3c306-b1" key="checksum" part_file="${TEST_TMP}/s3c306-part"
+  local upload_path="" part_path response="${TEST_TMP}/s3c306.xml" headers="${TEST_TMP}/s3c306.headers"
+  local sha256 status scenario header code message upload_id
+  local -a request=(curl --silent --show-error --max-time 30
+    --aws-sigv4 "aws:amz:${REGION}:s3" --user "${ACCESS_KEY}:${SECRET_KEY}"
+    --output "${response}" --dump-header "${headers}" --write-out '%{http_code}')
+
+  # CRC32 of 5 MiB of zeros is yTuzdQ==.
+  dd if=/dev/zero of="${part_file}" bs=1048576 count=5 2>/dev/null || return 1
+  sha256="$(openssl dgst -sha256 -binary "${part_file}" | openssl base64 -A)" || return 1
+  status="$("${request[@]}" -X PUT "${ENDPOINT}/${bucket}")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateBucket: HTTP ${status}"; return 1; }
+  trap '
+    if [ -n "${upload_path}" ]; then
+      "${request[@]}" -X DELETE "${ENDPOINT}${upload_path}" >/dev/null || true
+    fi
+    "${request[@]}" -X DELETE "${ENDPOINT}/${bucket}" >/dev/null || true
+  ' EXIT
+  status="$("${request[@]}" -X POST -H 'x-amz-checksum-algorithm: SHA256' --data '' "${ENDPOINT}/${bucket}/${key}?uploads=")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateMultipartUpload: HTTP ${status}"; return 1; }
+  upload_id="$(sed -n 's/.*<UploadId>\([^<]*\)<\/UploadId>.*/\1/p' "${response}")"
+  [ -n "${upload_id}" ] || { echo "CreateMultipartUpload: missing UploadId"; return 1; }
+  upload_path="/${bucket}/${key}?uploadId=$(jq -rn --arg id "${upload_id}" '$id | @uri')"
+  part_path="${upload_path}&partNumber=1"
+
+  for scenario in missing other wrong; do
+    local -a checksum=()
+    code=InvalidRequest
+    message=x-amz-checksum-sha256
+    case "${scenario}" in
+      other) checksum=(-H 'x-amz-checksum-crc32: yTuzdQ==') ;;
+      wrong)
+        checksum=(-H 'x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
+        code=BadDigest
+        message='The SHA256 you specified did not match the calculated checksum.'
+        ;;
+    esac
+    status="$("${request[@]}" "${checksum[@]+"${checksum[@]}"}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+    if [ "${status}" != 400 ] || ! grep -Fq "<Code>${code}</Code>" "${response}" || ! grep -Fq "${message}" "${response}"; then
+      echo "UploadPart ${scenario}: expected HTTP 400 ${code} and ${message}, got HTTP ${status}"
+      cat "${response}"
+      return 1
+    fi
+  done
+
+  status="$("${request[@]}" "${ENDPOINT}${upload_path}")" || return 1
+  if [ "${status}" != 200 ] || ! grep -Fq '<ListPartsResult' "${response}" || grep -Fq '<Part>' "${response}"; then
+    echo "Expected an empty ListParts after rejected requests, got HTTP ${status}"
+    cat "${response}"
+    return 1
+  fi
+
+  status="$("${request[@]}" -H "x-amz-checksum-sha256: ${sha256}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+  header="$(awk 'tolower($1) == "x-amz-checksum-sha256:" { sub(/\r$/, "", $2); print $2 }' "${headers}")"
+  if [ "${status}" != 200 ] || [ "${header}" != "${sha256}" ]; then
+    echo "UploadPart correct SHA256: expected HTTP 200 and matching checksum header, got HTTP ${status}"
+    return 1
+  fi
+)
 
 # ---------- 4. Listing ----------
 
@@ -3145,7 +3339,41 @@ test_s3c1205() {
 
 test_s3c1206() (
   local src=s3c1206-b1 dst=s3c1206-warm tier=S3C1206WARM input="${TEST_TMP}/s3c1206.bin" code deadline
-  new_bucket "${src}" && new_bucket "${dst}" || return 1
+  local src_owned=0 dst_owned=0 tier_owned=0
+  cleanup_restore_tier() {
+    if [ "${src_owned}" -eq 1 ]; then
+      if [ "${tier_owned}" -eq 1 ]; then
+        aws_run s3api delete-bucket-lifecycle --bucket "${src}"
+        assert_aws_ok || return 1
+      fi
+      aws_run s3api delete-object --bucket "${src}" --key f
+      assert_aws_ok || return 1
+    fi
+    if [ "${tier_owned}" -eq 1 ]; then
+      rc_run ilm tier remove "${tier}" local --force
+      assert_rc_ok || return 1
+      rc_run rm --recursive --force "local/${dst}/"
+      assert_rc_ok || return 1
+    fi
+    if [ "${dst_owned}" -eq 1 ]; then
+      aws_run s3api delete-bucket --bucket "${dst}"
+      assert_aws_ok || return 1
+    fi
+    if [ "${src_owned}" -eq 1 ]; then
+      aws_run s3api delete-bucket --bucket "${src}"
+      assert_aws_ok || return 1
+    fi
+  }
+  aws_run s3api list-buckets
+  assert_aws_ok || return 1
+  jq -e --arg src "${src}" --arg dst "${dst}" '
+    (.Buckets | type == "array") and all(.Buckets[]; .Name != $src and .Name != $dst)
+  ' <<<"${AWS_OUT}" >/dev/null || { echo "restore fixture buckets already exist or cannot be verified"; return 1; }
+  trap 'cleanup_restore_tier || exit 1' EXIT
+  new_bucket "${src}" || return 1
+  src_owned=1
+  new_bucket "${dst}" || return 1
+  dst_owned=1
   make_test_file "${input}" 1048576
   aws_run s3api put-object --bucket "${src}" --key f --body "${input}"
   assert_aws_ok || return 1
@@ -3153,20 +3381,7 @@ test_s3c1206() (
   assert_aws_fails_with InvalidObjectState || return 1
   rc_run ilm tier add rustfs "${tier}" local --endpoint "${ENDPOINT}" --bucket "${dst}" --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
   assert_rc_ok || return 1
-  cleanup_restore_tier() {
-    aws_run s3api delete-bucket-lifecycle --bucket "${src}"
-    aws_run s3api delete-object --bucket "${src}" --key f
-    assert_aws_ok || return 1
-    rc_run ilm tier remove "${tier}" local --force
-    assert_rc_ok || return 1
-    rc_run rm --recursive --force "local/${dst}/"
-    assert_rc_ok || return 1
-    aws_run s3api delete-bucket --bucket "${dst}"
-    assert_aws_ok || return 1
-    aws_run s3api delete-bucket --bucket "${src}"
-    assert_aws_ok
-  }
-  trap 'cleanup_restore_tier || exit 1' EXIT
+  tier_owned=1
   rc_run ilm rule add "local/${src}" --storage-class "${tier}" --transition-days 0
   assert_rc_ok || return 1
   code="$(s3_signed_curl POST "/rustfs/admin/v3/ilm/transition/run?bucket=${src}")"
@@ -3516,7 +3731,7 @@ test_snw110() {
     aws_run s3api put-object --bucket "snw110-b1" --key "a.tar" --body "${TEST_TMP}/snw110.tar" \
       --metadata '{"snowball-auto-extract":"true"}'
     [ "${AWS_CODE}" -eq 0 ] && break
-    printf '%s' "${AWS_OUT}" | grep -qiE 'ServiceUnavailable|quota check temporarily unavailable' || break
+    printf '%s' "${AWS_OUT}" | grep -qiE '[(]SlowDown[)] when calling the PutObject operation|ServiceUnavailable|quota check temporarily unavailable' || break
     sleep 1
   done
   assert_aws_ok || { echo "below-quota extract failed: ${AWS_OUT}"; return 1; }
@@ -3775,10 +3990,17 @@ main() {
     if [ -n "${VALIDATION_SELECTED_CASE}" ]; then
       SELECTED_CASES="${VALIDATION_SELECTED_CASE}"
     fi
-    env_setup "${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
-      [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      trap 'validation_setup_exit "$?" "$CURRENT_TOPOLOGY"' EXIT
+      env_setup "${topo}" >"${TEST_TMP}/setup.log" 2>&1
+      trap 'rm -rf "${TEST_TMP}"' EXIT
+      cat "${TEST_TMP}/setup.log"
+    else
+      env_setup "${topo}"
+    fi
+    local topology_verified=1
+    if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
+      validation_observe_topology || topology_verified=0
     fi
     PASS=0; FAIL=0; UNSUPPORTED=0; SCHEDULED=0; FAILED_TESTS=()
     if [ "${VALIDATION_CASE}" = "s3.basic-object-round-trip" ]; then
@@ -3800,7 +4022,10 @@ main() {
     if [ "${VALIDATION_OBJECT_CLEANUP_STATUS}" != PASS ]; then cleanup_status=FAIL; fi
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
       validation_write_evidence
-      if [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
+      if [ "${topology_verified}" -eq 0 ]; then
+        validation_write_result INFRA_ERROR "could not verify the running RustFS executable and topology" "${cleanup_status}"
+        overall_fail=1
+      elif [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
         validation_write_result PASS "" PASS
       elif [ "${FAIL}" -eq 0 ] && [ "${UNSUPPORTED}" -eq 0 ]; then
         validation_write_result INFRA_ERROR "environment teardown failed" FAIL

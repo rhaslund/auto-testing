@@ -1,15 +1,30 @@
 #!/usr/bin/env python3
 
+import importlib
 import json
+import sys
 import tempfile
+import types
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 from scripts.validation_replication.case_plan import (
     BUCKET_CASE_IDS, SITE_CASE_IDS, SITE_GROUP_ACTIVE_CASE_IDS,
 )
 from scripts.validation_replication.verify_result import verify
 from scripts.validation_replication.oracles import require_version_ids, version_inventory
+
+
+@contextmanager
+def replication_behavior():
+    directory = str(Path(__file__).resolve().parent / "scripts/validation_replication")
+    with mock.patch.object(sys, "path", [directory, *sys.path]), mock.patch.dict(sys.modules):
+        for name in ("case_plan", "oracles", "rc_binary", "replication_metrics",
+                     "scripts.validation_replication.replication_behavior"):
+            sys.modules.pop(name, None)
+        yield importlib.import_module("scripts.validation_replication.replication_behavior")
 
 
 class ReplicationContractTest(unittest.TestCase):
@@ -80,19 +95,62 @@ class ReplicationContractTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "truncated"):
             version_inventory({"IsTruncated": True}, key="object.txt")
 
-    def test_site_resync_fails_when_state_is_failed(self) -> None:
-        import importlib
-        import sys
-        import types
-        from unittest import mock
+    def test_cleanup_observes_empty_inventory_after_last_version_delete(self) -> None:
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            client = mock.Mock()
+            client.list_multipart_uploads.return_value = {"Uploads": [], "IsTruncated": False}
+            versions = mock.Mock()
+            versions.paginate.side_effect = [
+                [{"Versions": [{"Key": "object", "VersionId": "v1"}]}], [{}],
+            ]
+            objects = mock.Mock()
+            objects.paginate.return_value = [{}]
+            client.get_paginator.side_effect = {
+                "list_object_versions": versions, "list_objects_v2": objects,
+            }.__getitem__
+            client.delete_objects.return_value = {}
+            with mock.patch.object(rb.time, "monotonic", side_effect=[0, 0, 31, 31]):
+                self.assertTrue(harness.cleanup_bucket_contents(client, "source"))
+            client.delete_objects.assert_called_once_with(
+                Bucket="source", Delete={"Objects": [{"Key": "object", "VersionId": "v1"}], "Quiet": True},
+            )
+            self.assertEqual(versions.paginate.call_count, 2)
+            self.assertEqual(objects.paginate.call_count, 2)
 
-        replication_dir = str(Path(__file__).resolve().parent / "scripts/validation_replication")
-        with mock.patch.object(sys, "path", [replication_dir] + list(sys.path)), \
-             mock.patch.dict(sys.modules):
-            for name in ("case_plan", "oracles", "rc_binary", "replication_metrics",
-                         "scripts.validation_replication.replication_behavior"):
-                sys.modules.pop(name, None)
-            rb = importlib.import_module("scripts.validation_replication.replication_behavior")
+    def test_cleanup_does_not_treat_truncated_upload_listing_as_empty(self) -> None:
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            client = mock.Mock()
+            client.list_multipart_uploads.return_value = {"Uploads": [], "IsTruncated": True}
+            client.get_paginator.return_value.paginate.return_value = [{}]
+            with mock.patch.object(rb.time, "monotonic", side_effect=[0, 0, 31, 31]), \
+                 self.assertRaises(rb.BucketCleanupResidual) as failure:
+                harness.cleanup_bucket_contents(client, "source")
+            self.assertTrue(failure.exception.inventory["multipartUploadsTruncated"])
+
+    def test_cleanup_rejects_residual_or_incomplete_final_inventory(self) -> None:
+        empty = {"multipartUploads": [], "multipartUploadsTruncated": False,
+                 "versions": 0, "deleteMarkers": 0, "objects": 0}
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            for key, value in (("multipartUploads", [{"key": "unfinished"}]), ("multipartUploadsTruncated", True),
+                               ("versions", 1), ("deleteMarkers", 1), ("objects", 1),
+                               ("multipartUploads", None), ("versions", None), ("objects", None)):
+                with self.subTest(key=key, value=value):
+                    inventory = dict(empty)
+                    if value is None:
+                        del inventory[key]
+                    else:
+                        inventory[key] = value
+                    harness.inspect_bucket_cleanup_inventory = mock.Mock(return_value=inventory)
+                    with mock.patch.object(rb.time, "monotonic", side_effect=[0, 31]), \
+                         self.assertRaises(rb.BucketCleanupResidual) as failure:
+                        harness.cleanup_bucket_contents(mock.Mock(), "source")
+                    self.assertEqual(failure.exception.inventory, inventory)
+
+    def test_site_resync_fails_when_state_is_failed(self) -> None:
+        with replication_behavior() as rb:
 
             for states in (["failed"], ["running", "failed"]):
                 with self.subTest(states=states):

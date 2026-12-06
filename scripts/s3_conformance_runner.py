@@ -41,6 +41,8 @@ ALL_CATEGORIES = (
 
 SUITE_CEPH = "ceph-s3-tests"
 SUITE_MINT = "minio-mint"
+CEPH_PACKAGES = ("s3tests", "s3tests_boto3")
+MINT_SDK_V2 = {"aws-sdk-go": "aws-sdk-go-v2", "aws-sdk-java": "aws-sdk-java-v2"}
 
 DEFAULT_PROFILE_PATH = (
     Path(__file__).resolve().parent.parent / "configs" / "s3-conformance-rustfs-profile.json"
@@ -356,7 +358,9 @@ def _match_vendor_exclusion(case: RawCaseResult, profile: LoadedProfile) -> str 
         target = case.target.strip()
         if target and target in profile.mint_excluded_targets:
             return f"Excluded MinIO/KES proprietary Mint target: {target}"
-        if target and profile.mint_allowed_targets and target not in profile.mint_allowed_targets:
+        allowed = set(profile.mint_allowed_targets)
+        allowed.update(MINT_SDK_V2[name] for name in profile.mint_allowed_targets if name in MINT_SDK_V2)
+        if target and allowed and target not in allowed:
             return f"Target {target!r} is outside allowed AWS S3 SDK Mint targets"
         probe_text = f"{target}::{case.case_id} {case.message}"
         for pat in profile.mint_exclude_patterns:
@@ -367,12 +371,21 @@ def _match_vendor_exclusion(case: RawCaseResult, profile: LoadedProfile) -> str 
     return None
 
 
+def _ceph_package_names(value: str, separator: str) -> tuple[str, ...]:
+    package, delim, tail = value.partition(separator)
+    if delim and package in CEPH_PACKAGES:
+        other = CEPH_PACKAGES[1] if package == CEPH_PACKAGES[0] else CEPH_PACKAGES[0]
+        return value, other + delim + tail
+    return (value,)
+
+
 def _match_known_unsupported(case: RawCaseResult, profile: LoadedProfile) -> str | None:
+    names = _ceph_package_names(case.case_id, ".") if case.suite == SUITE_CEPH else (case.case_id,)
     for entry in profile.known_unsupported:
         suite = entry["suite"]
         if suite and suite != case.suite:
             continue
-        if entry["id"] and (case.case_id == entry["id"] or case.case_id.endswith(f"::{entry['id']}")):
+        if entry["id"] and (entry["id"] in names or case.case_id.endswith(f"::{entry['id']}")):
             return str(entry["reason"])
         compiled = entry["compiled_pattern"]
         if compiled is not None and compiled.search(case.case_id):
@@ -383,12 +396,15 @@ def _match_known_unsupported(case: RawCaseResult, profile: LoadedProfile) -> str
 def _is_in_passing_baseline(case: RawCaseResult, profile: LoadedProfile) -> bool:
     if not profile.zero_regression_policy:
         return False
-    candidates = {
-        case.case_id,
-        f"{case.suite}::{case.case_id}",
-    }
+    names = _ceph_package_names(case.case_id, ".") if case.suite == SUITE_CEPH else (case.case_id,)
+    candidates = set(names) | {f"{case.suite}::{name}" for name in names}
     if case.target and not case.case_id.startswith(f"{case.target}::"):
         candidates.add(f"{case.target}::{case.case_id}")
+    if case.suite == SUITE_MINT:
+        for name, versioned in MINT_SDK_V2.items():
+            if case.case_id.startswith(versioned + "::"):
+                alias = name + case.case_id[len(versioned):]
+                candidates.update((alias, f"{case.suite}::{alias}"))
     return bool(candidates & profile.passing_baseline_cases)
 
 
@@ -642,17 +658,19 @@ def execute_ceph_s3_tests(
     if not s3_tests_dir.is_dir():
         raise ConformanceConfigError(f"--s3-tests-dir does not exist: {s3_tests_dir}")
 
-    junit_out = output_dir / "ceph-s3-tests-junit.xml"
+    junit_out = output_dir.resolve() / "ceph-s3-tests-junit.xml"
     pytest_bin = shutil.which("pytest")
     cmd_prefix = [pytest_bin] if pytest_bin else [sys.executable, "-m", "pytest"]
 
-    selected_paths = [
-        str(s3_tests_dir / mod)
-        for mod in profile.selected_modules
-        if (s3_tests_dir / mod).exists()
-    ]
-    if not selected_paths:
-        selected_paths = [str(s3_tests_dir)]
+    if not profile.selected_modules:
+        raise ConformanceConfigError("Ceph execution requires at least one selected module")
+    selected_paths = []
+    for module in profile.selected_modules:
+        candidates = (s3_tests_dir / name for name in _ceph_package_names(module, "/"))
+        path = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if path is None:
+            raise ConformanceConfigError(f"Selected Ceph module is missing: {module}")
+        selected_paths.append(str(path))
 
     with temporary_s3tests_conf(
         endpoint=endpoint,
@@ -660,11 +678,12 @@ def execute_ceph_s3_tests(
         secret_key=secret_key,
         region=region,
         tls_ca_bundle=tls_ca_bundle,
-    ) as conf_path:
+    ) as conf_path, tempfile.TemporaryDirectory(dir=junit_out.parent) as result_dir:
+        current_junit = Path(result_dir) / junit_out.name
         cmd = [
             *cmd_prefix,
             "-q",
-            f"--junitxml={junit_out}",
+            f"--junitxml={current_junit}",
         ]
         if profile.pytest_marker_expression:
             cmd.extend(["-m", profile.pytest_marker_expression])
@@ -693,11 +712,29 @@ def execute_ceph_s3_tests(
         )
         (output_dir / "ceph-s3-tests-execution.log").write_text(log_text, encoding="utf-8")
 
-    if not junit_out.is_file():
+        if not current_junit.is_file():
+            raise ConformanceConfigError(
+                "pytest did not produce JUnit XML output. Inspect ceph-s3-tests-execution.log."
+            )
+        cases = parse_junit_xml(current_junit, secrets=secrets)
+        current_junit.replace(junit_out)
+
+    if completed.returncode not in (0, 1):
         raise ConformanceConfigError(
-            "pytest did not produce JUnit XML output; inspect ceph-s3-tests-execution.log"
+            f"pytest exited with status {completed.returncode}. Inspect ceph-s3-tests-execution.log."
         )
-    return parse_junit_xml(junit_out, secrets=secrets)
+    has_failure_or_error = any(case.raw_status in ("fail", "error") for case in cases)
+    if completed.returncode == 1 and not has_failure_or_error:
+        raise ConformanceConfigError(
+            "pytest exited with status 1 but reported no failure or error results. "
+            "Inspect ceph-s3-tests-execution.log."
+        )
+    if completed.returncode == 0 and has_failure_or_error:
+        raise ConformanceConfigError(
+            "pytest exited with status 0 despite reporting failure or error results. "
+            "Inspect ceph-s3-tests-execution.log."
+        )
+    return cases
 
 
 def execute_minio_mint(
@@ -707,6 +744,7 @@ def execute_minio_mint(
     endpoint: str,
     access_key: str,
     secret_key: str,
+    region: str = "us-east-1",
     tls_ca_bundle: Path | None,
     output_dir: Path,
     secrets: Sequence[str],
@@ -716,68 +754,60 @@ def execute_minio_mint(
         raise ConformanceConfigError(f"--mint-dir does not exist: {mint_dir}")
 
     host, port, is_secure = parse_endpoint_components(endpoint)
-    mint_log_dir = output_dir / "mint-logs"
+    mint_dir = mint_dir.resolve()
+    mint_log_dir = (output_dir / "mint-logs").resolve()
     mint_log_dir.mkdir(parents=True, exist_ok=True)
     combined_jsonl = output_dir / "mint-results.jsonl"
     collected_lines: list[str] = []
 
     for target in profile.mint_allowed_targets:
         target_script = mint_dir / "run" / "core" / target / "run.sh"
+        if not target_script.is_file() and target in MINT_SDK_V2:
+            target_script = mint_dir / "run" / "core" / MINT_SDK_V2[target] / "run.sh"
         mint_entrypoint = mint_dir / "entrypoint.sh"
         target_log_dir = mint_log_dir / target
         target_log_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target_log_dir) as scratch:
+            work = Path(scratch)
+            raw_log, error_log = work / "log.json", work / "error.log"
+            if target_script.is_file():
+                cmd = ["bash", str(target_script), str(raw_log), str(error_log)]
+                cwd = target_script.parent
+            elif mint_entrypoint.is_file():
+                cmd = ["bash", str(mint_entrypoint), target]
+                cwd = mint_dir
+            else:
+                raise ConformanceConfigError(f"Mint target runner not found for {target!r} under {mint_dir}")
+            env = {
+                **os.environ,
+                "SERVER_ENDPOINT": f"{host}:{port}", "SERVER_REGION": region,
+                "ACCESS_KEY": access_key, "SECRET_KEY": secret_key,
+                "ENABLE_HTTPS": "1" if is_secure else "0",
+                "ENABLE_VIRTUAL_STYLE": os.environ.get("ENABLE_VIRTUAL_STYLE", "0"),
+                "MINT_MODE": "core", "MINT_LOG_DIR": scratch,
+                "MINT_DATA_DIR": os.environ.get("MINT_DATA_DIR", str(mint_dir / "data")),
+                "AWS_CONFIG_FILE": str(work / "aws-config"),
+                "AWS_SHARED_CREDENTIALS_FILE": str(work / "aws-credentials"),
+            }
+            if tls_ca_bundle is not None:
+                env["SSL_CERT_FILE"] = str(tls_ca_bundle.resolve())
+                env["AWS_CA_BUNDLE"] = str(tls_ca_bundle.resolve())
+            completed = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+            if raw_log.is_file():
+                lines = raw_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            else:
+                lines = [line.strip() for line in completed.stdout.splitlines() if line.strip().startswith("{")]
+            lines = [redact_secrets(line, secrets) for line in lines if line.strip()]
+            diagnostic = error_log.read_text(encoding="utf-8", errors="replace") if error_log.is_file() else completed.stderr
         log_file = target_log_dir / "log.json"
-
-        if target_script.is_file():
-            cmd = ["bash", str(target_script)]
-        elif mint_entrypoint.is_file():
-            cmd = ["bash", str(mint_entrypoint), target]
-        else:
-            raise ConformanceConfigError(
-                f"Mint target runner not found for {target!r} under {mint_dir}"
-            )
-
-        env = {
-            **os.environ,
-            "SERVER_ENDPOINT": f"{host}:{port}",
-            "ACCESS_KEY": access_key,
-            "SECRET_KEY": secret_key,
-            "ENABLE_HTTPS": "1" if is_secure else "0",
-            "MINT_MODE": "core",
-            "MINT_LOG_DIR": str(target_log_dir),
-        }
-        if tls_ca_bundle is not None:
-            env["SSL_CERT_FILE"] = str(tls_ca_bundle)
-            env["AWS_CA_BUNDLE"] = str(tls_ca_bundle)
-
-        completed = subprocess.run(
-            cmd,
-            cwd=str(mint_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if log_file.is_file():
-            for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    collected_lines.append(redact_secrets(line, secrets))
-        else:
-            for line in completed.stdout.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("{") and stripped.endswith("}"):
-                    collected_lines.append(redact_secrets(stripped, secrets))
-            if completed.returncode != 0 and not collected_lines:
-                fallback = json.dumps(
-                    {
-                        "name": f"{target}:runner",
-                        "target": target,
-                        "function": "run.sh",
-                        "status": "FAIL",
-                        "error": redact_secrets(completed.stderr.strip()[:400], secrets),
-                    }
-                )
-                collected_lines.append(fallback)
+        log_file.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        (target_log_dir / "error.log").write_text(redact_secrets(diagnostic, secrets), encoding="utf-8")
+        cases = parse_mint_jsonl(log_file, secrets=secrets)
+        if not cases or (completed.returncode and all(case.raw_status != "fail" for case in cases)):
+            lines.append(json.dumps({"target": target, "function": "run.sh", "status": "FAIL",
+                                     "error": f"runner exit {completed.returncode}, parsed {len(cases)} cases"}))
+            log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        collected_lines.extend(lines)
 
     combined_jsonl.write_text("\n".join(collected_lines) + ("\n" if collected_lines else ""), encoding="utf-8")
     return parse_mint_jsonl(combined_jsonl, secrets=secrets)
@@ -856,7 +886,16 @@ def summarize_results(
     for item in classified:
         counts[item.category] = counts.get(item.category, 0) + 1
 
-    gate_passed = (counts[CATEGORY_FAIL] == 0) and (counts[CATEGORY_REGRESSION] == 0)
+    passing_suites = {item.suite for item in classified if item.category == CATEGORY_PASS}
+    suites_without_passing_cases = [
+        suite for suite in (SUITE_CEPH, SUITE_MINT)
+        if mode in ("all", suite) and suite not in passing_suites
+    ]
+    gate_passed = (
+        not suites_without_passing_cases
+        and counts[CATEGORY_FAIL] == 0
+        and counts[CATEGORY_REGRESSION] == 0
+    )
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
@@ -865,6 +904,7 @@ def summarize_results(
         "exit_code": 0 if gate_passed else 1,
         "counts": counts,
         "total_cases": len(classified),
+        "suites_without_passing_cases": suites_without_passing_cases,
         "plan": build_execution_plan(
             profile=profile,
             endpoint=endpoint,
@@ -907,6 +947,11 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Excluded proprietary `mint` targets**: {', '.join(f'`{t}`' for t in summary['plan'][SUITE_MINT]['excluded_targets'])}",
         "",
     ]
+
+    suites_without_passing_cases = summary.get("suites_without_passing_cases", [])
+    if suites_without_passing_cases:
+        suites = ", ".join(f"`{suite}`" for suite in suites_without_passing_cases)
+        lines.extend([f"- **No passing conformance cases**: {suites}", ""])
 
     cases = summary.get("cases") or []
     if cases:
@@ -999,6 +1044,7 @@ def run_conformance(
                 endpoint=endpoint,
                 access_key=access_key,
                 secret_key=secret_key,
+                region=region,
                 tls_ca_bundle=tls_ca_bundle,
                 output_dir=resolved_output,
                 secrets=secrets,

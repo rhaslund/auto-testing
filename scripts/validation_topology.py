@@ -29,6 +29,8 @@ class RequestEvidence:
 
 
 def profile_for(case_id):
+    if case_id == "s3.basic-object-round-trip" or case_id.startswith("s3.compatibility."):
+        return "single-1disk"
     if case_id.startswith(("source-procedure.table.", "source-procedure.upgrade.")):
         return "single-4disk"
     if case_id.startswith("source-procedure."):
@@ -72,7 +74,9 @@ def validate_servers(nodes, profile, case_id=None):
                 or len(paths) != len(set(paths))):
             raise ValueError(f"server {name} reported missing or repeated drives")
     expected = {"source-procedure.storage.stor-136": [1], "source-procedure.storage.stor-137": [4, 4, 4, 4]}.get(case_id)
-    if profile == "single-4disk":
+    if profile == "single-1disk":
+        expected = [1]
+    elif profile == "single-4disk":
         expected = [4]
     observed = [len(node["drives"]) for node in nodes]
     if expected and observed != expected:
@@ -105,7 +109,7 @@ def main():
         parser.error("running executable digest is missing")
     profile = profile_for(args.case_id)
     if profile is None:
-        parser.error("expected a source procedure case")
+        parser.error("case has no topology profile")
     evidence = RequestEvidence()
     result = {"case_id": args.case_id, "endpoint": endpoint, "profile": profile,
               "binary_sha256": args.binary_sha256, "observed_at": utc_now()}

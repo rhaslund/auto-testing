@@ -229,18 +229,24 @@ finish_log_capture() {
 }
 
 suite_exit() {
-  local exit_code="${1:-$?}"
+  local exit_code="${1:-$?}" interrupted_validation=0 cleanup_status=PASS
   trap - EXIT INT TERM
   trap '' PIPE
   if [ "${CASE_ACTIVE:-0}" -eq 1 ] && declare -F case_cleanup >/dev/null 2>&1; then
     case_cleanup "signal-or-exit" >> "${TEST_TMP}/test.out" 2>&1 || true
   fi
   if [ "${VALIDATION_ENV_ACTIVE:-0}" -eq 1 ]; then
+    interrupted_validation=1
     VALIDATION_ENV_ACTIVE=0
-    env_teardown "${CURRENT_TOPOLOGY}" || exit_code=1
+    env_teardown "${CURRENT_TOPOLOGY}" || cleanup_status=FAIL
   fi
-  if declare -F mqtt_stop >/dev/null; then mqtt_stop || exit_code=1; fi
-  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || exit_code=1; fi
+  if declare -F mqtt_stop >/dev/null; then mqtt_stop || cleanup_status=FAIL; fi
+  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || cleanup_status=FAIL; fi
+  if [ "${interrupted_validation}" -eq 1 ]; then
+    validation_write_result INFRA_ERROR "validation stopped before the case finished" "${cleanup_status}" || exit_code=1
+    [ "${exit_code}" -ne 0 ] || exit_code=1
+  fi
+  [ "${cleanup_status}" = PASS ] || exit_code=1
   if finish_log_capture "${exit_code}"; then
     exit_code=0
   else
@@ -249,7 +255,7 @@ suite_exit() {
     # (a straggler producer holding the FIFO write end) says nothing about the
     # suite result - the case verdicts already carry the product signal. A red
     # run with all-green cases is noise (see the 09-21 run 35560597650).
-    if [ "${exit_code}" -eq 124 ]; then
+    if [ "${exit_code}" -eq 124 ] && [ "${interrupted_validation}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
       log "log capture helper timed out; suite result stands"
       exit_code=0
     fi
@@ -297,6 +303,8 @@ MQTT_MODE="${RUSTFS_TIER_MQTT_MODE:-auto}"
 MQTT_BROKER="tcp://${HEAL_IP}:${MQTT_PORT}"
 MQTT_TOPIC="rustfs/events"
 MQTT_SUB_PID=""
+MQTT_READER_PID=""
+MQTT_STREAM_DIR=""
 MQTT_BROKER_OWNED=0
 MQTT_DOCKER=(docker)
 MQTT_CIDFILE=""
@@ -708,12 +716,17 @@ wait_service_active() {
   die "${node}: timed out waiting for ${RUSTFS_SERVICE} (${SERVICE_TIMEOUT}s)"
 }
 
+case_uses_mqtt() {
+  case "${VALIDATION_CASE}" in
+    tiering.transition-and-restore|events.delivery|audit.request-correlation) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 rustfs_config_body() {
   local volumes="$1"
   local mqtt_enabled=true
-  if [ "${VALIDATION_CASE}" = events.delivery ] || [ "${VALIDATION_CASE}" = audit.request-correlation ]; then
-    mqtt_enabled=false
-  fi
+  case_uses_mqtt || mqtt_enabled=false
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -1108,18 +1121,31 @@ mqtt_start() {
   local diagnostic="${RESULT_LOG_DIR}/mqtt-${CURRENT_TOPOLOGY:-preflight}.log"
   : > "${MQTT_EVENTS}"
   : > "${diagnostic}"
+  MQTT_STREAM_DIR="$(mktemp -d "$TEST_TMP/mqtt-stream.XXXXXX")" || die "cannot create MQTT capture directory"
+  mkfifo "$MQTT_STREAM_DIR/input" || die "cannot create MQTT capture pipe"
+  # A readiness retry can arrive after the first acknowledgement. Route every
+  # probe here so real events on either side of readiness stay in the journal.
+  (
+    while IFS= read -r line; do
+      if [[ "$line" == "$probe_topic $RUN_TOKEN" ]]; then
+        : > "$MQTT_STREAM_DIR/ready"
+      elif [[ "$line" != "$probe_topic "* ]]; then
+        printf '%s\n' "$line"
+      fi
+    done
+  ) < "$MQTT_STREAM_DIR/input" >> "${MQTT_EVENTS}" &
+  MQTT_READER_PID=$!
   mosquitto_sub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${MQTT_TOPIC}" -t "${probe_topic}" -v \
-    >> "${MQTT_EVENTS}" 2>> "${diagnostic}" &
+    > "$MQTT_STREAM_DIR/input" 2>> "${diagnostic}" &
   MQTT_SUB_PID=$!
   echo "${MQTT_SUB_PID}" > "${MQTT_PIDFILE}"
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
+    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null || ! kill -0 "$MQTT_READER_PID" 2>/dev/null; then
       die "MQTT subscriber exited before readiness at ${MQTT_BROKER}; see ${diagnostic}"
     fi
     run_bounded 2 mosquitto_pub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${probe_topic}" -m "${RUN_TOKEN}" \
       >> "${diagnostic}" 2>&1 || true
-    if grep -Fxq "${probe_topic} ${RUN_TOKEN}" "${MQTT_EVENTS}" && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
-      : > "${MQTT_EVENTS}"
+    if [ -f "$MQTT_STREAM_DIR/ready" ] && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
       log "MQTT publish/subscribe readiness passed at ${MQTT_BROKER}"
       return 0
     fi
@@ -1129,15 +1155,33 @@ mqtt_start() {
 }
 
 mqtt_stop() {
+  local status=0 deadline
   if [ -n "${MQTT_SUB_PID:-}" ]; then
     kill "${MQTT_SUB_PID}" 2>/dev/null || true
-    local deadline=$((SECONDS + 2))
+    deadline=$((SECONDS + 2))
     while kill -0 "${MQTT_SUB_PID}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do sleep 0.1; done
     kill -KILL "${MQTT_SUB_PID}" 2>/dev/null || true
     wait "${MQTT_SUB_PID}" 2>/dev/null || true
     MQTT_SUB_PID=""
   fi
+  if [ -n "$MQTT_READER_PID" ]; then
+    # Drain the pipe after stopping its writer. An interruption before the
+    # subscriber opens it must also have a bounded cleanup path.
+    deadline=$((SECONDS + 2))
+    while kill -0 "$MQTT_READER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+    if kill -0 "$MQTT_READER_PID" 2>/dev/null; then
+      kill -KILL "$MQTT_READER_PID" 2>/dev/null || true
+    fi
+    wait "$MQTT_READER_PID" 2>/dev/null || status=1
+    MQTT_READER_PID=""
+  fi
+  if [ -n "$MQTT_STREAM_DIR" ]; then
+    rm -f -- "$MQTT_STREAM_DIR/input" "$MQTT_STREAM_DIR/ready"
+    rmdir -- "$MQTT_STREAM_DIR" || return 1
+    MQTT_STREAM_DIR=""
+  fi
   [ -z "${MQTT_PIDFILE:-}" ] || rm -f -- "${MQTT_PIDFILE}"
+  return "$status"
 }
 
 capture_module_startup_diagnostics() {
@@ -1241,7 +1285,7 @@ resolve_topology() {
 env_setup() {
   local topo="$1" url script
   resolve_topology "${topo}"
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
+  if case_uses_mqtt; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
   url="$(resolve_package_url)"
   log "environment setup: topology=${topo} source=${SOURCE_NODE} target=${TARGET_NODE} endpoint=${ENDPOINT}"
   API_ENDPOINT="${ENDPOINT}"
@@ -1307,7 +1351,7 @@ EOF
       || die "failed to create unique warm-tier bucket ${TIER_BUCKET}: ${AWS_OUT}"
     if [ "${VALIDATION_CASE}" != tiering.transition-and-restore ]; then
       receiver_start
-      if [ "${VALIDATION_CASE}" != events.delivery ] && [ "${VALIDATION_CASE}" != audit.request-correlation ]; then
+      if case_uses_mqtt; then
         mqtt_start
       fi
       # EVT and AUD use the API-managed module switches.
@@ -1749,9 +1793,13 @@ validation_write_result() {
   if [ "${verdict}" != RUNNING ]; then
     args+=(--candidate-manifest "${VALIDATION_CANDIDATE_MANIFEST}"
       --rc-bin "${RC_BIN}" --testing-commit "${VALIDATION_TESTING_COMMIT}"
-      --binary-sha256 "${VALIDATION_BINARY_SHA256}"
-      --evidence "evidence/${VALIDATION_CASE}/test.log"
-      --evidence "evidence/${VALIDATION_CASE}/suite-result.json")
+      --binary-sha256 "${VALIDATION_BINARY_SHA256}")
+    local artifact
+    for artifact in test.log suite-result.json; do
+      if [ "${verdict}" != INFRA_ERROR ] || [ -f "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/${artifact}" ]; then
+        args+=(--evidence "evidence/${VALIDATION_CASE}/${artifact}")
+      fi
+    done
   fi
   if [ "${verdict}" = PASS ]; then
     local item
@@ -2462,14 +2510,14 @@ test_tier102() {
 test_tier103() {
   # Rotate to a genuinely distinct service account on the target cluster, verify
   # the rotated credentials work for a real transition, then restore root creds.
-  local sa_body sa_code sa_ak sa_sk tier_body tier_code status=0
+  local sa_body sa_code sa_ak sa_sk tier_body tier_code health_code status=0
   sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
   sa_code="$(admin_api_code)"
-  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code}): ${sa_body}"; return 1; }
+  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code})"; return 1; }
   sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
   sa_sk="$(printf '%s' "${sa_body}" | jq -r '.credentials.secretKey // empty')"
   if [ -z "${sa_ak}" ] || [ -z "${sa_sk}" ] || [ "${sa_ak}" = "${ACCESS_KEY}" ] || [ "${sa_sk}" = "${SECRET_KEY}" ]; then
-    echo "target service account did not return distinct credentials: ${sa_body}"
+    echo "target service account did not return distinct credentials"
     return 1
   fi
 
@@ -2478,9 +2526,14 @@ test_tier103() {
     API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1
   fi
-  tier_body="$(admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "")"; tier_code="$(admin_api_code)"
-  if [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | grep -qF "${sa_ak}"; then
-    echo "tier detail did not reflect rotated access key ${sa_ak} (HTTP ${tier_code}): ${tier_body}"
+  admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "" >/dev/null; health_code="$(admin_api_code)"
+  tier_body="$(admin_api GET /rustfs/admin/v3/tier "")"; tier_code="$(admin_api_code)"
+  if [ "${health_code}" != "200" ] || [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | jq -e \
+      --arg name "${TIER_NAME}" --arg key "${sa_ak}" '
+        map(select(.type == "rustfs" and .rustfs.name == $name))
+        | length == 1 and (.[0].rustfs | .accessKey == $key and .secretKey == "REDACTED")
+      ' >/dev/null 2>&1; then
+    echo "rotated tier failed verification (health HTTP ${health_code}, configuration HTTP ${tier_code})"
     rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
     API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1
@@ -3590,7 +3643,7 @@ main() {
   need_cmd python3 "Python 3 (path canonicalization and receiver)"
   need_cmd curl "HTTP client"
   need_cmd openssl "OpenSSL (SigV4)"
-  if [ -z "${VALIDATION_CASE}" ]; then
+  if case_uses_mqtt; then
     need_cmd mosquitto_sub "mosquitto clients"
     need_cmd mosquitto_pub "mosquitto clients"
   fi
@@ -3607,7 +3660,7 @@ main() {
   log "rc: path=${RC_BIN} version=${RC_VERSION} sha256=${RC_SHA256:-dry-run} config=${RC_CONFIG_DIR}"
 
   # Fail dependency preflight before purging packages, data, or server logs.
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_prepare; fi
+  if case_uses_mqtt; then mqtt_prepare; fi
   receiver_install
   local overall_fail=0 topo
   for topo in "${SELECTED_TOPOLOGIES[@]}"; do

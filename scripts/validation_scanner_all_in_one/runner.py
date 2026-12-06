@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.validation_catalog import catalog_modules
+from scripts.validation_replication.oracles import classify_site_group_state
 from scripts.validation_scanner_usage.client import (
     Client,
     Evidence,
@@ -35,14 +37,20 @@ from scripts.validation_scanner_usage.client import (
     sha256,
     utc_now,
 )
+from scripts.validation_scanner_all_in_one.journal import journal_lock_timeout
 from scripts.validation_scanner_all_in_one.oracles import (
     ALL_IN_ONE_CASES,
     CASE_ASSERTIONS,
+    SCANNER_WORK_SOURCES,
+    correlate_scanner_deep_heal_journal,
     evaluate_case_oracles,
     normalize_scanner_source_counters,
+    scanner_containment_failure,
+    verify_inv5_certified_usage_ground_truth,
 )
 from scripts.validation_scanner_all_in_one.topology import (
     FleetLease,
+    RESTART_CHECKPOINT_ENV,
     TopologySpec,
     build_topology,
     normalize_profile,
@@ -165,11 +173,13 @@ class LiveAllInOneDriver:
         self._lease_factory = lease_factory
         self.owned_site_a: set[str] = set()
         self.owned_site_b: set[str] = set()
+        self._mirror_candidates: set[str] = set()
+        self._retired_source_work = []
         self.owned_tier: set[str] = set()
         self.lock_timeout_503_count = 0
         self._configured_tier_name: str | None = None
         self._configured_remote_targets: list[tuple[str, str]] = []
-        self._site_replication_enabled = False
+        self._site_replication_cleanup_required = False
         self.last_cleanup: dict[str, Any] | None = None
 
     def _record_503_if_present(self, message: str) -> None:
@@ -369,12 +379,7 @@ class LiveAllInOneDriver:
         create_args = ["create-bucket", "--bucket", bucket]
         if object_lock:
             create_args.append("--object-lock-enabled-for-bucket")
-        try:
-            self._s3_call(client, *create_args)
-        except ProbeError as exc:
-            msg = str(exc)
-            if "BucketAlreadyOwnedByYou" not in msg and "BucketAlreadyExists" not in msg:
-                raise
+        self._s3_call(client, *create_args)
         owned_set.add(bucket)
         if versioned:
             self._s3_call(
@@ -407,6 +412,37 @@ class LiveAllInOneDriver:
             },
         )
         self._configured_tier_name = tier_name
+
+    def _seed_existing_bucket_replica(self, site_a: Any, site_b: Any, src_bucket: str, dst_bucket: str) -> dict[str, Any]:
+        sample = self._put_payload(site_a, src_bucket, "repl/before-rule.bin", 4096)
+        version = sample["version_id"]
+        if version == "null":
+            raise ProbeError("Bucket replication sample has no source version", "FAIL")
+        deadline = self._clock_fn() + self.convergence_timeout
+        while True:
+            origin = self._s3_call(
+                site_a, "head-object", "--bucket", src_bucket, "--key", sample["key"], "--version-id", version
+            )
+            if origin.get("ReplicationStatus") == "COMPLETED":
+                mirror_sha = self._get_payload_sha256(site_b, src_bucket, sample["key"], version)
+                if mirror_sha == sample["sha256"]:
+                    break
+            if self._clock_fn() >= deadline:
+                raise ProbeError("Site replication did not finish the sample version before bucket rule installation", "FAIL")
+            self._sleep_fn(self.poll_interval)
+        destination = self._s3_call(site_b, "list-object-versions", "--bucket", dst_bucket, "--prefix", sample["key"])
+        if any(
+            row.get("Key") == sample["key"]
+            for group in ("Versions", "DeleteMarkers")
+            for row in destination.get(group) or []
+        ):
+            raise ProbeError("Bucket replication sample already exists on the operator target before rule installation", "FAIL")
+        self.evidence.save("preexisting-bucket-source", {
+            "bucket": src_bucket, "key": sample["key"], "version_id": version, "site_mirror_sha256": mirror_sha,
+            "source_replication_status": origin["ReplicationStatus"], "operator_target_bucket": dst_bucket,
+            "operator_target_versions_before_rule": 0,
+        })
+        return sample
 
     def _configure_bucket_replication(self, site_a: Any, src_bucket: str, dst_bucket: str) -> str:
         ak, sk = self._credentials_for(site_a)
@@ -459,7 +495,21 @@ class LiveAllInOneDriver:
         )
         return arn
 
+    def _site_group_state(self, site_a: Any) -> tuple[str, str]:
+        peer = self.topology.site_b
+        site_b = self._make_client(peer.endpoints, peer.admin_endpoints)
+        info = {
+            role: self._admin_request(client, "GET", "/rustfs/admin/v3/site-replication/info")
+            for role, client in (("site-a", site_a), ("site-b", site_b))
+        }
+        return classify_site_group_state(info, (self.topology.site_a.endpoints[0], peer.endpoints[0]))
+
     def _configure_site_replication(self, site_a: Any) -> None:
+        state, reason = self._site_group_state(site_a)
+        if state != "disabled":
+            raise ProbeError(f"Cannot claim the scanner site group ({state}): {reason}", "BLOCKED")
+        # A lost response can follow a committed add on these two previously unconfigured sites.
+        self._site_replication_cleanup_required = True
         ak, sk = self._credentials_for(site_a)
         self._admin_request(
             site_a,
@@ -485,21 +535,25 @@ class LiveAllInOneDriver:
                 },
             ],
         )
-        self._site_replication_enabled = True
 
     def _teardown_control_plane(self, site_a: Any) -> list[str]:
         errors: list[str] = []
-        if self._site_replication_enabled:
+        if self._site_replication_cleanup_required:
             try:
-                self._admin_request(
-                    site_a,
-                    "PUT",
-                    "/rustfs/admin/v3/site-replication/remove",
-                    payload={"all": True},
-                )
-                self._site_replication_enabled = False
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"site-replication remove failed: {exc}")
+                state, reason = self._site_group_state(site_a)
+                if state != "active":
+                    raise ProbeError(f"Cannot identify the scanner site group ({state}): {reason}")
+                try:
+                    self._admin_request(site_a, "PUT", "/rustfs/admin/v3/site-replication/remove", payload={"all": True})
+                except ProbeError:
+                    # A remove can also commit before its response reaches the runner.
+                    pass
+                state, reason = self._site_group_state(site_a)
+                if state != "disabled":
+                    raise ProbeError(f"Scanner site group removal is unconfirmed ({state}): {reason}")
+                self._site_replication_cleanup_required = False
+            except ProbeError as exc:
+                errors.append(f"site-replication cleanup failed: {exc}")
 
         for src_bucket, arn in list(self._configured_remote_targets):
             try:
@@ -532,22 +586,11 @@ class LiveAllInOneDriver:
             self._configured_remote_targets.remove((src_bucket, arn))
 
         if self._configured_tier_name:
-            tier_name = self._configured_tier_name
             for bkt in list(self.owned_site_a):
                 try:
                     self._s3_call(site_a, "delete-bucket-lifecycle", "--bucket", bkt)
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self._admin_request(
-                    site_a,
-                    "DELETE",
-                    f"/rustfs/admin/v3/tier/{tier_name}",
-                    query="force=true",
-                )
-                self._configured_tier_name = None
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"tier remove ({tier_name}) failed: {exc}")
+                except ProbeError as exc:
+                    errors.append(f"delete lifecycle ({bkt}) failed: {exc}")
         return errors
 
     def _exec_ssh(self, node: str, remote_cmd: str, timeout: float = 30.0) -> dict[str, Any]:
@@ -567,51 +610,136 @@ class LiveAllInOneDriver:
         return run_command(cmd, timeout)
 
     def _ssh_json_journal(self, node: str, since_iso: str) -> list[dict[str, Any]]:
-        completed = self._exec_ssh(
-            node, f"journalctl -u rustfs --since '{since_iso}' --no-pager -o cat"
-        )
+        collector = Path(__file__).with_name("journal.py").read_text(encoding="utf-8")
+        completed = self._exec_ssh(node, shlex.join(["python3", "-c", collector, since_iso]))
+        if completed.get("timed_out") or completed.get("exit_code") != 0:
+            raise ProbeError(f"Could not read the RustFS journal on {node}", "INFRA_ERROR")
         events: list[dict[str, Any]] = []
         for line in completed.get("stdout", "").splitlines():
             try:
-                parsed = json.loads(line)
+                record = json.loads(line)
+                if not isinstance(record, dict) or not isinstance(record.get("MESSAGE"), str):
+                    continue
+                parsed = json.loads(record["MESSAGE"])
             except json.JSONDecodeError:
                 continue
             if isinstance(parsed, dict):
+                pid = record.get("_PID")
+                parsed["journal_pid"] = int(pid) if isinstance(pid, str) and re.fullmatch(r"[1-9][0-9]{0,9}", pid) else None
                 events.append(parsed)
         return events
 
-    def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key_prefix: str) -> bool:
-        script = (
+    def _read_fleet_journal(self, started_at):
+        nodes = self.topology.site_a.nodes
+        with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+            return dict(zip(nodes, pool.map(lambda node: self._ssh_json_journal(node, started_at), nodes)))
+
+    def _wait_for_heal_journal(self, started_at, journal, repairable, damaged, deadline):
+        while self._clock_fn() < deadline:
+            sample = self._read_fleet_journal(started_at)
+            remaining = deadline - self._clock_fn()
+            if remaining < 0:
+                break
+            journal = sample
+            if (not damaged or scanner_containment_failure(journal, damaged)) and correlate_scanner_deep_heal_journal(
+                journal, [repairable]
+            ).passed:
+                break
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        return journal
+
+    @staticmethod
+    def _shard_command(drive_idx: int, bucket: str, key: str, action: str) -> str:
+        relative = shlex.quote(f"{bucket}/{key}")
+        return (
             f"for root in /data/rustfs{drive_idx} /data/disk{drive_idx} /tmp/rustfs-smoke/site-a/disk{drive_idx}; do "
-            f"  [ -d \"$root/{bucket}\" ] || continue; "
-            f"  f=$(find \"$root/{bucket}/{key_prefix}\" -type f -name 'part.*' 2>/dev/null | head -n1); "
-            f"  if [ -n \"$f\" ]; then "
-            f"    python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); "
-            f"idx=min(64, max(0, len(b)//2)); b[idx]^=0xff; p.write_bytes(bytes(b))' \"$f\" && echo FLIPPED && exit 0; "
-            f"  fi; "
-            f"done; exit 1"
+            f"[ -d \"$root\"/{relative} ] || continue; set -- \"$root\"/{relative}/*/part.1; "
+            f'[ "$#" -eq 1 ] && [ -f "$1" ] && [ -s "$1" ] || exit 1; f=$1; {action}; exit $?; done; exit 1'
+        )
+
+    def _inject_shard_bitrot(self, node: str, drive_idx: int, bucket: str, key: str) -> str | None:
+        action = (
+            "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); data=bytearray(p.read_bytes()); "
+            "before=hashlib.sha256(data).hexdigest(); data[min(64,len(data)//2)]^=255; p.write_bytes(data); "
+            "assert hashlib.sha256(p.read_bytes()).hexdigest()!=before; print('FLIPPED',before)"
         )
         try:
-            out = self._exec_ssh(node, script)
-            if out.get("timed_out") or int(out.get("exit_code", 0)) != 0:
-                return False
-            return "FLIPPED" in str(out.get("stdout", ""))
+            out = self._exec_ssh(node, self._shard_command(drive_idx, bucket, key, f'python3 -c {shlex.quote(action)} "$f"'))
+            match = re.fullmatch(r"FLIPPED ([0-9a-f]{64})", str(out.get("stdout", "")).strip())
+            return match[1] if match and out.get("exit_code") == 0 and not out.get("timed_out") else None
         except ProbeError:
-            return False
+            return None
+
+    def _shard_sample(self, node: str, drive: int, bucket: str, key: str) -> tuple[str, str] | None:
+        out = self._exec_ssh(node, self._shard_command(drive, bucket, key, 'sha256sum -- "$f"'))
+        fields = out.get("stdout", "").strip().split(maxsplit=1)
+        if out.get("exit_code") == 0 and not out.get("timed_out") and len(fields) == 2 and HEX64.fullmatch(fields[0]):
+            path = Path(fields[1])
+            if path.name == "part.1" and path.parent.name:
+                return path.parent.name, fields[0]
+        return None
+
+    def _inject_unrecoverable_shards(self, bucket: str, key: str) -> tuple[int, str]:
+        required = self.topology.parity_shards + 1
+        site = self.topology.site_a
+        drives = [(node, drive) for drive in range(1, site.disks_per_node + 1) for node in site.nodes]
+
+        def read(drive):
+            return self._shard_sample(*drive, bucket, key)
+
+        def flip(drive):
+            return self._inject_shard_bitrot(*drive, bucket, key)
+
+        with ThreadPoolExecutor(max_workers=required) as pool:
+            original = dict(zip(drives, pool.map(read, drives)))
+            selected = [drive for drive in drives if original[drive] is not None][:required]
+            if len(selected) != required:
+                raise ProbeError(f"Found {len(selected)} physical shards for the {required}-shard fixture", "INFRA_ERROR")
+            generations = {sample[0] for sample in original.values() if sample is not None}
+            if len(generations) != 1:
+                raise ProbeError("The selected object spans different data directories across drives", "INFRA_ERROR")
+            flipped = list(pool.map(flip, selected))
+            # The scanner can repair a shard while another SSH command is still flipping one.
+            # Read every digest on both sides of a common boundary after all our writes finish.
+            first = list(pool.map(read, selected))
+            boundary = utc_now()
+            second = list(pool.map(read, selected))
+        shards = [{"node": drive[0], "drive": drive[1], "part": "part.1", "data_dir": original[drive][0],
+                   "original": original[drive][1], "before_flip": before, "first_read": left[1] if left else None,
+                   "second_read": right[1] if right else None, "first_data_dir": left[0] if left else None,
+                   "second_data_dir": right[0] if right else None}
+                  for drive, before, left, right in zip(selected, flipped, first, second)]
+        self.evidence.save("unrecoverable-shard-window", {"bucket": bucket, "key": key, "boundary": boundary, "shards": shards})
+        if any(s["first_data_dir"] != s["data_dir"] or s["second_data_dir"] != s["data_dir"]
+               or s["before_flip"] != s["original"] or s["first_read"] in (None, s["original"])
+               or s["second_read"] != s["first_read"] for s in shards):
+            raise ProbeError(f"Could not observe {required} damaged shards across the same readback boundary", "INFRA_ERROR")
+        return len(shards), boundary
+
+    def _observe_shard_repair(self, node: str, drive_idx: int, bucket: str, key: str,
+                              expected: str, stop: threading.Event) -> bool:
+        deadline = time.monotonic() + self.convergence_timeout
+        while not stop.is_set() and time.monotonic() < deadline:
+            sample = self._shard_sample(node, drive_idx, bucket, key)
+            if sample is not None and sample[1] == expected:
+                return True
+            stop.wait(max(0, min(0.5, deadline - time.monotonic())))
+        return False
 
     def _verify_physical_shards_on_nodes(self, bucket: str, key: str) -> bool:
         total_drives = len(self.topology.site_a.nodes) * self.topology.site_a.disks_per_node
-        min_data_shards = max(1, total_drives - self.topology.parity_shards)
         observed_shards = 0
         corrupt_markers = 0
         script = (
             f"count=0; corrupt=0; "
-            f"for root in /data/rustfs* /data/disk* /tmp/rustfs-smoke/site-a/disk*; do "
+            f"for i in $(seq 1 {self.topology.site_a.disks_per_node}); do "
+            f"for root in /data/rustfs$i /data/disk$i /tmp/rustfs-smoke/site-a/disk$i; do "
             f"  [ -d \"$root/{bucket}/{key}\" ] || continue; "
-            f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.*' -size +0c 2>/dev/null | wc -l); "
+            f"  c=$(find \"$root/{bucket}/{key}\" -type f -name 'part.1' -size +0c 2>/dev/null | wc -l); "
             f"  bad=$(find \"$root/{bucket}/{key}\" -type f -name '*.corrupt*' 2>/dev/null | wc -l); "
-            f"  if [ \"$c\" -gt 0 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); "
-            f"done; "
+            f"  if [ \"$c\" -eq 1 ]; then count=$((count + 1)); fi; corrupt=$((corrupt + bad)); break; "
+            f"done; done; "
             f"printf 'SHARDS=%d CORRUPT=%d\\n' \"$count\" \"$corrupt\""
         )
         for node in self.topology.site_a.nodes:
@@ -629,7 +757,7 @@ class LiveAllInOneDriver:
             observed_shards += int(m_shards.group(1))
             if m_corrupt:
                 corrupt_markers += int(m_corrupt.group(1))
-        return corrupt_markers == 0 and observed_shards >= min_data_shards
+        return corrupt_markers == 0 and observed_shards == total_drives
 
     def _scan_orphan_files_on_nodes(self, bucket_prefix: str) -> list[str]:
         orphans: list[str] = []
@@ -663,18 +791,18 @@ class LiveAllInOneDriver:
                     orphans.append(f"{node}:{cleaned}")
         return orphans
 
-    def _wait_site_a_ready(self, site_a: Any, timeout: float = 60.0) -> None:
+    def _wait_site_a_ready(self, site_a: Any, endpoint_index: int, timeout: float = 60.0) -> None:
         deadline = self._clock_fn() + timeout
         last_err: Exception | None = None
         while True:
             try:
-                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=endpoint_index)
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 if self._clock_fn() >= deadline:
                     raise ProbeError(
-                        f"Site A did not recover readiness after restart within {timeout}s: {last_err}",
+                        f"Site A endpoint {endpoint_index} did not recover after restart within {timeout}s: {last_err}",
                         "INFRA_ERROR",
                         cleanup_status="FAIL",
                     )
@@ -790,12 +918,24 @@ class LiveAllInOneDriver:
     def _finish_case(self, site_a, site_b, tier, lease, retain_until):
         errors = self._teardown_control_plane(site_a)
         remaining = []
-        for client, owned in ((site_a, self.owned_site_a), (site_b, self.owned_site_b), (tier, self.owned_tier)):
+        for client, owned in ((site_a, self.owned_site_a), (site_b, self.owned_site_b)):
             try:
+                if self._mirror_candidates:
+                    owned.update(self._listed_bucket_names(client) & self._mirror_candidates)
                 remaining.extend(self._cleanup_buckets(client, owned, compliance_wait_until_mono=retain_until))
             except (OSError, ProbeError) as exc:
                 errors.append(f"bucket cleanup: {type(exc).__name__}")
                 remaining.extend(sorted(owned))
+        if self._configured_tier_name and not remaining and not errors:
+            try:
+                self._admin_request(site_a, "DELETE", f"/rustfs/admin/v3/tier/{self._configured_tier_name}", query="force=true")
+                self._configured_tier_name = None
+            except ProbeError as exc:
+                errors.append(f"tier remove ({self._configured_tier_name}) failed: {exc}")
+        if self._configured_tier_name:
+            remaining.extend(sorted(self.owned_tier))
+        else:
+            remaining.extend(self._cleanup_buckets(tier, self.owned_tier))
         orphans = self._scan_orphan_files_on_nodes(self.topology.buckets.prefix)
         clean = not (errors or remaining or orphans)
         released = False
@@ -806,6 +946,174 @@ class LiveAllInOneDriver:
             errors.append(f"lease finalization: {type(exc).__name__}")
         return {"status": "PASS" if clean and released else "FAIL", "lease_released": released,
                 "remaining_owned_buckets": remaining, "control_plane_errors": errors, "orphan_files": orphans}
+
+    def _listed_bucket_names(self, client: Any) -> set[str]:
+        buckets = self._s3_call(client, "list-buckets").get("Buckets")
+        if not isinstance(buckets, list) or any(not isinstance(b, Mapping) or not isinstance(b.get("Name"), str) for b in buckets):
+            raise ProbeError("Incomplete S3 bucket inventory", "INFRA_ERROR")
+        return {b["Name"] for b in buckets}
+
+    def _list_object_versions_all(self, client: Any, bucket: str) -> dict[str, Any]:
+        versions: list[dict[str, Any]] = []
+        markers: list[dict[str, Any]] = []
+        continuation: list[str] = []
+        seen_tokens: set[tuple[str, str | None]] = set()
+        for _ in range(10000):
+            page = self._s3_call(
+                client, "list-object-versions", "--bucket", bucket, "--no-paginate", *continuation
+            )
+            versions.extend(page.get("Versions") or [])
+            markers.extend(page.get("DeleteMarkers") or [])
+            if page.get("IsTruncated") is not True:
+                return {"Versions": versions, "DeleteMarkers": markers, "IsTruncated": False}
+            next_key = page.get("NextKeyMarker")
+            next_vid = page.get("NextVersionIdMarker")
+            token = (next_key, next_vid if isinstance(next_vid, str) and next_vid else None)
+            if not isinstance(next_key, str) or not next_key or token in seen_tokens:
+                raise ProbeError(
+                    f"S3 list-object-versions pagination stalled or omitted NextKeyMarker for {bucket}",
+                    "INFRA_ERROR",
+                )
+            seen_tokens.add(token)
+            continuation = ["--key-marker", next_key]
+            if token[1] is not None:
+                continuation.extend(["--version-id-marker", token[1]])
+        raise ProbeError(f"S3 list-object-versions exceeded bounded pagination limit for {bucket}", "INFRA_ERROR")
+
+    def _site_a_inventory(self, site_a: Any):
+        listings, identities, totals = {}, {}, {}
+        for bucket in sorted(self.owned_site_a):
+            listing = self._list_object_versions_all(site_a, bucket)
+            listings[bucket] = listing
+            versions = listing.get("Versions") or []
+            markers = listing.get("DeleteMarkers") or []
+            identities[bucket] = tuple(
+                sorted((row["Key"], row["VersionId"], row.get("Size", 0), row.get("IsLatest", False)) for row in rows)
+                for rows in (versions, markers)
+            )
+            totals[bucket] = {
+                "count": len({row["Key"] for row in versions}),
+                "size": sum(int(row["Size"]) for row in versions),
+                "versions": len(versions),
+                "markers": len(markers),
+            }
+        return listings, identities, totals
+
+    def _wait_for_usage_inventory(self, site_a: Any, snapshots: list[dict[str, Any]],
+                                  fence_cycle: int, fence_epoch: int | None, deadline: float):
+        # ILM can create a marker after peer convergence, even while the foreground writer is idle.
+        reason = "no time remained to collect a paired usage sample"
+        while self._clock_fn() < deadline:
+            _, before, truth = self._site_a_inventory(site_a)
+            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            sample = {"endpoint_index": 0, "snapshot": snap}
+            snapshots.append(sample)
+            check = verify_inv5_certified_usage_ground_truth({"usage_convergence": {
+                "fence_cycle": fence_cycle, "fence_epoch": fence_epoch,
+                "snapshots": [sample], "ground_truth_buckets": truth,
+            }})
+            if check.passed:
+                listings, after, totals = self._site_a_inventory(site_a)
+                if self._clock_fn() > deadline:
+                    reason = "deadline elapsed while reading the paired S3 inventory"
+                    break
+                if before == after:
+                    return listings, totals
+                reason = "S3 version inventory changed across the Admin sample"
+            else:
+                reason = "; ".join(check.violations)
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError(f"INV-5 failed to converge: {reason}", "FAIL")
+
+    def _rolling_restart_target(self, site_a: Any, restarted: set[int],
+                                deadline: float) -> tuple[int, Mapping[str, Any], int, int]:
+        count = len(self.topology.site_a.nodes)
+        if count < 2 or count != len(self.topology.site_a.admin_endpoints):
+            raise ProbeError("Rolling restart requires distinct leader and follower endpoints", "BLOCKED")
+        while self._clock_fn() < deadline:
+            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=i)
+                      for i in range(count)]
+            metrics = [state.get("metrics") or {} for state in states]
+            roles = [m.get("leader_lock_held_by_this_process") for m in metrics]
+            if all(type(role) is bool for role in roles) and roles.count(True) == 1:
+                owner = roles.index(True)
+                cycle = metrics[owner].get("current_cycle")
+                # A restarted follower can become the only leader. Restart the leader first,
+                # then choose a distinct current follower after the election.
+                restart_leader = not restarted
+                candidates = [i for i, role in enumerate(roles) if role == restart_leader and i not in restarted]
+                if candidates and metrics[owner].get("current_cycle_active") is True and type(cycle) is int and cycle > 0:
+                    index = candidates[0]
+                    return index, states[index], owner, cycle
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError("Could not identify a distinct rolling-restart target during an active scanner cycle", "FAIL")
+
+    @staticmethod
+    def _published_usage_identity(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        # An observation can run ahead of the durable root that survives a restart.
+        observational = snapshot.get("usage_snapshot_observational", False)
+        if observational is False:
+            return snapshot
+        baseline = snapshot.get("usage_snapshot_authoritative_baseline")
+        return baseline if observational is True and isinstance(baseline, Mapping) else {}
+
+    def _wait_for_published_usage(self, site_a: Any, deadline: float) -> dict[str, Any]:
+        while True:
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            root = self._published_usage_identity(snapshot)
+            if all(type(value) is int and value > 0 for value in (root.get("scanner_epoch"), root.get("scanner_cycle"))):
+                return snapshot
+            remaining = deadline - self._clock_fn()
+            if remaining <= 0:
+                raise ProbeError("No published Scanner epoch and cycle in Admin data usage", "FAIL")
+            self._sleep_fn(min(self.poll_interval, remaining))
+
+    def _restart_usage_fence(self, site_a: Any, previous: Mapping[str, Any], deadline: float) -> dict[str, Any]:
+        prior = self._published_usage_identity(previous)
+        old_epoch, old_cycle = prior.get("scanner_epoch"), prior.get("scanner_cycle")
+        if not all(type(value) is int and value > 0 for value in (old_epoch, old_cycle)):
+            raise ProbeError("Missing published scanner epoch and cycle before the rolling restart", "FAIL")
+        while self._clock_fn() < deadline:
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            published = self._published_usage_identity(snapshot)
+            epoch, cycle = published.get("scanner_epoch"), published.get("scanner_cycle")
+            if type(epoch) is int and type(cycle) is int:
+                if epoch < old_epoch or cycle < old_cycle:
+                    raise ProbeError("Scanner publication regressed across the rolling restart", "FAIL")
+                if epoch > old_epoch and self._clock_fn() <= deadline:
+                    return snapshot
+            remaining = deadline - self._clock_fn()
+            if remaining > 0:
+                self._sleep_fn(min(self.poll_interval, remaining))
+        raise ProbeError("No publication from a new scanner epoch after the rolling restart", "FAIL")
+
+    def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
+        path = "/rustfs/admin/v3/scanner/status"
+        first = self._admin_request(site_a, "GET", path)
+        if not isinstance(first.get("metrics"), Mapping):
+            return first
+        nodes = [first] + [
+            self._admin_request(site_a, "GET", path, endpoint_index=i)
+            for i in range(1, len(self.topology.site_a.admin_endpoints))
+        ]
+        sources = [normalize_scanner_source_counters(node) for node in nodes] + self._retired_source_work
+        totals = {}
+        for source in SCANNER_WORK_SOURCES:
+            if all(sample[source]["present"] for sample in sources):
+                totals[source] = {
+                    field: sum(sample[source][field] for sample in sources)
+                    for field in ("checked", "queued", "executed", "failed", "skipped", "missed")
+                }
+        usage = self._wait_for_published_usage(site_a, self._clock_fn() + self.convergence_timeout)
+        root = self._published_usage_identity(usage)
+        epoch, cycle = root["scanner_epoch"], root["scanner_cycle"]
+        leader = next((node for node in nodes if node.get("metrics", {}).get("leader_lock_held_by_this_process")), first)
+        return {**leader, "leader_epoch": epoch, "scanner_cycle": cycle, "fleet_source_work": totals,
+                "source_work_endpoints": list(self.topology.site_a.admin_endpoints)}
 
     def run_case(self, case_id: str) -> dict[str, Any]:
         """Run one all-in-one case against live endpoints and return structured observations."""
@@ -844,16 +1152,22 @@ class LiveAllInOneDriver:
         self.last_cleanup = None
         comp_retain_until_mono = 0.0
         admitted = False
+        monitor = ThreadPoolExecutor(max_workers=1)
+        stop_monitor = threading.Event()
 
         try:
             lease.check()
             lease.enter()
             admitted = True
 
-            status_before = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
+            status_before = self._fleet_scanner_status(site_a)
             epoch_trace: list[dict[str, int]] = [self._extract_epoch_cycle(status_before)]
 
             # 1. Create buckets across Site A, Site B, and Warm Tier, and register Warm Tier.
+            planned = set(bplan.owned_site_a_buckets()) | set(bplan.owned_site_b_buckets())
+            for client, names in ((site_a, planned), (site_b, planned), (warm_tier, set(bplan.owned_tier_buckets()))):
+                if self._listed_bucket_names(client) & names:
+                    raise ProbeError("A bucket for this Scanner run already exists", "BLOCKED")
             for bkt in bplan.owned_site_a_buckets():
                 self._ensure_bucket(
                     site_a,
@@ -878,15 +1192,20 @@ class LiveAllInOneDriver:
                 self.topology.non_inline_bytes,
                 seed_key="cold/bitrot-target.bin",
             )
-            single_bitrot_injected = False
+            if not self._verify_physical_shards_on_nodes(cold_obj["bucket"], cold_obj["key"]):
+                raise ProbeError("Cold object has insufficient physical shards before injection", "FAIL")
+            repair = None
             for node in self.topology.site_a.nodes:
                 for d_idx in range(1, self.topology.site_a.disks_per_node + 1):
-                    if self._inject_shard_bitrot(node, d_idx, bplan.bitrot_heal_bucket, "cold"):
-                        single_bitrot_injected = True
+                    original = self._inject_shard_bitrot(node, d_idx, cold_obj["bucket"], cold_obj["key"])
+                    if original:
+                        # A successful tier transition retires the local parts. Observe the actual damaged drive while the workload runs.
+                        repair = monitor.submit(self._observe_shard_repair, node, d_idx, cold_obj["bucket"], cold_obj["key"], original, stop_monitor)
+                        repair_evidence = {"node": node, "drive": d_idx, "bucket": cold_obj["bucket"], "key": cold_obj["key"], "original_sha256": original}
                         break
-                if single_bitrot_injected:
+                if repair is not None:
                     break
-            if not single_bitrot_injected:
+            if repair is None:
                 raise ProbeError(
                     f"Failed to inject single-shard silent bitrot into {bplan.bitrot_heal_bucket}/cold",
                     "FAIL",
@@ -941,9 +1260,14 @@ class LiveAllInOneDriver:
                 bitrot_ilm_cfg,
             )
 
-            self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
+            self._mirror_candidates = self.owned_site_a | self.owned_site_b
             self._configure_site_replication(site_a)
-            self.owned_site_b.add(bplan.bitrot_heal_bucket)
+            # Finish the site copy before enabling the independent bucket target. The foreground write and
+            # initial site enrollment must not satisfy the existing-object bucket repair assertion.
+            existing_replica = self._seed_existing_bucket_replica(
+                site_a, site_b, bplan.bucket_repl_source, bplan.bucket_repl_target
+            )
+            self._configure_bucket_replication(site_a, bplan.bucket_repl_source, bplan.bucket_repl_target)
 
             # 4. Seed foreground traffic AND wide-bucket (>= 65 keys) to exercise wide-bucket quantum.
             fg_count = max(4, min(self.topology.seed_objects, 32))
@@ -1104,36 +1428,30 @@ class LiveAllInOneDriver:
                     "unrecoverable/corrupt.bin",
                     self.topology.non_inline_bytes,
                 )
-                corrupt_goal = self.topology.parity_shards + 1
-                corrupted = 0
-                for node in self.topology.site_a.nodes:
-                    for d_idx in range(1, self.topology.site_a.disks_per_node + 1):
-                        if corrupted >= corrupt_goal:
-                            break
-                        if self._inject_shard_bitrot(
-                            node, d_idx, bplan.bitrot_heal_bucket, "unrecoverable"
-                        ):
-                            corrupted += 1
-                if corrupted < corrupt_goal:
-                    raise ProbeError(
-                        f"Failed to inject >parity bitrot shards: corrupted={corrupted}, required={corrupt_goal}",
-                        "FAIL",
-                        cleanup_status="FAIL",
-                    )
+                corrupted, boundary = self._inject_unrecoverable_shards(unrec_obj["bucket"], unrec_obj["key"])
                 unrec_obs = {
                     "bucket": unrec_obj["bucket"],
                     "key": unrec_obj["key"],
                     "corrupted_shards": corrupted,
+                    "corruption_boundary": boundary,
                     "parity_shards": self.topology.parity_shards,
                     "unrecoverable_object_count": 1,
                 }
 
-            mid_statuses: list[Mapping[str, Any]] = []
+            restart_pids: dict[str, tuple[int, int]] = {}
+            pre_restart_usage = None
             if case_id == "scanner.all-in-one.restart-and-recovery":
-                for node in self.topology.site_a.nodes[:2]:
+                restarted: set[int] = set()
+                restart_deadline = self._clock_fn() + self.convergence_timeout
+                pre_restart_usage = self._wait_for_published_usage(site_a, restart_deadline)
+                for _ in range(2):
+                    index, last, owner, active_cycle = self._rolling_restart_target(site_a, restarted, restart_deadline)
+                    node = self.topology.site_a.nodes[index]
                     restart_out = self._exec_ssh(
                         node,
-                        "set -euo pipefail; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; $SUDO systemctl restart rustfs",
+                        "set -eu; SUDO=''; [ \"$(id -u)\" -ne 0 ] && SUDO='sudo -n'; "
+                        "old=$(systemctl show rustfs -p MainPID --value); $SUDO systemctl restart rustfs; "
+                        "new=$(systemctl show rustfs -p MainPID --value); printf '%s %s\\n' \"$old\" \"$new\"",
                     )
                     if restart_out.get("timed_out") or int(restart_out.get("exit_code", 0)) != 0:
                         raise ProbeError(
@@ -1141,19 +1459,30 @@ class LiveAllInOneDriver:
                             "INFRA_ERROR",
                             cleanup_status="FAIL",
                         )
-                    self._wait_site_a_ready(site_a)
-                    snap_mid = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
-                    mid_statuses.append(snap_mid)
+                    pids = restart_out.get("stdout", "").split()
+                    if len(pids) != 2 or not all(re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids) or pids[0] == pids[1]:
+                        raise ProbeError(f"Rolling restart did not report distinct service PIDs on {node}", "INFRA_ERROR")
+                    self._wait_site_a_ready(site_a, index)
+                    restarted.add(index)
+                    restart_pids[node] = (int(pids[0]), int(pids[1]))
+                    self.evidence.save("rolling-restart-target", {"node": node, "leader": self.topology.site_a.nodes[owner],
+                                      "cycle": active_cycle, "old_pid": int(pids[0]), "new_pid": int(pids[1])})
+                    if isinstance(last.get("metrics"), Mapping):
+                        self._retired_source_work.append(normalize_scanner_source_counters(last))
+                    snap_mid = self._fleet_scanner_status(site_a)
                     epoch_trace.append(self._extract_epoch_cycle(snap_mid))
 
             # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
-            usage_fence = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
-            raw_fence_cycle = usage_fence.get("scanner_cycle")
-            fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
-            fence_epoch = usage_fence.get("scanner_epoch")
-            usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
             deadline = self._clock_fn() + self.convergence_timeout
+            usage_fence = (self._restart_usage_fence(site_a, pre_restart_usage, deadline) if pre_restart_usage is not None
+                           else self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo"))
+            publication = self._published_usage_identity(usage_fence) if pre_restart_usage is not None else usage_fence
+            raw_fence_cycle = publication.get("scanner_cycle")
+            fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
+            fence_epoch = publication.get("scanner_epoch")
+            usage_snapshots = [{"endpoint_index": 0, "snapshot": usage_fence}]
             target_cycle = fence_cycle + (2 if unrec_obs else 1)
+            work_before = normalize_scanner_source_counters(status_before)
             while self._clock_fn() < deadline:
                 try:
                     snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
@@ -1171,14 +1500,32 @@ class LiveAllInOneDriver:
                             r.get("Key") == repl_dm_key for r in (b_brepl.get("DeleteMarkers") or [])
                         )
                         srepl_ready = len(b_srepl.get("Versions") or []) >= site_repl_writes
-                        if dm_ready and srepl_ready:
-                            break
+                        existing_ready = any(
+                            row.get("Key") == existing_replica["key"] and row.get("VersionId") == existing_replica["version_id"]
+                            for row in b_brepl.get("Versions", [])
+                        )
+                        if dm_ready and srepl_ready and existing_ready:
+                            work_now = normalize_scanner_source_counters(self._fleet_scanner_status(site_a))
+                            if all(
+                                name in work_now and name in work_before
+                                and work_now[name]["checked"] > work_before[name]["checked"]
+                                and sum(work_now[name][field] - work_before[name][field] for field in ("queued", "executed")) > 0
+                                for name in SCANNER_WORK_SOURCES
+                            ):
+                                break
                     except ProbeError:
                         pass
                 self._sleep_fn(self.poll_interval)
 
-            status_after = self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status")
-            epoch_trace.append(self._extract_epoch_cycle(status_after))
+            destination_sha = self._get_payload_sha256(
+                site_b, bplan.bucket_repl_target, existing_replica["key"], existing_replica["version_id"]
+            )
+            self.evidence.save("preexisting-bucket-replica", {
+                "key": existing_replica["key"], "version_id": existing_replica["version_id"],
+                "source_sha256": existing_replica["sha256"], "destination_sha256": destination_sha,
+            })
+            if destination_sha != existing_replica["sha256"]:
+                raise ProbeError("Bucket replication did not copy the version written before its rule was enabled", "FAIL")
 
             site_repl_status: Mapping[str, Any] = {}
             try:
@@ -1193,54 +1540,27 @@ class LiveAllInOneDriver:
             except ProbeError:
                 site_repl_status = {}
 
-            journal_events = {
-                node: self._ssh_json_journal(node, started_at)
-                for node in self.topology.site_a.nodes
-            }
-            for events in journal_events.values():
-                for ev in events:
-                    ev_str = json.dumps(ev).lower()
-                    if "namespace_lock_timeout" in ev_str or '"status":503' in ev_str or '"http_status":503' in ev_str:
-                        self.lock_timeout_503_count += 1
+            journal_events = self._read_fleet_journal(started_at)
 
-            # Discover any buckets site-replicated to Site B matching our run prefix so inventory & cleanup include them.
-            try:
-                b_bucket_list = self._s3_call(site_b, "list-buckets")
-                for item in b_bucket_list.get("Buckets", []) or []:
-                    bname = item.get("Name")
-                    if isinstance(bname, str) and bname.startswith(f"{bplan.prefix}-"):
-                        self.owned_site_b.add(bname)
-            except ProbeError:
-                pass
+            self.owned_site_b.update(self._listed_bucket_names(site_b) & self._mirror_candidates)
 
             # 9. Collect post-recovery S3 ground-truth & real invariant verification data.
-            site_a_inventories: dict[str, Any] = {}
-            ground_truth: dict[str, dict[str, int]] = {}
-            for bkt in sorted(self.owned_site_a):
-                listing = self._s3_call(site_a, "list-object-versions", "--bucket", bkt)
-                site_a_inventories[bkt] = listing
-                versions = listing.get("Versions", []) or []
-                markers = listing.get("DeleteMarkers", []) or []
-                marker_latest_keys = {row["Key"] for row in markers if row.get("IsLatest")}
-                live_keys = {row["Key"] for row in versions if row.get("Key") not in marker_latest_keys}
-                ground_truth[bkt] = {
-                    "count": len(live_keys),
-                    "size": sum(int(row["Size"]) for row in versions),
-                    "versions": len(versions),
-                    "markers": len(markers),
-                }
+            site_a_inventories, ground_truth = self._wait_for_usage_inventory(
+                site_a, usage_snapshots, fence_cycle, fence_epoch, deadline
+            )
 
             site_b_inventories: dict[str, Any] = {}
             for bkt in sorted(self.owned_site_b):
                 try:
-                    site_b_inventories[bkt] = self._s3_call(site_b, "list-object-versions", "--bucket", bkt)
+                    site_b_inventories[bkt] = self._list_object_versions_all(site_b, bkt)
                 except ProbeError:
                     pass
 
             repaired_sha = self._get_payload_sha256(
                 site_a, cold_obj["bucket"], cold_obj["key"], cold_obj["version_id"]
             )
-            physical_shards_intact = self._verify_physical_shards_on_nodes(cold_obj["bucket"], cold_obj["key"])
+            physical_shards_intact = repair.result()
+            self.evidence.save("physical-shard-repair", {**repair_evidence, "original_digest_observed_after_injection": physical_shards_intact})
 
             transitioned_to_tier = False
             warm_tier_sha: str | None = None
@@ -1330,6 +1650,11 @@ class LiveAllInOneDriver:
                 for r in (site_b_inventories.get(bplan.site_repl_bucket, {}).get("Versions") or [])
             ]
 
+            journal_events = self._wait_for_heal_journal(started_at, journal_events, cold_obj, unrec_obs, deadline)
+            # Include work observed by the last fault-journal poll in the final counters.
+            status_after = self._fleet_scanner_status(site_a)
+            epoch_trace.append(self._extract_epoch_cycle(status_after))
+
             before_sources = normalize_scanner_source_counters(status_before)
             after_sources = normalize_scanner_source_counters(status_after)
             queues_after = status_after.get("queues") or {}
@@ -1352,50 +1677,18 @@ class LiveAllInOneDriver:
             )
             for events in journal_events.values():
                 for ev in events:
+                    if journal_lock_timeout(json.dumps(ev)):
+                        self.lock_timeout_503_count += 1
                     if ev.get("event") == "replication_loop_detected" or "replication_loop" in str(ev.get("message", "")).lower():
                         bidirectional_loop_events += 1
-
-            checkpoint_resumed = False
-            if case_id == "scanner.all-in-one.restart-and-recovery":
-                for st_snap in (*mid_statuses, status_after):
-                    recovery_info = st_snap.get("cycle_recovery") or st_snap.get("checkpoint") or {}
-                    if (
-                        st_snap.get("checkpoint_resumed") is True
-                        or st_snap.get("resumed_from_checkpoint") is True
-                        or (isinstance(recovery_info, Mapping) and (
-                            recovery_info.get("resumed") is True
-                            or bool(recovery_info.get("cursor") or recovery_info.get("last_key"))
-                        ))
-                    ):
-                        checkpoint_resumed = True
-                for events in journal_events.values():
-                    for ev in events:
-                        if (
-                            ev.get("event") in {"scanner_checkpoint_resumed", "checkpoint_resumed"}
-                            or ev.get("resumed_from_checkpoint") is True
-                            or (ev.get("target") == "rustfs::scanner" and ev.get("state") == "resumed")
-                        ):
-                            checkpoint_resumed = True
 
             last_usage_cycle = usage_snapshots[-1]["snapshot"].get("scanner_cycle") if usage_snapshots else 0
             final_cycle_num = last_usage_cycle if isinstance(last_usage_cycle, int) and not isinstance(last_usage_cycle, bool) else 0
             if unrec_obs:
-                bitrot_fail_delta = after_sources["bitrot"]["failed"] - before_sources["bitrot"]["failed"]
-                heal_fail_delta = after_sources["heal"]["failed"] - before_sources["heal"]["failed"]
-                journal_isolated = any(
-                    (
-                        ev.get("object") == unrec_obs["key"]
-                        and (
-                            ev.get("state") in {"unrecoverable", "isolated", "skipped", "failed"}
-                            or ev.get("result") in {"unrecoverable", "failed"}
-                        )
-                    )
-                    for events in journal_events.values()
-                    for ev in events
-                )
+                unrec_obs["observed_until"] = utc_now()
                 unrec_obs.update(
                     {
-                        "isolated_error_recorded": (bitrot_fail_delta > 0 or heal_fail_delta > 0 or journal_isolated),
+                        "isolated_error_recorded": scanner_containment_failure(journal_events, unrec_obs),
                         "subsequent_cycles_completed": max(0, final_cycle_num - fence_cycle),
                         "mrf_retry_count": int(queues_after.get("mrf_depth", 0)),
                         "max_allowed_mrf_retries": 5,
@@ -1427,7 +1720,11 @@ class LiveAllInOneDriver:
                 "scanner_status_after": status_after,
                 "leader_epoch_trace": epoch_trace,
                 "require_checkpoint_resume": case_id == "scanner.all-in-one.restart-and-recovery",
-                "checkpoint_resumed": checkpoint_resumed,
+                "rolling_restart": {
+                    "pids": restart_pids,
+                    "before_epoch": self._published_usage_identity(pre_restart_usage or {}).get("scanner_epoch"),
+                    "after_epoch": fence_epoch,
+                },
                 "lock_timeout_503_count": self.lock_timeout_503_count,
                 "usage_convergence": {
                     "fence_cycle": fence_cycle,
@@ -1503,6 +1800,8 @@ class LiveAllInOneDriver:
                 },
             }
         finally:
+            stop_monitor.set()
+            monitor.shutdown(wait=True)
             for sig, prev in prev_handlers.items():
                 try:
                     signal.signal(sig, prev)
@@ -1707,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
         site_a_admin = args.admin_endpoint or None
         topology = build_topology(
             normalize_profile(args.profile),
+            extra_env=RESTART_CHECKPOINT_ENV if "scanner.all-in-one.restart-and-recovery" in selected else None,
             nodes=node_list,
             site_a_endpoints=site_a_eps,
             site_a_admin_endpoints=site_a_admin,

@@ -1,0 +1,47 @@
+# Sample parameters for read-only quotes. Select the final regions, disk sizes,
+# runtime, and budget with the operator before using a deployment workflow.
+cloud:
+  profile: rustfs-spot
+  expected_account_id: null
+  regions:
+    - ap-northeast-1  # Tokyo
+    - ap-northeast-2  # Seoul
+    - ap-southeast-1  # Singapore
+    - cn-hongkong     # Hong Kong
+    - ap-southeast-3  # Kuala Lumpur
+  spot:
+    bid_strategy: SpotAsPriceGo
+    duration_hours: 0
+
+deployment:
+  architecture: x86_64
+  instance_types:
+    - ecs.c7.large
+    - ecs.g7.large
+    - ecs.c8i.large
+  image_name: ubuntu_24_04_x64_20G_alibase_*.vhd
+  image_by_region: {}
+  system_disk:
+    category: cloud_essd
+    size_gib: 40
+    performance_level: PL0
+  data_disks:
+    category: cloud_essd
+    size_gib: 20
+    performance_level: PL0
+
+budget:
+  currency: null
+  max_estimated_hourly_cost: null
+  max_estimated_run_cost: null
+  max_lifetime_minutes: null
+
+limits:
+  max_nodes: null
+  max_disks_per_node: null
+  require_confirm_above_nodes: null
+
+topology:
+  default_disks_per_node: null
+  presets:
+    4x100nodes: 4*100n

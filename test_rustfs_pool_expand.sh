@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEST_TMP="$(mktemp -d)"
+trap 'rm -rf -- "${TEST_TMP}"' EXIT
 
 
 export TMPDIR="${TEST_TMP}"

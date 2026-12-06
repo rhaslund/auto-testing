@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.s3_conformance_runner import (
     CATEGORY_EXCLUDED,
@@ -21,6 +24,8 @@ from scripts.s3_conformance_runner import (
     ConformanceConfigError,
     RawCaseResult,
     classify_case,
+    execute_ceph_s3_tests,
+    execute_minio_mint,
     load_profile,
     main as runner_main,
     parse_junit_xml,
@@ -34,6 +39,87 @@ from scripts.s3_conformance_runner import (
 class S3ConformanceRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.profile = load_profile(DEFAULT_PROFILE_PATH)
+
+    def test_current_ceph_package_runs_only_the_selected_modules_and_retains_the_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            suite = root / "s3tests" / "functional"
+            suite.mkdir(parents=True)
+            selected = [suite / name for name in ("test_s3.py", "test_headers.py")]
+            for file in [*selected, suite / "test_unselected.py"]:
+                file.touch()
+            arguments = dict(s3_tests_dir=root, profile=self.profile, endpoint="http://127.0.0.1:9000",
+                             access_key="fixture", secret_key="fixture", region="us-east-1", tls_ca_bundle=None,
+                             output_dir=root, secrets=())
+            case_id = "s3tests.functional.test_s3::test_bucket_list_empty"
+
+            def pytest_result(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(cmd[-2:], [str(file) for file in selected])
+                self.assertNotIn(str(root), cmd)
+                junit_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
+                Path(junit_arg.split("=", 1)[1]).write_text(
+                    '<testsuite><testcase classname="s3tests.functional.test_s3" name="test_bucket_list_empty">'
+                    '<failure message="fixture regression"/></testcase></testsuite>'
+                )
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=pytest_result) as pytest:
+                cases = execute_ceph_s3_tests(**arguments)
+                self.assertEqual([case.case_id for case in cases], [case_id])
+                self.assertEqual(classify_case(cases[0], self.profile).category, CATEGORY_REGRESSION)
+                selected[1].unlink()
+                with self.assertRaisesRegex(ConformanceConfigError, "test_headers.py"):
+                    execute_ceph_s3_tests(**arguments)
+                pytest.assert_called_once()
+
+    def test_ceph_requires_fresh_results_from_a_completed_pytest_run(self) -> None:
+        passing_xml = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"/></testsuite>'
+        )
+        failing_xml = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"><failure message="boom"/></testcase></testsuite>'
+        )
+        scenarios = (
+            ("stale report", 0, None, "did not produce JUnit"),
+            ("interrupted report", 2, passing_xml, "pytest exited with status 2"),
+            ("inconsistent test failure", 1, passing_xml, "no failure or error results"),
+            ("inconsistent zero exit with failure", 0, failing_xml, "exited with status 0 despite reporting failure or error results"),
+            ("successful execution", 0, passing_xml, None),
+        )
+        for name, status, result_xml, error in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                suite = root / "s3tests" / "functional"
+                suite.mkdir(parents=True)
+                for module in ("test_s3.py", "test_headers.py"):
+                    (suite / module).touch()
+
+                output = root / "out"
+                output.mkdir()
+                junit_report = output / "ceph-s3-tests-junit.xml"
+                junit_report.write_text(passing_xml, encoding="utf-8")
+
+                def pytest_result(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    if result_xml is not None:
+                        junit_arg = next(arg for arg in cmd if arg.startswith("--junitxml="))
+                        Path(junit_arg.split("=", 1)[1]).write_text(result_xml, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, status, "", "")
+
+                with patch("scripts.s3_conformance_runner.subprocess.run", side_effect=pytest_result):
+                    options = dict(mode=SUITE_CEPH, profile_path=DEFAULT_PROFILE_PATH,
+                                   s3_tests_dir=root, output_dir=output)
+                    if error:
+                        with self.assertRaisesRegex(ConformanceConfigError, error):
+                            run_conformance(**options)
+                    else:
+                        exit_code, summary = run_conformance(**options)
+                        self.assertEqual(exit_code, 0)
+                        self.assertEqual(summary["counts"][CATEGORY_PASS], 1)
+                self.assertIn(
+                    f"exit_code={status}", (output / "ceph-s3-tests-execution.log").read_text(encoding="utf-8")
+                )
 
     def test_profile_excludes_ceph_rgw_proprietary_markers_and_patterns(self) -> None:
         vendor_cases = [
@@ -262,6 +348,60 @@ class S3ConformanceRunnerTests(unittest.TestCase):
             self.assertTrue((out_dir / "conformance-summary.json").is_file())
             self.assertTrue((out_dir / "conformance-report.md").is_file())
 
+    def test_each_selected_suite_requires_a_passing_conformance_case(self) -> None:
+        ceph_empty = '<testsuite tests="0"/>'
+        ceph_skipped = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" name="test_rgw_multisite_sync">'
+            '<skipped/></testcase></testsuite>'
+        )
+        ceph_passing = (
+            '<testsuite><testcase classname="s3tests.functional.test_s3" '
+            'name="test_bucket_list_empty"/></testsuite>'
+        )
+        mint_skipped = '{"name":"kes: CreateKey","function":"CreateKey","status":"SKIPPED"}'
+        mint_passing = '{"name":"aws-sdk-go: PutObject","function":"PutObject","status":"PASS"}'
+        mint_unsupported = (
+            '{"name":"aws-sdk-ruby: PutBucketAclGrantEmail",'
+            '"function":"PutBucketAclGrantEmail","status":"SKIPPED"}'
+        )
+
+        scenarios = (
+            ("empty Ceph report", SUITE_CEPH, ceph_empty, None, [SUITE_CEPH]),
+            ("excluded Ceph skip", SUITE_CEPH, ceph_skipped, None, [SUITE_CEPH]),
+            ("Ceph only passes", SUITE_CEPH, ceph_passing, None, []),
+            ("empty Mint report", SUITE_MINT, None, "", [SUITE_MINT]),
+            ("excluded Mint skip", SUITE_MINT, None, mint_skipped, [SUITE_MINT]),
+            ("known unsupported Mint skip", SUITE_MINT, None, mint_unsupported, [SUITE_MINT]),
+            ("Mint only passes", SUITE_MINT, None, mint_passing, []),
+            ("Mint cannot cover missing Ceph", "all", ceph_empty, mint_passing, [SUITE_CEPH]),
+            ("Ceph cannot cover skipped Mint", "all", ceph_passing, mint_skipped, [SUITE_MINT]),
+            ("both suites pass", "all", ceph_passing, mint_passing, []),
+            ("planning needs no results", "plan", None, None, []),
+        )
+        for name, mode, ceph, mint, missing_suites in scenarios:
+            with self.subTest(scenario=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                junit_file = root / "ceph.xml" if ceph is not None else None
+                if junit_file is not None:
+                    junit_file.write_text(ceph, encoding="utf-8")
+                mint_file = root / "mint.jsonl" if mint is not None else None
+                if mint_file is not None:
+                    mint_file.write_text(mint, encoding="utf-8")
+
+                exit_code, summary = run_conformance(
+                    mode=mode,
+                    profile_path=DEFAULT_PROFILE_PATH,
+                    junit_xml=junit_file,
+                    mint_jsonl=mint_file,
+                    output_dir=root / "out",
+                )
+
+                self.assertEqual(exit_code, 1 if missing_suites else 0)
+                self.assertEqual(summary["gate_passed"], not missing_suites)
+                self.assertEqual(summary["suites_without_passing_cases"], missing_suites)
+                report = (root / "out" / "conformance-report.md").read_text(encoding="utf-8")
+                self.assertEqual("**No passing conformance cases**" in report, bool(missing_suites))
+
     def test_secret_redaction_and_temporary_conf_permissions(self) -> None:
         ak = "AKIAIOSFODNN7EXAMPLE"
         sk = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -327,6 +467,49 @@ class S3ConformanceRunnerTests(unittest.TestCase):
 
         scrubbed = redact_secrets(f"aws_secret_access_key = {sk}", [ak, sk])
         self.assertNotIn(sk, scrubbed)
+
+    def test_mint_checks_each_runner_exit_and_uses_the_sdk_log_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mint = root / "mint"
+            out = root / "results"
+            out.mkdir()
+            targets = ["aws-sdk-go", "aws-sdk-java", "s3cmd", "awscli"]
+            scripts = {
+                "aws-sdk-go-v2": '''set -eu
+[[ "$PWD" == */aws-sdk-go-v2 && $# == 2 && "$SERVER_REGION" == eu-west-1 ]]
+echo "$SECRET_KEY" >"$2"
+echo "$SECRET_KEY" >"$AWS_SHARED_CREDENTIALS_FILE"
+echo '{"name":"aws-sdk-go-v2","function":"PutObject","status":"PASS"}' >"$1"''',
+                "aws-sdk-java-v2": "exit 7",
+                "s3cmd": "exit 0",
+                "awscli": '''echo '{"name":"awscli","function":"GetObject","status":"PASS"}' >"$1"
+exit 1''',
+            }
+            for name, source in scripts.items():
+                script = mint / "run" / "core" / name / "run.sh"
+                script.parent.mkdir(parents=True)
+                script.write_text(source)
+            stale = out / "mint-logs" / "s3cmd" / "log.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_text('{"name":"s3cmd","function":"stale","status":"PASS"}')
+            profile = replace(self.profile, mint_allowed_targets=targets)
+            rows = execute_minio_mint(mint_dir=mint, profile=profile, endpoint="http://127.0.0.1:9000",
+                                      region="eu-west-1", access_key="fixture-access", secret_key="fixture-secret",
+                                      tls_ca_bundle=None, output_dir=out, secrets=["fixture-secret"])
+            self.assertEqual([r.case_id for r in rows if r.raw_status == "fail"],
+                             ["aws-sdk-java::run.sh", "s3cmd::run.sh", "awscli::run.sh"])
+            per_target_rows = [
+                r
+                for target in targets
+                for r in parse_mint_jsonl(out / "mint-logs" / target / "log.json", secrets=["fixture-secret"])
+            ]
+            self.assertEqual([(r.case_id, r.raw_status) for r in per_target_rows],
+                             [(r.case_id, r.raw_status) for r in rows])
+            self.assertEqual(classify_case(rows[0], profile).category, CATEGORY_PASS)
+            self.assertEqual(classify_case(replace(rows[0], raw_status="fail"), profile).category, CATEGORY_REGRESSION)
+            self.assertFalse(any("stale" in row.case_id for row in rows))
+            self.assertFalse(any("fixture-secret" in f.read_text() for f in out.rglob("*") if f.is_file()))
 
     def test_execute_minio_mint_runs_only_allowed_targets_and_records_excluded_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

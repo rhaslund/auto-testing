@@ -1081,10 +1081,21 @@ class SshSystemdClusterController(ClusterController):
         script = (
             "set -euo pipefail\n"
             'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
-            f"${{SUDO}} systemctl kill -s SIGKILL {shlex.quote(self.service_name)} 2>/dev/null "
-            "|| ${SUDO} pkill -9 -x rustfs 2>/dev/null || true\n"
+            f"unit={shlex.quote(self.service_name)}\n"
+            'pid=$(systemctl show -p MainPID --value -- "$unit")\n'
+            '[[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || exit 1\n'
+            '${SUDO} systemctl kill -s SIGKILL -- "$unit"\n'
+            'for ((attempt=0; attempt<50; attempt++)); do\n'
+            '  current=$(systemctl show -p MainPID --value -- "$unit")\n'
+            '  [[ "$current" == 0 ]] && exit 0\n'
+            '  [[ "$current" == "$pid" ]] || exit 1\n'
+            '  sleep 0.1\n'
+            'done\n'
+            'exit 1\n'
         )
-        self._ssh(host, script, timeout=20.0)
+        result = self._ssh(host, script, timeout=20.0)
+        if result.returncode != 0:
+            raise RollingUpgradeError("CRASH_INJECTION_FAILED", f"{host} did not confirm that {self.service_name} stopped")
 
     def start_node(self, index: int, wait_ready: bool = True) -> None:
         host = self._nodes[index].host

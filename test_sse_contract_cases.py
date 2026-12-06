@@ -118,7 +118,8 @@ class FakeS3:
 
     def _etag(self, data, scheme):
         plaintext_md5 = hashlib.md5(data).hexdigest()
-        if scheme == "plain" or "etag-is-plaintext-md5" in self.mutations:
+        opaque_s3 = scheme == "sse-s3" and "opaque-sse-s3-etag" in self.mutations
+        if (scheme in ("plain", "sse-s3") and not opaque_s3) or "etag-is-plaintext-md5" in self.mutations:
             return plaintext_md5
         return hashlib.md5(b"ciphertext of " + data).hexdigest()
 
@@ -310,6 +311,7 @@ class MutatedServerTest(unittest.TestCase):
         ("copy-relabels", "ENC-206", "destination GET with the source key"),
         ("copy-relabels", "KMS-605", "[ssec-to-ssec]"),
         ("etag-is-plaintext-md5", "ENC-210", "is the MD5 of the plaintext"),
+        ("opaque-sse-s3-etag", "ENC-210", "differs from its content MD5"),
         ("etag-is-plaintext-md5", "KMS-609", "is the MD5 of the plaintext"),
         ("wrong-kms-key-in-response", "KMS-602", "expected exactly"),
         ("wrong-kms-key-in-response", "KMS-603", "expected exactly"),

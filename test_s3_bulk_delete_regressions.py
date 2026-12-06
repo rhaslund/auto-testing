@@ -133,6 +133,13 @@ class VersionedS3:
                         result["DeleteMarkers" if marker else "Versions"].append({"Key": key, "VersionId": version})
             return result
 
+    def delete_object(self, *, Bucket, Key, VersionId):
+        self.calls.append(("single-delete", {"Key": Key, "VersionId": VersionId}))
+        if self.mutation == "cleanup-single-denied":
+            raise S3Error("AccessDenied", 403)
+        self.versions[Key] = [row for row in self.versions.get(Key, []) if row[0] != VersionId]
+        return {}
+
     def delete_objects(self, **kwargs):
         if "VersionId" not in kwargs["Delete"]["Objects"][0]:
             with self.lock:
@@ -143,6 +150,12 @@ class VersionedS3:
             self.calls.append(("delete", objects))
             explicit = "VersionId" in objects[0]
             self.after_delete |= not explicit
+            if explicit and self.mutation in ("cleanup-response-lost", "cleanup-single-denied"):
+                first = objects[0]
+                self.versions[first["Key"]] = [row for row in self.versions[first["Key"]]
+                                               if row[0] != first["VersionId"]]
+                self.calls.append(("deleted-before-timeout", first))
+                raise probe.RequestFailure("ReadTimeoutError")
             if not explicit and self.mutation == "http503":
                 self.mutation = None
                 raise S3Error("ServiceUnavailable")
@@ -541,6 +554,40 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertTrue(result["cleanup_had_errors"])
         self.assertEqual(result["verdict"], "FAIL")
         self.assertGreater(result["cleanup_error_entries"], 0)
+
+    def test_cleanup_timeout_reconciles_remaining_versions_and_keeps_failure(self):
+        result, fake, _ = self.run_probe(mode="on", mutation="cleanup-response-lost")
+        self.assertEqual(result["primary_verdict"], "PASS")
+        self.assertEqual(result["cleanup"], "PASS")
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertTrue(result["cleanup_had_errors"])
+        self.assertEqual(result["cleanup_bulk_error_code"], "ReadTimeoutError")
+        self.assertTrue(fake.deleted_bucket)
+        submitted, = [value for name, value in fake.calls if name == "deleted-before-timeout"]
+        removed = [value for name, value in fake.calls if name == "single-delete"]
+        self.assertTrue(removed)
+        self.assertNotIn(submitted, removed)
+        self.assertEqual(result["remaining_versions"], 0)
+
+    def test_cleanup_timeout_limits_fallback_to_submitted_version_ids(self):
+        fake = VersionedS3()
+        fake.status = "on"
+        first = fake.append("same", b"keep")
+        marker = fake.append("same", b"", marker=True)
+        other = fake.append("other", b"keep")
+        requests = probe.Requests("http://node.invalid", self.root / "events", 30, "cleanup", lambda _: fake)
+        probe.cleanup_timed_out_versions(requests, "owned", [{"Key": "same", "VersionId": marker}])
+        self.assertEqual(fake.versions, {"same": [(first, b"keep", False)], "other": [(other, b"keep", False)]})
+        self.assertEqual([value for name, value in fake.calls if name == "single-delete"],
+                         [{"Key": "same", "VersionId": marker}])
+
+    def test_cleanup_failed_single_delete_preserves_both_errors(self):
+        result, fake, _ = self.run_probe(mode="on", mutation="cleanup-single-denied")
+        self.assertEqual(result["cleanup"], "FAIL")
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertFalse(fake.deleted_bucket)
+        self.assertEqual(result["cleanup_error_code"], "AccessDenied")
+        self.assertEqual(result["cleanup_bulk_error_code"], "ReadTimeoutError")
 
     def test_unrecoverable_cleanup_keeps_bucket_and_fails(self):
         result, fake, _ = self.run_probe(mutation="cleanup-blocked")

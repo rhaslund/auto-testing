@@ -5711,6 +5711,32 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-306",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "A SHA256 multipart upload rejects a missing part checksum and a CRC32 checksum with HTTP 400 InvalidRequest naming x-amz-checksum-sha256.",
+            "A wrong SHA256 returns HTTP 400 BadDigest naming SHA256. ListParts stays empty after the rejections, and a valid retry returns HTTP 200 and echoes the verified checksum."
+          ],
+          "probes": {
+            "sourceCase": "S3C-306",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-306"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.s3c-401",
           "source_status": "procedure-ready",
           "priority": "P1",
@@ -6836,7 +6862,7 @@
             "s3-api"
           ],
           "assertions": [
-            "ListingEtagNotPlaintextMd5: ListObjectsV2, ListObjects and ListObjectVersions never report the MD5 of the plaintext as the ETag of an SSE-S3 or SSE-C object, with a plaintext object as the control.",
+            "ListingEtagByEncryptionScheme: ListObjectsV2, ListObjects and ListObjectVersions return the content MD5 of new single-part SSE-S3 and plaintext objects. SSE-C ETags are present and opaque.",
             "The helper scripts/sse_contract_cases.py reports every expectation that does not hold; exact SSE header sets, exact error codes and residue checks fail the case."
           ],
           "probes": {
@@ -7657,6 +7683,32 @@
             ],
             "case_ids": [
               "S3C-1407"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-1408",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
+            "DELETE returns HTTP 501 NotImplemented for notification, logging, requestPayment, and accelerate. Each refused operation preserves the stored configuration, and the fixture object bytes match after all configuration operations. Supported PUT clears notification and logging, resets payment to BucketOwner, and suspends acceleration. Ordinary object and bucket cleanup returns HTTP 204."
+          ],
+          "probes": {
+            "sourceCase": "S3C-1408",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-1408"
             ]
           }
         },
@@ -9743,6 +9795,34 @@
           }
         },
         {
+          "id": "source-procedure.storage.stor-141",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "admin-api"
+          ],
+          "assertions": [
+            "Run the same 48 MiB multipart workload with four concurrent file workers and a 20-second lock budget, first with v1 hard quota and then after clearing it on the same bucket.",
+            "Record CreateMultipartUpload, UploadPart, and CompleteMultipartUpload separately with attempted request counts, HTTP 503 and embedded S3 availability errors, and p95/p99 latency.",
+            "Each phase of the comparison completes at least one upload and fails on unexpected HTTP, S3, or transport errors."
+          ],
+          "probes": {
+            "sourceCase": "STOR-141",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-storage-test.sh",
+            "topology": "multi-4x4"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-storage-test.sh"
+            ],
+            "case_ids": [
+              "STOR-141"
+            ]
+          }
+        },
+        {
           "id": "source-procedure.kms.kms-101",
           "source_status": "procedure-ready",
           "priority": "P1",
@@ -11020,7 +11100,7 @@
             "admin-api"
           ],
           "assertions": [
-            "ContextAndEtagNotEchoed: PUT, GET and HEAD of an object written with an encryption context do not repeat the context, and no listing reports the plaintext MD5 as the ETag of an encrypted object.",
+            "ContextAndEtagNotEchoed: PUT, GET and HEAD keep the KMS encryption context private. Listings expose the content MD5 for new single-part SSE-S3 and plaintext objects, and opaque ETags for SSE-KMS and SSE-C.",
             "The helper scripts/sse_contract_cases.py reports every expectation that does not hold; exact SSE header sets, exact error codes and residue checks fail the case."
           ],
           "probes": {

@@ -19,10 +19,12 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -688,6 +690,47 @@ class RollingUpgradeRollbackTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.out_dir = Path(self.temp.name) / "artifacts"
+
+    def test_ssh_crash_requires_the_selected_systemd_unit_to_stop(self) -> None:
+        specs = rur._parse_node_specs("node-a,node-b", "http://127.0.0.1:9000,http://127.0.0.1:9001")
+        ctrl = rur.SshSystemdClusterController(specs, ACCESS_KEY, SECRET_KEY, service_name="fixture-only")
+        directory = Path(self.temp.name)
+        systemd = '''
+id() { echo 0; }
+pkill() { touch global-kill; return 0; }
+systemctl() {
+  [[ "${!#}" == fixture-only ]] || return 90
+  case "$1" in
+    show) cat pid ;;
+    kill)
+      [[ "$*" == "kill -s SIGKILL -- fixture-only" ]] || return 91
+      touch signal-attempt
+      [[ "$result" != rejected ]] || return 1
+      if [[ "$result" == restarted ]]; then echo 425 >pid; else echo 0 >pid; fi ;;
+    *) return 92 ;;
+  esac
+}
+'''
+        for outcome, pid, signal_attempted in (("stopped", 424, True), ("rejected", 424, True),
+                                                ("restarted", 424, True), ("already-down", 0, False)):
+            with self.subTest(outcome=outcome):
+                (directory / "pid").write_text(str(pid))
+                (directory / "signal-attempt").unlink(missing_ok=True)
+
+                def ssh(host: str, script: str, timeout: float) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(host, "node-b")
+                    return subprocess.run(["bash", "-s"], input=systemd + f"result={outcome}\n" + script,
+                                          cwd=directory, text=True, capture_output=True, timeout=timeout)
+
+                with patch.object(ctrl, "_ssh", side_effect=ssh):
+                    if outcome == "stopped":
+                        ctrl.sigkill_node(1)
+                    else:
+                        with self.assertRaises(rur.RollingUpgradeError) as caught:
+                            ctrl.sigkill_node(1)
+                        self.assertEqual(caught.exception.code, "CRASH_INJECTION_FAILED")
+                self.assertEqual((directory / "signal-attempt").exists(), signal_attempted)
+                self.assertFalse((directory / "global-kill").exists())
 
     def _run_sim(
         self,

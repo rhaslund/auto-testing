@@ -333,19 +333,53 @@ class PublicProbe:
         self.wait_usage(bucket, values)
         baseline = self.sample(bucket)
         require(baseline.get("metadata_available"), "Candidate lacks per-bucket value metadata", "UNSUPPORTED")
-        self.fixture.put(bucket, "range-0/nested/key-000000", 8291)
+        require(baseline["state"] == "certified" and baseline["certificate"] is not None,
+                "Could not establish the initial per-bucket certificate", "BLOCKED")
+        initial_cycle = self.observed[-1]["scanner_cycle"]
+        reference = baseline
+        reference_cycle = initial_cycle
+        sampled_cycles = set()
         carried_or_observed = []
-        for _ in range(self.options.freshness_samples):
+        deadline = time.monotonic() + self.options.convergence_timeout
+        writes = 0
+        while len(sampled_cycles) < self.options.freshness_samples and time.monotonic() < deadline:
+            # Keep the bucket changing while a budgeted walk is in flight. Repeated
+            # reads of one published cycle cannot exhaust the observation window.
+            self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
+                             endpoint_index=writes % len(self.options.endpoints))
+            writes += 1
             view = self.sample(bucket)
+            cycle = self.observed[-1]["scanner_cycle"]
+            if cycle is not None and cycle != initial_cycle:
+                sampled_cycles.add(cycle)
+            if view["state"] == "certified":
+                reference = view
+                reference_cycle = cycle
             if view["state"] == "carried":
-                require(view["certificate"] == baseline["certificate"], "Carried value replaced its original certificate")
+                certificate = view["certificate"]
+                if certificate != reference["certificate"]:
+                    # A cached Admin read can jump over the publication that certified this value.
+                    if (certificate is not None and certificate["epoch"] == self.observed[-1]["scanner_epoch"]
+                            and reference_cycle is not None and cycle is not None
+                            and reference_cycle < certificate["cycle"] < cycle
+                            and certificate["cycle"] not in sampled_cycles):
+                        raise ProbeError(f"Carried certificate cycle {certificate['cycle']} was not sampled "
+                                         f"between publications {reference_cycle} and {cycle}", "BLOCKED")
+                    raise ProbeError("Carried value replaced its original certificate", "FAIL")
+                require((view["count"], view["size"]) == (reference["count"], reference["size"]),
+                        "Carried counters changed without a new certificate")
                 carried_or_observed.append(view)
             if view["state"] == "observed":
                 require(view["certificate"] is None, "Observed value inherited a certificate")
                 carried_or_observed.append(view)
-            time.sleep(self.options.poll_interval)
+            time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
         require(carried_or_observed, "No carried or observed value was exposed during this public sampling window", "BLOCKED")
-        self.check(0, {"baseline": baseline, "carried_or_observed": carried_or_observed})
+        require(len(sampled_cycles) == self.options.freshness_samples,
+                f"Observed {len(sampled_cycles)} of {self.options.freshness_samples} distinct post-mutation publications", "BLOCKED")
+        values, oracle = self.fixture.oracle(bucket)
+        settled = self.wait_usage(bucket, values)
+        self.check(0, {"baseline": baseline, "writes": writes, "published_cycles": sorted(sampled_cycles),
+                       "carried_or_observed": carried_or_observed, "final_inventory": oracle, "convergence": settled})
 
     def recreation(self):
         bucket = self.fixture.create("recreated")
@@ -556,7 +590,8 @@ def main(argv=None):
     parser.add_argument("--native-timeout", type=float, default=900)
     parser.add_argument("--poll-interval", type=float, default=5)
     parser.add_argument("--objects", type=int, default=32)
-    parser.add_argument("--freshness-samples", type=int, default=6)
+    parser.add_argument("--freshness-samples", type=int, default=6,
+                        help="Diagnostic sample count. USAGE-09 counts distinct post-mutation publications.")
     parser.add_argument("--load-seconds", type=float, default=0, help="USAGE-17 requires at least 3600; disabled by default")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("-y", "--yes", action="store_true", help="accepted for the canonical runner; no node changes are performed")

@@ -268,6 +268,15 @@ def absent(session, bucket, key):
     raise RequestFailure("DeletedKeyStillReadable")
 
 
+def cleanup_timed_out_versions(session, bucket, pending):
+    # A lost response can follow a partial commit. Only retry still-listed
+    # versions from this cleanup batch, including exact delete-marker IDs.
+    submitted = {(obj["Key"], obj["VersionId"]) for obj in pending}
+    for obj in listed(session, bucket, versions=True):
+        if (obj["Key"], obj["VersionId"]) in submitted:
+            session.call("delete_object", Bucket=bucket, **obj)
+
+
 def cleanup_bucket(session, state, result, delete_session=None):
     receipt = read_state(state)
     require(receipt.get("created") is True and receipt.get("endpoint") == session.endpoint,
@@ -283,7 +292,16 @@ def cleanup_bucket(session, state, result, delete_session=None):
         for offset in range(0, len(objects), 1000):
             pending = objects[offset:offset + 1000]
             for attempt in range(3):
-                errors = delete_once(delete_session or session, bucket, pending)
+                try:
+                    errors = delete_once(delete_session or session, bucket, pending)
+                except RequestFailure as exc:
+                    if exc.code not in {"ReadTimeoutError", "RequestTimeout"}:
+                        raise
+                    receipt.update(cleanup_had_errors=True, cleanup_bulk_error_code=exc.code,
+                                   cleanup_error_code=exc.code)
+                    save(state, receipt)
+                    cleanup_timed_out_versions(session, bucket, pending)
+                    break
                 receipt["cleanup_error_entries"] += len(errors)
                 receipt["cleanup_had_errors"] |= bool(errors)
                 save(state, receipt)
@@ -306,8 +324,9 @@ def cleanup_bucket(session, state, result, delete_session=None):
         receipt["cleanup_in_progress"] = False
         save(state, receipt)
         result.update({key: receipt[key] for key in ("cleanup", "cleanup_had_errors", "cleanup_error_entries")})
-        if "cleanup_error_code" in receipt:
-            result["cleanup_error_code"] = receipt["cleanup_error_code"]
+        for field in ("cleanup_error_code", "cleanup_bulk_error_code"):
+            if field in receipt:
+                result[field] = receipt[field]
         result["remaining_versions"] = receipt.get("remaining_versions")
         result["remaining_objects"] = receipt.get("remaining_objects")
 

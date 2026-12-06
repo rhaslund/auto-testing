@@ -166,10 +166,11 @@ aws_code_of() { printf '%s' "$1" | grep -oE 'HTTP [0-9]{3}' | tail -1 | grep -oE
 signed_rest() {
   local method="$1" path="$2" body="${3:-}"
   # shellcheck disable=SC2016
-  python3 - "$method" "${API_ENDPOINT}${path}" "${body}" <<'PYEOF'
-import sys, datetime, hashlib, hmac, urllib.request, urllib.error
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
+    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" <<'PYEOF'
+import sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
 method, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
-ak, sk, region = __import__("os").environ["RUSTFS_ACCESS_KEY"], __import__("os").environ["RUSTFS_SECRET_KEY"], "us-east-1"
+ak, sk, region = os.environ["RUSTFS_ACCESS_KEY"], os.environ["RUSTFS_SECRET_KEY"], os.environ["RUSTFS_REGION"]
 service = "s3"
 def _b(x): return x if isinstance(x, bytes) else x.encode("utf-8")
 def csign(key, msg): return hmac.new(_b(key), _b(msg), hashlib.sha256).digest()
@@ -449,22 +450,72 @@ test_tbl105() {
   REST_OUT="$(signed_rest POST "${tbl_path}" '{"name":"cas","schema":{"type":"struct","fields":[{"id":1,"name":"id","required":true,"type":"long"}]}}')"
   [ "$(rest_code)" = "200" ] || { echo "table create failed: $(rest_body)"; return 1; }
   echo "tbl105: table created, parsing metadata"
-  local meta_loc token payload
-  meta_loc="$(printf '%s' "$(rest_body)" | jq -r '.["metadata-location"]')"
-  token="$(printf '%s' "$(rest_body)" | jq -r '.["version-token"] // .["config"]["version-token"] // empty')"
-  # first commit with the correct token succeeds
-  payload="$(jq -nc --arg ml "${meta_loc}" --arg tok "${token}" '{
-    identifier: {namespace: [], name: "cas"},
-    requirements: [{type: "assert-table-uuid"}],
-    updates: []
-  }')"
-  # commit with a WRONG version token must conflict (4xx + CommitFailedException/Conflict family)
-  local conflict='{"identifier":{"namespace":[],"name":"cas"},"requirements":[],"updates":[],"version-token":"bogus-token-000"}'
-  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "$conflict")"
-  case "$(rest_code)" in
-    4*) printf '%s' "$(rest_body)" | grep -qiE 'commit|conflict|token|version' || { echo "conflict body unclear: $(rest_body)"; return 1; } ;;
-    *) echo "commit with bogus token returned $(rest_code) (want 4xx): $(rest_body)"; return 1 ;;
-  esac
+  local initial_location committed_location base_payload payload writer winner conflict idx pid
+  local -a writers=(a b) payloads=() pids=()
+  initial_location="$(rest_body | jq -er '.["metadata-location"] | strings | select(length > 0)')" || return 1
+  base_payload="$(rest_body | jq -ce --arg ns "${ns2}" --arg loc "${initial_location}" '
+    (.metadata["table-uuid"] | strings | select(length > 0)) as $uuid |
+    (.["version-token"] // .config["version-token"]) as $token |
+    {identifier: {namespace: [$ns], name: "cas"}, requirements: [{type: "assert-table-uuid", uuid: $uuid}],
+     "expected-metadata-location": $loc}
+    + (if $token then {"expected-version-token": $token} else {} end)
+  ')" || return 1
+  for writer in "${writers[@]}"; do
+    payload="$(jq -ce --arg writer "${writer}" '
+      .updates = [{action: "set-properties", updates: {"rustfs-test-writer": $writer}}]
+    ' <<<"${base_payload}")" || return 1
+    payloads+=("${payload}")
+  done
+
+  # Both writers commit against the same initial table state.
+  for idx in "${!writers[@]}"; do
+    signed_rest POST "${tbl_path}/cas" "${payloads[idx]}" > "${TEST_TMP}/tbl105-${writers[idx]}.response" &
+    pids+=("$!")
+  done
+  local request_failed=0 successes=0
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || request_failed=1
+  done
+  [ "${request_failed}" -eq 0 ] || { echo "a commit request failed to run"; return 1; }
+
+  for writer in "${writers[@]}"; do
+    REST_OUT="$(cat "${TEST_TMP}/tbl105-${writer}.response")" || return 1
+    case "$(rest_code)" in
+      200)
+        committed_location="$(rest_body | jq -er --arg writer "${writer}" '
+          select(.metadata.properties["rustfs-test-writer"] == $writer)
+          | .["metadata-location"] | strings | select(length > 0)
+        ')" || { echo "writer ${writer} did not return its property and metadata location"; return 1; }
+        [ "${committed_location}" != "${initial_location}" ] || { echo "commit did not advance the metadata location"; return 1; }
+        winner="${writer}"
+        successes=$((successes + 1))
+        ;;
+      409)
+        rest_body | jq -e '.error.type == "CommitFailedException"' >/dev/null \
+          || { echo "writer ${writer} did not return CommitFailedException"; return 1; }
+        ;;
+      *)
+        echo "writer ${writer} returned unexpected HTTP $(rest_code): $(rest_body)"
+        return 1
+        ;;
+    esac
+  done
+  [ "${successes}" -eq 1 ] || { echo "expected one successful commit, observed ${successes}"; return 1; }
+  echo "tbl105: writer ${winner} committed and the other writer received CommitFailedException"
+
+  # Both files exist. Only the incorrect token should prevent restoring the previous metadata.
+  conflict="$(jq -nc --arg ns "${ns2}" --arg current "${committed_location}" --arg previous "${initial_location}" '{
+    identifier: {namespace: [$ns], name: "cas"}, "expected-version-token": "bogus-token-000",
+    "expected-metadata-location": $current, "new-metadata-location": $previous
+  }')" || return 1
+  REST_OUT="$(signed_rest POST "${tbl_path}/cas" "${conflict}")"
+  [ "$(rest_code)" = 409 ] && rest_body | jq -e '.error.type == "CommitFailedException"' >/dev/null \
+    || { echo "wrong token returned $(rest_code): $(rest_body)"; return 1; }
+  REST_OUT="$(signed_rest GET "${tbl_path}/cas")"
+  [ "$(rest_code)" = 200 ] && rest_body | jq -e --arg loc "${committed_location}" --arg writer "${winner}" '
+    .["metadata-location"] == $loc and .metadata.properties["rustfs-test-writer"] == $writer
+  ' >/dev/null \
+    || { echo "rejected commit changed the table or prevented it from being reloaded"; return 1; }
   REST_OUT="$(signed_rest DELETE "${tbl_path}/cas")"; REST_OUT="$(signed_rest DELETE "${ns_path}/${ns2}")"
   return 0
 }
@@ -479,7 +530,7 @@ test_tbl106() {
   # unauthenticated request must be rejected
   local code
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "${API_ENDPOINT}${REST_PATH}/v1/config")"
-  case "${code}" in 4*|5*) : ;; *) echo "unauthenticated config returned ${code} (want 4xx)"; return 1 ;; esac
+  case "${code}" in 401|403) : ;; *) echo "unauthenticated config returned ${code} (want 401 or 403)"; return 1 ;; esac
   return 0
 }
 

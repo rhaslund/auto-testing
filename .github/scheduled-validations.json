@@ -831,6 +831,26 @@
       "disposition": "Weekly speed-budget sweep + 6h soak + restart recovery and monthly 24h release soak gate",
       "failure_owner": "watchdog",
       "origin": "scanner-performance-gates"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-4x4-all-volumes-full-restart.yml",
+      "name": "RustFS 4x4 All Volumes Full Restart Gate",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rustfs-4x4-all-volumes-full-restart.yml",
+      "disposition": "Manual on-demand 4x4 live admission. Not a nightly shared-fleet suite. DST, Jepsen disk-full, fuzz, and bounded-volume-enospc do not satisfy it.",
+      "monitor_reason": "Operator-dispatched live-cluster admission on a dedicated on-demand 4x4. A missing run is not a pass, and no periodic suite is accepted as a substitute.",
+      "origin": "4x4-all-volumes-full-and-restart-while-full"
     }
   ]
 }

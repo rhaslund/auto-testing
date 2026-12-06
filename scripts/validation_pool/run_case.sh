@@ -6,16 +6,37 @@ RUSTFS_POOL_SCRIPT_SOURCE_ONLY=1 source "${ROOT}/rustfs_pool_expand.sh"
 export RUSTFS_POOL_VALIDATION_MODE=1
 RUSTFS_OBS_LOGGER_LEVEL=info
 
-[ "${#NODES[@]}" -ge 2 ] || die "pool validation needs two auto-testing nodes"
-NODES=("${NODES[0]}" "${NODES[1]}")
-NODE_ENDPOINTS=(http://rustfs-node1:9000 http://rustfs-node2:9000)
-LEGACY_ENDPOINT="${NODE_ENDPOINTS[0]}"
-ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
-WARP_ENDPOINT="${NODE_ENDPOINTS[0]}"
-ASSUME_YES=1
-resolve_endpoints
-
-POOL1_VOLUMES="http://rustfs-node2:9000/data/rustfs{1...4}/mnmd"
+configure_pool_layout() {
+  local case_id="$1"
+  [ "${#NODES[@]}" -ge 2 ] || die "pool validation needs two auto-testing nodes"
+  POOL1_VOLUMES="http://rustfs-node2:9000/data/rustfs{1...4}/mnmd"
+  INITIAL_POOL_NODES=("${NODES[0]}")
+  JOINING_POOL_NODES=()
+  if [[ "${case_id}" == pool.hot-reload-* && "${#NODES[@]}" -ge 4 ]]; then
+    NODES=("${NODES[@]:0:4}")
+    INITIAL_POOL_NODES=("${NODES[@]:0:2}")
+    JOINING_POOL_NODES=("${NODES[@]:2:2}")
+    VOLUMES_1="http://rustfs-node{1...2}:9000/data/rustfs{1...4}/mnmd"
+    POOL1_VOLUMES="http://rustfs-node{3...4}:9000/data/rustfs{1...4}/mnmd"
+    VOLUMES_2="${VOLUMES_1} ${POOL1_VOLUMES}"
+  else
+    NODES=("${NODES[@]:0:2}")
+    if [[ "${case_id}" == pool.hot-reload-* ]]; then
+      INITIAL_POOL_NODES=("${NODES[@]}")
+      VOLUMES_1="http://rustfs-node{1...2}:9000/data/rustfs{1...2}/mnmd"
+      POOL1_VOLUMES="http://rustfs-node{1...2}:9000/data/rustfs{3...4}/mnmd"
+      VOLUMES_2="${VOLUMES_1} ${POOL1_VOLUMES}"
+      HOT_RELOAD=1
+    fi
+  fi
+  NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:0:${#NODES[@]}}")
+  [ "${#NODE_ENDPOINTS[@]}" -eq "${#NODES[@]}" ] || die "missing pool node endpoints"
+  LEGACY_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  WARP_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  ASSUME_YES=1
+  resolve_endpoints
+}
 MARKER=/etc/rustfs-pool-validation-id
 
 check_marker() {
@@ -56,9 +77,45 @@ for i in 1 2 3 4; do
 done
 REMOTE
   done
-  write_rustfs_config "${NODES[0]}" "${VOLUMES_1}"
-  start_and_wait_nodes "${NODES[0]}"
+  start_initial_pool
+}
+
+start_initial_pool() {
+  local node
+  for node in "${INITIAL_POOL_NODES[@]}"; do
+    write_rustfs_config "${node}" "${VOLUMES_1}"
+    ensure_volume_dirs "${node}" "${VOLUMES_1}"
+  done
+  start_and_wait_nodes "${INITIAL_POOL_NODES[@]}"
   wait_node_ready 0
+}
+
+prepare_expanded_pool() {
+  local node
+  for node in "${NODES[@]}"; do
+    write_rustfs_config "${node}" "${VOLUMES_2}"
+    ensure_volume_dirs "${node}" "${VOLUMES_2}"
+  done
+  for node in "${JOINING_POOL_NODES[@]}"; do
+    # A joining process serves its drives before the coordinated cutover makes it ready.
+    printf 'sudo -n systemctl start --no-block %q' "${RUSTFS_SERVICE}" | run_remote "${node}"
+  done
+}
+
+expand_fixture_pools() {
+  if [ -z "${JOINING_POOL_NODES[0]:-}" ]; then
+    step5_expand_pool2
+    return
+  fi
+  # Decommission and negative guards begin with two online pools and a verified object inventory.
+  local node
+  for node in "${INITIAL_POOL_NODES[@]}"; do service_action stop "${node}"; done
+  for node in "${NODES[@]}"; do
+    write_rustfs_config "${node}" "${VOLUMES_2}"
+    ensure_volume_dirs "${node}" "${VOLUMES_2}"
+  done
+  start_and_wait_nodes "${NODES[@]}"
+  verify_pools 2
 }
 
 retire_pool_config() {
@@ -103,6 +160,24 @@ collect_decommission_logs() {
   "
 }
 
+expand_with_integrity_probe() (
+  local key ignored code
+  # This hook runs in a fresh process. Its integrity probe must exist before the topology changes.
+  PROBE_BUCKET="pool-probe-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+  PROBE_MANIFEST_FILE="$(mktemp "${TMPDIR:-/tmp}/rustfs-pool-validation-probes.XXXXXX")"
+  trap 'rm -f -- "${PROBE_MANIFEST_FILE}"; cleanup_runtime' EXIT
+  seed_pool_probe_objects
+  expand_fixture_pools
+  while IFS=$'\t' read -r key ignored; do
+    admin_api DELETE "/${PROBE_BUCKET}/${key}" "" >/dev/null
+    code="$(admin_api_code)"
+    [ "${code}" = 204 ] || die "probe object cleanup returned HTTP ${code}"
+  done < "${PROBE_MANIFEST_FILE}"
+  admin_api DELETE "/${PROBE_BUCKET}" "" >/dev/null
+  code="$(admin_api_code)"
+  [ "${code}" = 204 ] || die "probe bucket cleanup returned HTTP ${code}"
+)
+
 pool_hook() {
   local action="${1:-}" layout="" phase="" since="" node output0_file output1_file journal_since
   shift || true
@@ -119,8 +194,9 @@ pool_hook() {
     reset) reset_initial ;;
     topology)
       case "${layout}" in
+        prepare-expand) prepare_expanded_pool ;;
         initial) reset_initial ;;
-        expanded) step5_expand_pool2 ;;
+        expanded) expand_with_integrity_probe ;;
         retired) retire_pool_config ;;
         *) die "unknown pool layout: ${layout}" ;;
       esac ;;
@@ -168,7 +244,12 @@ setup_environment() {
   step0_reset
   step1_download
   step2_install
-  step3_start_first_pool
+  if [ "${#INITIAL_POOL_NODES[@]}" -eq 1 ]; then
+    step3_start_first_pool
+  else
+    start_initial_pool
+    verify_pools 1
+  fi
   mark_nodes
 }
 
@@ -185,6 +266,7 @@ run_validation() {
       *) die "unknown pool validation option: $1" ;;
     esac
   done
+  configure_pool_layout "${case_id}"
   local profile=lifecycle-a
   case "${case_id}" in
     pool.hot-reload-expand|pool.hot-reload-decommission|pool.hot-reload-negative-guards) profile=multi-pool-cluster ;;
@@ -216,12 +298,13 @@ run_validation() {
     (step0_reset) > "${evidence}/cleanup.log" 2>&1 || true
     return 1
   fi
-  local binary_sha
+  local binary_sha endpoint node_args=()
+  for endpoint in "${NODE_ENDPOINTS[@]}"; do node_args+=(--node-endpoint "${endpoint}"); done
   binary_sha="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" sha256sum /usr/bin/rustfs | awk '{print $1}')"
   [[ "${binary_sha}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
   python3 -B "${ROOT}/scripts/validation_pool/pool_behavior.py" \
     --case "${case_id}" --endpoint "${NODE_ENDPOINTS[0]}" \
-    --node-endpoint "${NODE_ENDPOINTS[0]}" --node-endpoint "${NODE_ENDPOINTS[1]}" \
+    "${node_args[@]}" \
     --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" \
     --run-id "${POOL_VALIDATION_RUN_ID}" --evidence-dir "${harness}" \
     --rc-bin "$(command -v rc)" --cleanup-on-failure \
@@ -261,6 +344,6 @@ run_validation() {
 }
 
 case "${1:-}" in
-  hook) shift; pool_hook "$@" ;;
+  hook) configure_pool_layout "${POOL_VALIDATION_RUN_ID:-}"; shift; pool_hook "$@" ;;
   *) run_validation "$@" ;;
 esac

@@ -687,24 +687,30 @@ admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/deta
 # behavior is still covered by IAM-103 and the policy lifecycle by IAM-106/107.
 
 case_iam_102_user_disable() {
-  local user="sec102u" secret="sec102secret" out
+  local user="sec102u" secret="sec102secret" out bucket
+  bucket="sec102-location-$(openssl rand -hex 8)"
+  new_bucket "${bucket}" || return 1
   out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
   admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "enabled user works"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "enabled user works"
   out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled")"; assert_admin_ok 200 "disable"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
   out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled")"; assert_admin_ok 200 "enable"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "re-enabled user works"
-  admin_user_remove "${user}" >/dev/null
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "re-enabled user works"
+  admin_user_remove "${user}" >/dev/null; assert_admin_ok 200 "cleanup user"
+  aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
 case_iam_103_delete_invalidates() {
-  local user="sec103u" secret="sec103secret" out
+  local user="sec103u" secret="sec103secret" out bucket
+  bucket="sec103-location-$(openssl rand -hex 8)"
+  new_bucket "${bucket}" || return 1
   out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
   admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_ok "user works before delete"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "user works before delete"
   out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
-  aws_run_as "${user}" "${secret}" -- s3 ls; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
+  aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
 case_iam_105_readonly_boundary() {

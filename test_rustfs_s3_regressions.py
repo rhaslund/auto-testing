@@ -263,6 +263,42 @@ if "test_s3c${CASE}"; then exit 0; else exit 1; fi
 
 
 class HistoricalS3RegressionTest(unittest.TestCase):
+    def test_snowball_quota_waits_only_for_retryable_uploads(self):
+        harness = r'''
+source "$1"
+new_bucket() { :; }
+rm_bucket() { :; }
+rc_run() { RC_CODE=0; }
+snw_build_basic_tar() { :; }
+sleep() { :; }
+attempts=0
+aws_run() {
+  AWS_CODE=254
+  case "$*" in
+    *"--key a.tar"*)
+      attempts=$((attempts + 1))
+      AWS_OUT="An error occurred ($FIRST_CODE) when calling the PutObject operation: retry hint (SlowDown)"
+      if [ "$SCENARIO" = recovery ] && [ "$attempts" -eq 2 ]; then AWS_CODE=0; fi ;;
+    *"--key b.tar"*) AWS_OUT="InvalidRequest: quota exceeded" ;;
+    *"--key big.txt"*) AWS_OUT="404" ;;
+    *) return 1 ;;
+  esac
+}
+if test_snw110; then result=0; else result=1; fi
+printf 'attempts=%s\n' "$attempts"
+exit "$result"
+'''
+        for code, scenario, expected_exit, attempts in (
+            ("SlowDown", "recovery", 0, 2), ("ServiceUnavailable", "recovery", 0, 2),
+            ("SlowDown", "persistent", 1, 60), ("InvalidArgument", "persistent", 1, 1),
+        ):
+            with self.subTest(code=code, scenario=scenario):
+                run = subprocess.run(["bash", "-c", harness, "_", str(SCRIPT)],
+                                     env={**os.environ, "FIRST_CODE": code, "SCENARIO": scenario},
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, expected_exit, run.stdout + run.stderr)
+                self.assertEqual(run.stdout.splitlines()[-1], f"attempts={attempts}")
+
     def run_case(self, case, scenario):
         with tempfile.TemporaryDirectory() as directory:
             call_log = Path(directory, "calls")
@@ -359,6 +395,47 @@ class HistoricalS3RegressionTest(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 calls = self.assert_case(212, scenario, False)
                 self.assertEqual(calls.splitlines()[-1], "s3api delete-bucket --bucket s3c212-b")
+
+    def test_restore_setup_failure_only_cleans_owned_resources(self):
+        shell = r'''
+source "$RUNNER"
+make_test_file() { :; }
+aws_run() {
+  echo "$*" >> "$CALL_LOG"
+  AWS_CODE=0
+  AWS_OUT='{}'
+  case "$2" in
+    list-buckets)
+      AWS_OUT='{"Buckets":[]}'
+      if [ "$SCENARIO" = foreign ]; then AWS_OUT='{"Buckets":[{"Name":"s3c1206-warm"}]}'; fi
+      ;;
+    create-bucket)
+      if [ "$SCENARIO" = create-failed ] && [ "$4" = s3c1206-warm ]; then AWS_CODE=1; fi
+      ;;
+    restore-object) AWS_CODE=1; AWS_OUT=InvalidObjectState ;;
+  esac
+}
+rc_run() { echo "$1 $2 $3" >> "$CALL_LOG"; RC_CODE=1; RC_OUT=Conflict; }
+test_s3c1206
+'''
+        for scenario, removed in (
+            ("add-conflict", {"s3c1206-b1", "s3c1206-warm"}),
+            ("create-failed", {"s3c1206-b1"}),
+            ("foreign", set()),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, "calls")
+                result = subprocess.run(
+                    ["bash", "-c", shell],
+                    env={**os.environ, "RUNNER": str(SCRIPT), "CALL_LOG": str(log), "SCENARIO": scenario, "TMPDIR": directory},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                calls = log.read_text().splitlines()
+                self.assertEqual({s.split()[-1] for s in calls if s.startswith("s3api delete-bucket --")}, removed)
+                self.assertNotIn("ilm tier remove", calls)
+                if scenario == "foreign":
+                    self.assertEqual(calls, ["s3api list-buckets"])
 
     def test_version_only_bucket_and_cleanup(self):
         for scenario in ("accepts-history", "accepts-marker", "wrong-error",

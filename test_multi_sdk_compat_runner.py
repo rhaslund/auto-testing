@@ -14,13 +14,16 @@ import json
 import os
 from pathlib import Path
 import py_compile
+import runpy
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -501,6 +504,7 @@ class LocalS3CompatMockServer:
                     resp_h = {"ETag": etag}
                     if crc32_val:
                         resp_h["x-amz-checksum-crc32"] = crc32_val
+                        resp_h["x-amz-checksum-type"] = "FULL_OBJECT"
                     if sse_hdr:
                         resp_h["x-amz-server-side-encryption"] = sse_hdr
                     if sse_hdr == "aws:kms" and resolved_kid:
@@ -524,6 +528,7 @@ class LocalS3CompatMockServer:
                         and obj.crc32_b64
                     ):
                         resp_h["x-amz-checksum-crc32"] = obj.crc32_b64
+                        resp_h["x-amz-checksum-type"] = "FULL_OBJECT"
                     if obj.sse:
                         resp_h["x-amz-server-side-encryption"] = obj.sse
                     if obj.sse == "aws:kms" and obj.kms_key_id:
@@ -568,6 +573,35 @@ class LocalS3CompatMockServer:
 
 
 class TemplateGenerationTests(unittest.TestCase):
+    def test_rclone_immutable_requires_a_directory_conflict_and_unchanged_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = msr.generate_rclone_project(root / "client")
+            probe = runpy.run_path(str(project["driver_py"]))["check_immutable_copy"]
+            for name, exit_code, error, retained, expected in [
+                ("conflict", 6, b"immutable file modified", b"v1", "PASS"),
+                ("silent-success", 0, b"", b"v1", "FAIL"),
+                ("network-error", 1, b"connection refused", b"v1", "FAIL"),
+                ("changed-object", 6, b"immutable file modified", b"v2-mutated", "FAIL"),
+            ]:
+                with self.subTest(name=name):
+                    copies = []
+
+                    def rc(*args, check=True):
+                        if args[0] == "cat":
+                            self.assertEqual(args[1], "bucket/prefix/immutable.bin")
+                            data = retained if len(copies) == 2 else b"v1"
+                            return subprocess.CompletedProcess(args, 0, stdout=data)
+                        self.assertEqual(args[:-2], ("copy", "--immutable", "--checksum", "--retries", "1"))
+                        self.assertEqual(args[-1], "bucket/prefix")
+                        copies.append((Path(args[-2]) / "immutable.bin").read_bytes())
+                        if check:
+                            return subprocess.CompletedProcess(args, 0)
+                        return subprocess.CompletedProcess(args, exit_code, stderr=error)
+
+                    self.assertEqual(probe(rc, root / name, "bucket/prefix")[0], expected)
+                    self.assertEqual(copies, [b"v1", b"v2-mutated"])
+
     def test_all_five_ecosystem_templates_materialize_and_validate_syntax(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -662,10 +696,132 @@ class TemplateGenerationTests(unittest.TestCase):
             cp.read(rclone_conf, encoding="utf-8")
             self.assertEqual(cp["rustfs"]["endpoint"], "https://127.0.0.1:9443")
             self.assertEqual(cp["rustfs"]["force_path_style"], "true")
+            self.assertNotIn("upload_cutoff", cp["rustfs"])
+            self.assertNotIn("chunk_size", cp["rustfs"])
+            self.assertNotIn("disable_checksum", cp["rustfs"])
             py_compile.compile(str(generated["rclone"]["driver_py"]), doraise=True)
 
 
 class WireProtocolAndReleaseGateTests(unittest.TestCase):
+    def test_release_gate_requires_the_requested_sdk_and_all_ten_case_results(self) -> None:
+        sdk = "rust-aws-sdk"
+        complete = [{"case_id": cid, "status": "PASS", "duration_ms": 1} for cid, _ in msr.CONTRACT_CASES]
+        skipped_kms = [*complete[:-1], {**complete[-1], "status": "SKIPPED_KMS_DISABLED"}]
+        skipped_sse_s3 = [*complete[:-2], {**complete[-2], "status": "SKIPPED_KMS_DISABLED"}, complete[-1]]
+        unknown_case = [*complete[:-1], {**complete[-1], "case_id": "SDK-11"}]
+        examples = [
+            ("complete reordered", sdk, complete[::-1], True, 0, True),
+            ("KMS disabled", sdk, skipped_kms, False, 0, True),
+            ("truncated", sdk, complete[:1], True, 0, False),
+            ("duplicate replaces missing case", sdk, [*complete[:-1], complete[0]], True, 0, False),
+            ("unknown case", sdk, unknown_case, True, 0, False),
+            ("wrong SDK", "rclone", complete, True, 0, False),
+            ("malformed row", sdk, [*complete, None], True, 0, False),
+            ("missing duration", sdk, [{"case_id": "SDK-01", "status": "PASS"}, *complete[1:]], True, 0, False),
+            ("KMS enabled but skipped", sdk, skipped_kms, True, 0, False),
+            ("SSE-S3 skipped", sdk, skipped_sse_s3, False, 0, False),
+            ("nonzero process exit", sdk, complete, True, 1, False),
+        ]
+        for bad_duration in ("invalid", -1, float("nan"), True):
+            rows = [{**complete[0], "duration_ms": bad_duration}, *complete[1:]]
+            examples.append((f"invalid duration {bad_duration!r}", sdk, rows, True, 0, False))
+        with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            for label, reported_sdk, rows, kms, rc, expected in examples:
+                result = subprocess.CompletedProcess([], rc, json.dumps({"sdk": reported_sdk, "cases": rows}), "")
+                with self.subTest(label=label), patch.object(msr, "_run_native_command", return_value=result):
+                    summary = msr.run_multi_sdk_matrix(
+                        ecosystems=[sdk],
+                        endpoint=srv.endpoint,
+                        access_key=srv.access_key,
+                        secret_key=srv.secret_key,
+                        enable_kms=kms,
+                        release_gate=True,
+                        work_dir=Path(tmp) / "work",
+                        output_dir=Path(tmp) / "out",
+                        which_fn=lambda _: sys.executable,
+                    )
+                    self.assertEqual(summary["overall_passed"], expected)
+                    self.assertEqual(summary["ecosystems"][0]["status"], "PASS" if expected else "FAIL")
+
+    def test_timeout_records_failure_continues_matrix_and_removes_only_private_config(self) -> None:
+        with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            out = Path(tmp) / "out"
+            originals = [work / sdk / "rclone.conf" for sdk in ("rclone", "python-wire")]
+            for path in originals:
+                path.parent.mkdir(parents=True)
+                path.write_text("existing config", encoding="utf-8")
+            configs = []
+
+            def timeout(cmd, **kwargs):
+                self.assertEqual(Path(cmd[-1]).name, "rclone_probe.py")
+                config = Path(kwargs["env"]["RCLONE_CONFIG"])
+                self.assertTrue(config.is_absolute())
+                self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                configs.append(config)
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+            with patch.object(msr, "_run_native_command", side_effect=timeout):
+                summary = msr.run_multi_sdk_matrix(
+                    ecosystems=["rclone", "python-wire"],
+                    endpoint=srv.endpoint,
+                    access_key=srv.access_key,
+                    secret_key=srv.secret_key,
+                    release_gate=True,
+                    work_dir=work,
+                    output_dir=out,
+                    which_fn=lambda _: sys.executable,
+                    mp_part1_bytes=512 * msr.KIB,
+                )
+
+            self.assertEqual(summary["exit_code"], msr.EXIT_FAIL)
+            self.assertEqual(json.loads((out / "multi-sdk-verdict.json").read_text()), summary)
+            failed, following = summary["ecosystems"]
+            self.assertEqual(failed["status"], "FAIL")
+            self.assertIn("timed out", failed["detail"])
+            self.assertEqual([case["status"] for case in failed["cases"]], ["FAIL"] * 10)
+            self.assertEqual(following["status"], "PASS")
+            self.assertEqual(len(configs), 1)
+            self.assertFalse(configs[0].exists())
+            for path in originals:
+                self.assertEqual(path.read_text(encoding="utf-8"), "existing config")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_rclone_timeout_stops_the_client_launched_by_the_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            root = Path(tmp)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            client = root / "rclone"
+            client.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, socket\n"
+                "from urllib.parse import urlsplit\n"
+                "url = urlsplit(os.environ['RUSTFS_ENDPOINT'])\n"
+                "with socket.create_connection((url.hostname, url.port), timeout=10) as conn:\n"
+                "    conn.sendall(b'R')\n"
+                "    conn.recv(1)\n",
+                encoding="utf-8",
+            )
+            client.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ.get("PATH", os.defpath)}):
+                report = msr.execute_ecosystem(
+                    "rclone",
+                    root / "work",
+                    endpoint=f"http://127.0.0.1:{listener.getsockname()[1]}",
+                    access_key="test-access",
+                    secret_key="test-secret",
+                    timeout_sec=3,
+                )
+            self.assertEqual(report.status, "FAIL")
+            self.assertIn("timed out", report.detail)
+            # The child holds this connection until the runner stops it or the test closes its end.
+            with listener.accept()[0] as peer:
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"R")
+                self.assertEqual(peer.recv(1), b"", "rclone still running after its driver timed out")
+
     def test_pure_python_wire_verifier_all_10_cases_with_kms_enabled(self) -> None:
         with LocalS3CompatMockServer() as srv, tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp) / "work"

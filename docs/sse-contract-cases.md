@@ -29,7 +29,7 @@ The server of this suite has `RUSTFS_SSE_S3_MASTER_KEY` and no KMS. `ENC-204` de
 | `ENC-207` | SseCMultipartExact | An SSE-C multipart upload answers CreateMultipartUpload and CompleteMultipartUpload with exactly the customer headers, reads back byte-identical with the key, and is refused without it. |
 | `ENC-208` | SseCPartKeyMismatch | UploadPart without the key, with another key, or with a key on a plaintext upload is refused with 400 InvalidRequest, and the SSE-C upload still completes afterwards. |
 | `ENC-209` | SseReadHeaderMismatch | Six GET requests whose SSE headers do not match how the object was stored are refused with the exact error code and return no object bytes. |
-| `ENC-210` | ListingEtagNotPlaintextMd5 | ListObjectsV2, ListObjects and ListObjectVersions never report the MD5 of the plaintext as the ETag of an SSE-S3 or SSE-C object, with a plaintext object as the control. |
+| `ENC-210` | ListingEtagByEncryptionScheme | ListObjectsV2, ListObjects and ListObjectVersions return the content MD5 of new single-part SSE-S3 and plaintext objects. SSE-C ETags are present and opaque. |
 
 ## Cases in `rustfs-kms-test.sh`
 
@@ -45,7 +45,7 @@ The server of this suite runs KMS with the default key `kms-default` on the Loca
 | `KMS-606` | MultipartSseKmsExact | A three-part SSE-KMS upload answers create, complete, GET and HEAD with exactly the SSE-KMS headers of its key, the full length and a three-part ETag. |
 | `KMS-607` | SsePutHeaderNegatives | Ten malformed SSE header combinations are refused with 400 InvalidArgument and a missing KMS key with 400 KMS.NotFoundException; a HEAD of each key answers 404. |
 | `KMS-608` | SseReadHeaderMismatch | Seven GET requests whose SSE headers do not match how the object was stored, an SSE-KMS object included, are refused with the exact error code and return no object bytes. |
-| `KMS-609` | ContextAndEtagNotEchoed | PUT, GET and HEAD of an object written with an encryption context do not repeat the context, and no listing reports the plaintext MD5 as the ETag of an encrypted object. |
+| `KMS-609` | ContextAndEtagNotEchoed | PUT, GET and HEAD keep the KMS encryption context private. Listings expose the content MD5 for new single-part SSE-S3 and plaintext objects, and opaque ETags for SSE-KMS and SSE-C. |
 
 ## Running one case
 

@@ -2492,9 +2492,8 @@ class PoolHarness:
         self.assert_inventory(case_id, self.client, bucket, inventory, "operation-guards-final")
 
     def case_hot_reload_expand(self, case_id: str) -> None:
-        bucket = self.bucket_name(case_id)
-        self.create_bucket(case_id, bucket)
-        inventory = self.seed_fixture(case_id, bucket, count=16, size=self.args.fixture_bytes)
+        bucket = self.create_bucket(case_id)
+        inventory = self.put_inventory(case_id, bucket, count=16)
 
         before_status = self.admin_json(case_id, "maintenance-status-before", "pools/maintenance/status")
         pid_before = int(before_status["processPid"])
@@ -2509,7 +2508,8 @@ class PoolHarness:
         if not entered.get("active") or not entered.get("configLocked"):
             raise AssertionError(f"expand maintenance mode failed to lock configuration: {entered!r}")
 
-        # Verify S3 reads and writes remain healthy while maintenance lock is active.
+        self.hook(case_id, "prepare-expanded-pool", self.args.topology_hook, ("--layout", "prepare-expand"))
+        inventory += self.put_inventory(case_id, bucket, count=4, prefix="maintenance")
         self.assert_inventory(case_id, self.client, bucket, inventory, "during-expand-maintenance")
 
         _, check_report = self.admin_post_json(
@@ -2521,14 +2521,11 @@ class PoolHarness:
         if not check_report.get("valid") or not check_report.get("canExitMaintenance"):
             raise AssertionError(f"expand config check did not pass: {check_report!r}")
 
-        _, preflight_report = self.admin_post_json(
-            case_id,
-            "preflight-expand",
-            "pools/preflight",
-            {"mode": "expand"},
-        )
-        if not preflight_report.get("ready") or not preflight_report.get("readyForHotReload"):
-            raise AssertionError(f"expand preflight did not pass: {preflight_report!r}")
+        def expanded_pool_ready() -> tuple[bool, Any]:
+            _, report = self.admin_post_json(case_id, "preflight-expand", "pools/preflight", {"mode": "expand"})
+            return bool(report.get("ready") and report.get("readyForHotReload")), report
+
+        self.wait_until(case_id, "expanded pool ready for hot reload", expanded_pool_ready)
 
         _, reload_outcome = self.admin_post_json(
             case_id,
@@ -2549,6 +2546,8 @@ class PoolHarness:
         if int(reload_outcome["newPoolCount"]) <= int(reload_outcome["previousPoolCount"]):
             raise AssertionError(f"expand hot-reload did not increase pool count: {reload_outcome!r}")
 
+        self.current_layout = "expanded"
+        self.pool_snapshot(case_id, "after-hot-reload", 2)
         self.assert_inventory(case_id, self.client, bucket, inventory, "after-expand-hot-reload")
 
     def case_hot_reload_decommission(self, case_id: str) -> None:
@@ -2556,7 +2555,8 @@ class PoolHarness:
         self.start_decommission(case_id)
         self.wait_decommission(case_id, 0, "complete", label="before-hot-reload-decommission")
 
-        before_status = self.admin_json(case_id, "maintenance-status-before-decom", "pools/maintenance/status")
+        endpoint = self.retained_pool_endpoints()[0]
+        before_status = self.admin_json(case_id, "maintenance-status-before-decom", "pools/maintenance/status", endpoint=endpoint)
         pid_before = int(before_status["processPid"])
         gen_before = int(before_status["topologyGeneration"])
         active_volumes = list(before_status.get("activeVolumes", []))
@@ -2569,6 +2569,7 @@ class PoolHarness:
             "maintenance-enter-decom",
             "pools/maintenance/enter",
             {"mode": "decommission", "reason": "validation hot-reload decommission"},
+            endpoint=endpoint,
         )
         if not entered.get("active") or not entered.get("configLocked"):
             raise AssertionError(f"decommission maintenance mode failed to lock configuration: {entered!r}")
@@ -2578,6 +2579,7 @@ class PoolHarness:
             "config-check-decom",
             "pools/config/check",
             {"mode": "decommission", "volumes": surviving_volumes},
+            endpoint=endpoint,
         )
         if not check_report.get("valid") or not check_report.get("canExitMaintenance"):
             raise AssertionError(f"decommission config check did not pass: {check_report!r}")
@@ -2587,6 +2589,7 @@ class PoolHarness:
             "preflight-decom",
             "pools/preflight",
             {"mode": "decommission", "volumes": surviving_volumes},
+            endpoint=endpoint,
         )
         if not preflight_report.get("ready") or not preflight_report.get("readyForHotReload"):
             raise AssertionError(f"decommission preflight did not pass: {preflight_report!r}")
@@ -2596,6 +2599,7 @@ class PoolHarness:
             "maintenance-exit-decom",
             "pools/maintenance/exit",
             {"apply": True, "mode": "decommission", "volumes": surviving_volumes},
+            endpoint=endpoint,
         )
         if not reload_outcome.get("reloaded") or not reload_outcome.get("zeroDowntime"):
             raise AssertionError(f"decommission hot-reload did not report zero-downtime reload: {reload_outcome!r}")
@@ -2610,7 +2614,18 @@ class PoolHarness:
         if int(reload_outcome["newPoolCount"]) != len(surviving_volumes):
             raise AssertionError(f"decommission hot-reload reported unexpected pool count: {reload_outcome!r}")
 
-        self.assert_inventory(case_id, self.client, bucket, inventory, "after-decom-hot-reload")
+        status = self.admin_json(case_id, "maintenance-status-after-decom", "pools/maintenance/status", endpoint=endpoint)
+        if (
+            status.get("active") is not False
+            or status.get("processPid") != pid_before
+            or status.get("topologyGeneration") != reload_outcome["newGeneration"]
+            or status.get("activeVolumes") != surviving_volumes
+        ):
+            raise AssertionError(f"surviving peer did not publish the reloaded topology: {status!r}")
+        self.current_layout = "retired"
+        self.select_control_endpoint("retired")
+        self.pool_snapshot(case_id, "after-decommission-hot-reload", len(surviving_volumes))
+        self.assert_inventory(case_id, self.retained_pool_client(), bucket, inventory, "after-decom-hot-reload")
 
     def case_hot_reload_negative_guards(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(case_id)
@@ -2627,50 +2642,50 @@ class PoolHarness:
         if not entered.get("active"):
             raise AssertionError(f"failed to enter maintenance mode for guard test: {entered!r}")
 
-        # 1. Invalid syntax must fail config check.
-        _, bad_syntax = self.admin_post_json(
-            case_id,
-            "config-check-bad-syntax",
-            "pools/config/check",
-            {"mode": "expand", "volumesSpec": '"unterminated-quote'},
+        if len(active_volumes) < 2:
+            raise AssertionError(f"guard validation requires two active pools: {active_volumes!r}")
+        duplicate = {"mode": "expand", "volumes": [*active_volumes, active_volumes[-1]]}
+        # Retaining the coordinator's pool lets the removal reach the decommission guard.
+        candidates = [
+            ("bad-syntax", {"mode": "expand", "volumesSpec": '"unterminated-quote'}, ("unclosed quote", "unterminated")),
+            ("duplicate-endpoint", duplicate, ("duplicate", "not unique")),
+            ("undrained-remove", {"mode": "decommission", "volumes": active_volumes[:-1]}, ("not been decommissioned", "not completed decommission")),
+        ]
+        for label, candidate, reasons in candidates:
+            for name, route, flags in [
+                ("config-check", "pools/config/check", ("valid", "canExitMaintenance")),
+                ("preflight", "pools/preflight", ("ready", "readyForHotReload")),
+            ]:
+                _, report = self.admin_post_json(case_id, f"{name}-{label}", route, candidate)
+                errors = report.get("errors", [])
+                if any(report.get(flag) is not False for flag in flags) or not any(
+                    reason in str(error).lower() for reason in reasons for error in errors
+                ):
+                    raise AssertionError(f"{name} did not reject {label} for the expected reason: {report!r}")
+
+        _, blocked = self.admin_post_json(
+            case_id, "rebalance-blocked-by-maintenance", "rebalance/start", {}, expected_status=(400, 409, 412),
         )
-        if bad_syntax.get("valid") or bad_syntax.get("canExitMaintenance"):
-            raise AssertionError(f"malformed volumesSpec unexpectedly passed config check: {bad_syntax!r}")
-
-        # 2. Removing an active un-decommissioned pool must fail config check.
-        if len(active_volumes) >= 2:
-            _, undrained = self.admin_post_json(
-                case_id,
-                "config-check-undrained-remove",
-                "pools/config/check",
-                {"mode": "decommission", "volumes": active_volumes[1:]},
-            )
-            if undrained.get("valid") or undrained.get("canExitMaintenance"):
-                raise AssertionError(f"removing active pool unexpectedly passed config check: {undrained!r}")
-
-        # 3. Rebalance must be rejected while maintenance mode is active.
-        rebal_status, _ = self.admin_post_json(
-            case_id,
-            "rebalance-blocked-by-maintenance",
-            "rebalance/start",
-            {},
-            expected_status=(400, 409, 412),
+        if "maintenance" not in str(blocked).lower():
+            raise AssertionError(f"rebalance was rejected for an unrelated reason: {blocked!r}")
+        self.admin_post_json(
+            case_id, "reload-blocked-by-preflight", "pools/maintenance/exit", {**duplicate, "apply": True}, expected_status=412,
         )
-        if rebal_status == 200:
-            raise AssertionError("rebalance start unexpectedly succeeded during pool maintenance mode")
 
-        # 4. Aborting maintenance unlocks cleanly and preserves topology generation & data.
+        def check_status(label: str, active: bool) -> None:
+            status = self.admin_json(case_id, label, "pools/maintenance/status")
+            if status.get("active") is not active or status.get("configLocked") is not active or any(
+                status.get(field) != before_status[field] for field in ("processPid", "topologyGeneration", "activeVolumes")
+            ):
+                raise AssertionError(f"unexpected live state after {label}: {status!r}")
+
+        check_status("after-rejected-apply", True)
         _, aborted = self.admin_post_json(
-            case_id,
-            "maintenance-abort-guards",
-            "pools/maintenance/exit",
-            {"apply": False},
+            case_id, "maintenance-abort-guards", "pools/maintenance/exit", {"apply": False},
         )
-        if not aborted.get("aborted") or aborted.get("reloaded"):
+        if aborted.get("aborted") is not True or aborted.get("reloaded") is not False or aborted.get("newGeneration") != gen_before:
             raise AssertionError(f"aborting maintenance returned unexpected outcome: {aborted!r}")
-        if int(aborted["newGeneration"]) != gen_before:
-            raise AssertionError(f"aborting maintenance mutated topology generation: {aborted!r}")
-
+        check_status("after-maintenance-abort", False)
         self.assert_inventory(case_id, self.client, bucket, inventory, "after-negative-guards-abort")
 
     def classify_exception(self, exc: BaseException, *, case_id: str | None = None) -> str:

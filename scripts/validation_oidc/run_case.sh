@@ -8,6 +8,25 @@ candidate="" testing_commit="" artifacts=""
 environment_active=0 provider_active=0 finalized=0
 binary_sha="" evidence="" cleanup_status=PASS
 
+write_result() {
+  local verdict="$1" reason="$2" file
+  local -a args=("${ROOT}/scripts/validation_result.py" --case-id "${VALIDATION_CASE}"
+    --profile single-1disk --result-file "${artifacts}/cases/${VALIDATION_CASE}.json"
+    --verdict "${verdict}" --cleanup-status "${cleanup_status}" --candidate-manifest "${candidate}"
+    --rc-bin "$(command -v rc)" --testing-commit "${testing_commit}")
+  if [ -n "${binary_sha}" ]; then args+=(--binary-sha256 "${binary_sha}"); fi
+  if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
+  for file in provider-setup.log setup.log test.log cleanup.log validation-oidc-provider.json validation-oidc-observations.json; do
+    if [ -f "${evidence}/${file}" ]; then
+      args+=(--evidence "evidence/${VALIDATION_CASE}/${file}")
+    elif [ "${verdict}" = PASS ]; then
+      echo "Missing OIDC evidence file ${file}" >&2
+      return 1
+    fi
+  done
+  python3 "${args[@]}"
+}
+
 finalize_environment() {
   local cleanup_rc=0
   if [ "${environment_active}" -eq 1 ]; then
@@ -28,6 +47,9 @@ on_exit() {
   trap - EXIT
   if [ "${DRY_RUN}" -eq 0 ] && [ "${finalized}" -eq 0 ] && [ -n "${evidence}" ]; then
     finalize_environment || true
+    if [ -f "${artifacts}/cases/${VALIDATION_CASE}.json" ]; then
+      write_result INFRA_ERROR "OIDC validation stopped before it finished" || status=1
+    fi
   fi
   cleanup_tmp
   exit "${status}"
@@ -95,7 +117,6 @@ if ! jq -e '.cleanup == "PASS"' "${TEST_TMP}/validation-oidc-observations.json" 
   cleanup_status=FAIL
 fi
 finalize_environment || true
-finalized=1
 for item in validation-oidc-provider.json validation-oidc-observations.json; do
   if [ -f "${TEST_TMP}/${item}" ]; then cp "${TEST_TMP}/${item}" "${evidence}/${item}"; fi
 done
@@ -105,18 +126,6 @@ if [ "${case_rc}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
 elif [ "${case_rc}" -eq 0 ]; then
   verdict=INFRA_ERROR; reason="OIDC environment finalization failed"
 fi
-args=("${ROOT}/scripts/validation_result.py" --case-id "${VALIDATION_CASE}"
-  --profile single-1disk --result-file "${artifacts}/cases/${VALIDATION_CASE}.json"
-  --verdict "${verdict}" --cleanup-status "${cleanup_status}"
-  --candidate-manifest "${candidate}" --rc-bin "$(command -v rc)"
-  --testing-commit "${testing_commit}" --binary-sha256 "${binary_sha}"
-  --evidence "evidence/${VALIDATION_CASE}/test.log"
-  --evidence "evidence/${VALIDATION_CASE}/setup.log"
-  --evidence "evidence/${VALIDATION_CASE}/cleanup.log")
-if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
-if [ "${verdict}" = PASS ]; then
-  args+=(--evidence "evidence/${VALIDATION_CASE}/validation-oidc-provider.json"
-    --evidence "evidence/${VALIDATION_CASE}/validation-oidc-observations.json")
-fi
-python3 "${args[@]}"
+write_result "${verdict}" "${reason}"
+finalized=1
 [ "${verdict}" = PASS ]
