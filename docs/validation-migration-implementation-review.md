@@ -27,6 +27,11 @@ File existence and a passing local test do not replace source-semantic review or
 python3 -B scripts/validation_migration_review.py --require-complete
 ```
 
+**Refresh rule:** changing `validation-cases.json` or any path listed in `reviewed_files` invalidates the review.
+Update that path's SHA-256 in `validation-migration-review.json`, refresh `as_of` and `reviewed_testing_commit`, and record the
+re-review in `evidence_basis` and `review_notes` in the same pull request. Run the command above before pushing; CI otherwise
+fails with `implementation changed since review: <path>`.
+
 This gate fails only because of a test-implementation gap. A product FAIL does not affect the implementation count. The 13 environment flows separately report the adapter manifest they require.
 The product gate `validation_report.py` still requires the source assertions, cleanup, provenance, and a complete live PASS.
 
