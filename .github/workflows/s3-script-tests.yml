@@ -24,9 +24,11 @@ on:
       - scripts/s3_mixed_replication_delete.py
       - scripts/site_replication_warp_partition.py
       - scripts/s3_request_id_parity.py
+      - scripts/s3_delete_recovery_discovery.py
       - scripts/s3_upload_part_timeout.py
       - scripts/s3_veeam_sosapi_capacity.py
       - scripts/multi_cluster_replication_chaos.py
+      - test_s3_delete_recovery_discovery.py
       - test_heal_timeout_followup.py
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
@@ -68,9 +70,11 @@ on:
       - scripts/s3_mixed_replication_delete.py
       - scripts/site_replication_warp_partition.py
       - scripts/s3_request_id_parity.py
+      - scripts/s3_delete_recovery_discovery.py
       - scripts/s3_upload_part_timeout.py
       - scripts/s3_veeam_sosapi_capacity.py
       - scripts/multi_cluster_replication_chaos.py
+      - test_s3_delete_recovery_discovery.py
       - test_heal_timeout_followup.py
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
@@ -119,6 +123,6 @@ jobs:
       - name: Test the S3 conformance runner
         run: python3 -B -m unittest -v test_s3_conformance_runner
       - name: Test standalone S3 probe oracles
-        run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_site_replication_warp_partition.py test_harness_hardening_236.py test_s3_request_id_parity.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
+        run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_site_replication_warp_partition.py test_harness_hardening_236.py test_s3_request_id_parity.py test_s3_delete_recovery_discovery.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
       - name: Test validation S3 round trip without a cluster
         run: bash test_validation_s3_basic.sh
