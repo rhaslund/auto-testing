@@ -146,7 +146,7 @@ test_tbl101
             self.assertIn("engine_compatibility.py", result.stderr)
             self.assertNotIn("unexpected-venv", result.stdout)
 
-    def test_tbl102_tbl105_tbl106_reject_5xx_and_tbl105_sends_valid_commit(self):
+    def test_tbl102_and_tbl106_reject_5xx(self):
         # TBL-102: 500 on missing bucket must fail
         tbl102_500 = subprocess.run(
             ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
@@ -158,39 +158,6 @@ test_tbl102
 '''], capture_output=True, text=True, timeout=10)
         self.assertNotEqual(tbl102_500.returncode, 0)
 
-        # TBL-105: sends valid commit first (200), then rejects 500 on bogus token, accepts 409
-        for conflict_code, loaded, expect_ok in (("500", "m2", False), ("400", "m2", False), ("409", "m", False), ("409", "m2", True)):
-            with self.subTest(conflict_code=conflict_code, loaded=loaded), tempfile.TemporaryDirectory() as td:
-                calls = Path(td) / "calls"
-                res = subprocess.run(
-                    ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
-signed_rest() {{
-  printf '%s %s %s\\n' "$1" "$2" "${{3:-}}" >> "{calls}"
-  if [[ "$2" == */namespaces ]]; then printf '200\\n{{}}'
-  elif [[ "$2" == */tables ]]; then printf '200\\n{{"metadata-location":"s3://b/m.json","version-token":"tok1","metadata":{{"table-uuid":"u-1"}}}}'
-  elif [[ "$1" == POST && "$2" == */tables/cas ]]; then
-    if [[ "${{3:-}}" == *"bogus-token-000"* ]]; then printf '{conflict_code}\\n{{"error":{{"type":"CommitFailedException"}}}}'
-    else printf '200\\n{{"metadata-location":"s3://b/m2.json"}}'; fi
-  elif [[ "$1" == GET && "$2" == */tables/cas ]]; then printf '200\\n{{"metadata-location":"s3://b/{loaded}.json"}}'
-  else printf '204\\n'; fi
-}}
-test_tbl105
-'''], capture_output=True, text=True, timeout=10)
-                if expect_ok:
-                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                else:
-                    self.assertNotEqual(res.returncode, 0)
-                post_commits = [line for line in calls.read_text().splitlines() if line.startswith("POST ") and "/tables/cas " in line]
-                self.assertEqual(len(post_commits), 2)
-                valid = json.loads(post_commits[0].split(" ", 2)[2])
-                wrong = json.loads(post_commits[1].split(" ", 2)[2])
-                self.assertEqual(valid["requirements"], [{"type": "assert-table-uuid", "uuid": "u-1"}])
-                self.assertEqual(valid["expected-version-token"], "tok1")
-                self.assertEqual(wrong["identifier"], valid["identifier"])
-                self.assertEqual(wrong["expected-version-token"], "bogus-token-000")
-                self.assertEqual(wrong["expected-metadata-location"], "s3://b/m2.json")
-                self.assertEqual(wrong["new-metadata-location"], "s3://b/m.json")
-
         # TBL-106: 500 on unauthenticated config must fail
         tbl106_500 = subprocess.run(
             ["bash", "-c", f'''source "{ROOT / 'rustfs-table-test.sh'}"
@@ -200,6 +167,102 @@ test_tbl106
 '''], capture_output=True, text=True, timeout=10)
         self.assertNotEqual(tbl106_500.returncode, 0)
 
+
+    def test_tbl105_requires_one_winner_with_persisted_metadata(self):
+        def success(writer, location="s3://b/m2.json"):
+            return 200, {"metadata-location": location, "metadata": {"properties": {"rustfs-test-writer": writer}}}
+
+        conflict = 409, {"error": {"type": "CommitFailedException"}}
+        other_conflict = 409, {"error": {"type": "AlreadyExistsException"}}
+        initial_location = "s3://b/m.json"
+        scenarios = (
+            ("writer a wins with a version token", success("a"), conflict, "token", 409, success("a"), ""),
+            ("writer b wins without a version token", conflict, success("b"), None, 409, success("b"), ""),
+            ("both commit", success("a"), success("b"), "token", 409, success("a"), "observed 2"),
+            ("neither commits", conflict, conflict, "token", 409, success("a"), "observed 0"),
+            ("loser has the wrong error", success("a"), other_conflict, "token", 409, success("a"), "did not return CommitFailedException"),
+            ("winner returns a different property", success("b"), conflict, "token", 409, success("a"), "did not return its property"),
+            ("winner does not advance metadata", success("a", initial_location), conflict, "token", 409, success("a"), "did not advance"),
+            ("bogus token gets 500", success("a"), conflict, "token", 500, success("a"), "wrong token returned 500"),
+            ("bogus token gets 400", success("a"), conflict, "token", 400, success("a"), "wrong token returned 400"),
+            ("loaded metadata has been reverted", success("a"), conflict, "token", 409, success("a", initial_location), "rejected commit changed"),
+            ("loaded property differs from the winner", success("a"), conflict, "token", 409, success("b"), "rejected commit changed"),
+        )
+        for label, writer_a, writer_b, token, bogus_status, load, expected_error in scenarios:
+            with self.subTest(scenario=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                initial = {"metadata-location": initial_location, "metadata": {"table-uuid": "u-1"}}
+                if token is not None:
+                    initial["config"] = {"version-token": token}
+                responses = {
+                    "create": (200, initial),
+                    "writer-a": writer_a,
+                    "writer-b": writer_b,
+                    "bogus": (bogus_status, conflict[1]),
+                    "load": load,
+                }
+                for name, (status, body) in responses.items():
+                    (root / name).write_text(f"{status}\n{json.dumps(body)}\n")
+                command = r"""source "$TABLE_SCRIPT"
+signed_rest() {
+  case "$1:$2" in
+    POST:*/namespaces) printf '200\n{}' ;;
+    POST:*/tables) cat "$TEST_TMP/create" ;;
+    POST:*/tables/cas)
+      if jq -e '."expected-version-token" == "bogus-token-000"' <<<"$3" >/dev/null; then
+        printf '%s\n' "$3" > "$TEST_TMP/request-bogus"
+        cat "$TEST_TMP/bogus"
+      else
+        local writer
+        writer="$(jq -er '.updates[0].updates["rustfs-test-writer"]' <<<"$3")" || return 1
+        case "$writer" in a|b) ;; *) return 1 ;; esac
+        printf '%s\n' "$3" > "$TEST_TMP/request-$writer"
+        # A sequential launcher cannot get either response.
+        for _ in {1..100}; do
+          if [[ -s "$TEST_TMP/request-a" && -s "$TEST_TMP/request-b" ]]; then
+            cat "$TEST_TMP/writer-$writer"
+            return
+          fi
+          sleep 0.02
+        done
+        return 1
+      fi
+      ;;
+    GET:*/tables/cas) cat "$TEST_TMP/load" ;;
+    DELETE:*) printf '204\n' ;;
+    *) return 1 ;;
+  esac
+}
+test_tbl105
+"""
+                result = subprocess.run(
+                    ["bash", "-c", command], capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "TABLE_SCRIPT": str(ROOT / "rustfs-table-test.sh"), "TEST_TMP": tmp},
+                )
+                if expected_error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected_error, result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for writer in ("a", "b"):
+                    payload = json.loads((root / f"request-{writer}").read_text())
+                    self.assertEqual(payload["expected-metadata-location"], initial_location)
+                    self.assertEqual(payload["requirements"], [{"type": "assert-table-uuid", "uuid": "u-1"}])
+                    self.assertEqual(
+                        payload["updates"], [{"action": "set-properties", "updates": {"rustfs-test-writer": writer}}],
+                    )
+                    if token is None:
+                        self.assertNotIn("expected-version-token", payload)
+                    else:
+                        self.assertEqual(payload["expected-version-token"], token)
+                bogus = root / "request-bogus"
+                if not expected_error or expected_error.startswith(("wrong token", "rejected commit")):
+                    rejected = json.loads(bogus.read_text())
+                    self.assertEqual(rejected["expected-version-token"], "bogus-token-000")
+                    self.assertEqual(rejected["expected-metadata-location"], "s3://b/m2.json")
+                    self.assertEqual(rejected["new-metadata-location"], initial_location)
+                else:
+                    self.assertFalse(bogus.exists())
 
 if __name__ == "__main__":
     unittest.main()

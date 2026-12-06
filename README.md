@@ -159,6 +159,16 @@ scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
 
+## Retention admission under concurrent updates
+
+Case `s3.retention-admission.cross-bucket-put` enables a one-request retention budget on a disposable single-drive candidate. A burst of retention updates must include successes and `503 SlowDown` rejections with `Retry-After: 1`. A normal PUT to another bucket must succeed and preserve its bytes. The case reads back an accepted retention, verifies that a rejected request published no retention, then retries it after the burst and reads it back.
+
+```bash
+scripts/validation_retention/retention_admission.sh <rustfs-candidate-image>
+```
+
+The case requires Docker, OpenSSL, and a curl version with AWS SigV4 support. The PR Smoke Gate runs it when dispatched with a candidate image.
+
 ## Inter-node HTTP/2 during distributed startup
 
 Case `s3.http2-peer-bootstrap` starts three RustFS containers with four fresh volumes each and configures peer endpoints using Docker DNS. As soon as all nodes are ready, six concurrent workers issue signed S3 PUTs and ListObjectsV2 requests on different coordinators. The case checks that another node lists each acknowledged key and returns the original bytes. It also checks the fresh startup logs from all nodes for `ENHANCE_YOUR_CALM`.

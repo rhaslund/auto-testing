@@ -1,4 +1,4 @@
-"""Deployment settings and preflight checks for the scanner suite."""
+"""Deployment settings and preflight checks for 1x4 test runs."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -11,6 +11,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 from .config import Budget, Search, money, names, positive_integer, section
+from .protocol import check_protocol
 
 
 PROFILE_CONFIG = Path.home() / ".aliyun/config.json"
@@ -35,6 +36,8 @@ class RunSettings:
     manage_assistant: bool
     bootstrap: str
     download_seconds: int
+    suite: str
+    s3chaos: str
     aws: str
     rc: str
     session_cli: str
@@ -81,6 +84,7 @@ class RunSettings:
         if not (manifest and artifact and results):
             raise ValueError("Set the candidate manifest, local .deb artifact and results directory.")
         return cls(region, zone, budget, bid, reserve, assist, manage, transport, timeout,
+                   args.suite, run.get("s3chaos_bin", "s3chaos"),
                    run.get("aws_bin", "aws"), run.get("rc_bin", "rc"), run.get("session_cli", "ali-instance-cli"),
                    Path(root).expanduser().resolve(), Path(manifest).expanduser().resolve(),
                    Path(artifact).expanduser().resolve(), Path(results).expanduser().resolve())
@@ -91,11 +95,17 @@ class RunSettings:
 
 
 def check_programs(settings: RunSettings, profile: str) -> dict:
-    executables = ("aliyun", "ssh", "ssh-keygen", "scp", "bsdtar", "bash", "git",
-                   settings.aws, settings.rc, settings.session_cli)
+    executables = ("aliyun", "ssh", "ssh-keygen", "scp", "bsdtar", settings.session_cli)
+    if settings.suite == "scanner":
+        executables += ("bash", "git", settings.aws, settings.rc)
     for executable in executables:
         if not shutil.which(executable):
             raise ValueError(f"Required executable is unavailable: {executable}")
+    session_cli = str(Path(shutil.which(settings.session_cli)).resolve())
+    if settings.suite == "s3chaos-protocol":
+        programs = check_protocol(settings.s3chaos)
+        session_profile(profile)
+        return {"session_cli": session_cli, **programs}
     result = subprocess.run([settings.aws, "--no-cli-pager", "--version"], capture_output=True, text=True, timeout=12)
     if result.returncode or not re.search(r"\baws-cli/2\.", result.stdout + result.stderr):
         raise ValueError(f"AWS CLI v2 is required for scanner blackbox. Set run.aws_bin to the v2 executable: {settings.aws}")
@@ -109,7 +119,7 @@ def check_programs(settings: RunSettings, profile: str) -> dict:
                    check=True, timeout=15)
     return {"aws_cli_version": (result.stdout or result.stderr).strip(), "testing_commit": commit,
             "aws": str(Path(shutil.which(settings.aws)).resolve()), "rc": str(Path(shutil.which(settings.rc)).resolve()),
-            "session_cli": str(Path(shutil.which(settings.session_cli)).resolve())}
+            "session_cli": session_cli}
 
 
 def hash_stream(stream) -> str:

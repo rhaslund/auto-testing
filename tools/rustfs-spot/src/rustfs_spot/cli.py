@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -48,6 +49,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--artifact", type=Path, help="Local immutable RustFS Debian package")
     run.add_argument("--candidate-manifest", type=Path, help="Candidate provenance JSON")
     run.add_argument("--testing-repo", type=Path, help="Checkout containing the scanner runner")
+    run.add_argument("--suite", choices=("scanner", "s3chaos-protocol"), default="scanner")
     run.add_argument("--results-dir", type=Path, help="Parent directory for per-run journals and evidence")
     run.add_argument("--dry-run", action="store_true", help="Verify ECS parameters without creating an instance")
     run.add_argument("--yes", action="store_true", help="Acknowledge the configured node confirmation threshold")
@@ -55,6 +57,12 @@ def parser() -> argparse.ArgumentParser:
     recover.set_defaults(operation="destroy")
     recover.add_argument("--run-dir", type=Path, required=True, help="Directory containing run-state.json")
     recover.add_argument("--profile", help="Override the profile with the same recorded RAM identity")
+    protocol = subcommands.add_parser("protocol-local", help="Test an existing dedicated loopback RustFS endpoint")
+    protocol.set_defaults(operation="protocol-local")
+    protocol.add_argument("--endpoint", required=True)
+    protocol.add_argument("--results-dir", type=Path, required=True, help="New directory for this test's evidence")
+    protocol.add_argument("--s3chaos-bin", default="s3chaos")
+    protocol.add_argument("--dedicated", required=True, action="store_true", help="Confirm an isolated test target")
     return command
 
 
@@ -102,6 +110,13 @@ def emit(result: dict) -> None:
 
 
 def execute(args: argparse.Namespace) -> int:
+    if args.operation == "protocol-local":
+        from .protocol import check_protocol, run_protocol
+
+        programs = check_protocol(args.s3chaos_bin)
+        emit(run_protocol(programs["s3chaos"], args.endpoint, os.getenv("RUSTFS_ACCESS_KEY"),
+                          os.getenv("RUSTFS_SECRET_KEY"), args.results_dir.resolve(), lambda seconds: seconds))
+        return 0
     if args.operation == "destroy":
         from .run import destroy
 
