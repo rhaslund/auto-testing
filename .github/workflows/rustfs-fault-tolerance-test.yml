@@ -27,6 +27,11 @@ on:
         description: Verified candidate and chain attempt from the chain driver
         type: string
         required: true
+      strict:
+        description: 'Fail the suite when reads are refused despite a met read quorum'
+        type: boolean
+        required: false
+        default: true
   workflow_dispatch:
     inputs:
       package_url:
@@ -36,7 +41,7 @@ on:
       strict:
         description: 'Fail the suite when reads are refused despite a met read quorum'
         type: boolean
-        default: false
+        default: true
       cleanup_before:
         description: 'Reset the nodes before the test (DESTROYS existing data/config)'
         type: boolean
@@ -145,7 +150,7 @@ jobs:
         continue-on-error: true
         run: |
           ARGS=(--all -y --package-url "${{ steps.chain_package.outputs.package_url || inputs.package_url || env.RUSTFS_NIGHTLY_PACKAGE_URL }}" --log-file "${LOG_FILE}" --results-file "${RESULTS_FILE}")
-          if [ "${{ inputs.strict }}" = "true" ]; then
+          if [ "${{ inputs.strict != false }}" = "true" ]; then
             ARGS+=(--strict)
           fi
           ./rustfs-fault-tolerance-test.sh "${ARGS[@]}"
@@ -162,7 +167,7 @@ jobs:
             echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo "- Package: ${{ inputs.package_url || 'nightly (R2 latest)' }}"
             echo "- auto-testing: \`${AUTO_TESTING_SHA}\`"
-            echo "- Strict mode: ${{ inputs.strict || 'false' }}"
+            echo "- Strict mode: ${{ inputs.strict != false }}"
             echo ""
             echo "## Per-probe results"
             echo ""

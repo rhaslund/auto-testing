@@ -25,6 +25,7 @@ try:
     from .stop import idle_fleet
     from .write_quorum import resolve_put
     from .bounded_volume import IMAGE_BYTES, MAX_INODES, MIN_SHARED_FREE
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
@@ -38,6 +39,7 @@ except ImportError:
     from stop import idle_fleet
     from write_quorum import resolve_put
     from bounded_volume import IMAGE_BYTES, MAX_INODES, MIN_SHARED_FREE
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.enospc-inodes-and-quota"
@@ -133,10 +135,17 @@ def run_branch(args, topology, nodes, branch):
     fleet = Fleet(nodes, directory, run_id, args.tool_directory,
                   runtime_profile="bounded-capacity" if bounded else "manual")
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] == CONTRACT["candidateCommit"], "unreviewed I02 error/quota contract")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (CONTRACT["candidateCommit"],),
+        "unreviewed I02 error/quota contract",
+    )
     manifest = fleet.record("candidate-bound-inspector", verify_inspector(args.tool_directory, candidate))
     verify_quorum_contract(manifest, candidate)
-    fleet.record("registered-capacity-contract", CONTRACT)
+    cap_contract = (
+        CONTRACT if pin["reviewedCandidate"]
+        else {**CONTRACT, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("registered-capacity-contract", cap_contract)
     bucket = "rv-heal-" + hashlib.sha256(run_id.encode()).hexdigest()[:16]
     access, secret = secrets.token_hex(16), secrets.token_hex(24)
     os.environ.update(HEAL_ACCESS_KEY=access, HEAL_SECRET_KEY=secret)

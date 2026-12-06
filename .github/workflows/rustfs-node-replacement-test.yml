@@ -6,7 +6,7 @@ on:
       release:
         description: Official GNU release to test on mounted XFS data disks
         required: true
-        default: '1.0.5'
+        default: 'latest'
         type: string
       drives_per_node:
         description: Data disks per node in one pool

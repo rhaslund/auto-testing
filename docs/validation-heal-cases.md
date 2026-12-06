@@ -3,6 +3,10 @@
 These source procedures require live execution and branch evidence on the current auto-testing Heal fleet.
 Use [the operations reference](validation-heal-operations.md) before injecting a fault. A procedure card or complete archive is not a PASS.
 
+## HEAL-8608: Protected overwrite backup
+
+Run `scripts/validation_heal/protected_overwrite_backup_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable peers with three drives each and EC:3. It records a durable partial-write responsibility for each degraded unversioned overwrite and seeds previous-generation `xl.meta.bkp` and shard files. For the ordinary successor it stops and restarts one peer. For the protected successor it blocks only that peer's object paths, keeping the peer reachable for the S3 legal hold and its bucket metadata refresh. After restoring the peer or paths, MRF must reclaim the ordinary backups and report legacy ambiguity for the protected successor while retaining every backup byte. Check both successor and child payloads through all three S3 endpoints and confirm the legal hold remains enabled. See rustfs/rustfs#8608.
+
 <a id="A01"></a>
 
 ## A01: heal.admin-healthy-noop
@@ -1077,7 +1081,26 @@ First save the failure scene and the physical and state evidence, stop this case
 
 Manually review after each item satisfies the design's common contract, that branch's steps, and the additional assertions. Missing resources are BLOCKED, a window miss is NOT_OBSERVED, a product error is FAIL, and a tool or recovery error is INFRA_ERROR; a case that did not run is not recorded as PASS.
 
+### Docker regression for a held responsibility after object deletion
+
+Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
+
+<a id="E05-offline-put-admission"></a>
+
+### Docker regression for offline PUT repair admission
+
+Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-checkout> <local-rust-builder-image>` with a candidate containing the repair-admission regression from rustfs/rustfs#9933. The runner records the checkout revision, builder image identity, Rust version, and the output of each exact test. Set `VALIDATION_HEAL_CARGO_CACHE` and `VALIDATION_HEAL_TARGET_CACHE` to Docker volume names to reuse downloads and compiled artifacts.
+
+1. In a 16-member set with four unavailable members, withhold the durable receipt for a PUT that reached write quorum. The next PUT to the same unversioned key must finish while the first receipt is outstanding. The intents must have distinct leases and share the expected bucket incarnation.
+2. Keep the first durable receipt open until its deadline, then withhold the fallback reply. The first PUT must complete within the fallback test budget, and GET must return the second payload.
+3. Run the real EC12+4 durable ACK and rejoin test to verify exact versions, delete-marker handling, and physical repair. Run the coordinator SIGKILL test after a verified durable ACK to prove restart replay and payload recovery.
+
+4. Run the bounded queue test to verify saturation and cancellation leave accepted work in the queue. The production processor test verifies a receiptless cleanup is admitted and a duplicate repair merges.
+
+Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin. It waits for the exact committed data directory to contain a shard on each returning drive, then stops an original survivor and verifies the payload byte-for-byte through every remaining coordinator. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
+
 <a id="E06"></a>
+
 
 ## E06: heal.replacement-auto-rebuild
 
@@ -1331,6 +1354,7 @@ Topologies: H1,H2. Branches: overwrite-vs-deep, overwrite-vs-read-repair, native
 2. After the old object has a missing shard/bitflip, run both sides at the same time; WINDOW proves actual overlap. Same-key PUTs of each worker must be serial, so the expected value is not itself unordered.
 3. After writes stop, resolve every unknown ACK and check the latest GET and data_dir against the last provable commit; do not roll back to the old content.
 4. Run the NATIVE commit/cleanup barrier instance; a real race that misses the exact window counts only as a black-box instance. Record the no-lock/lock-revalidation logs.
+5. For the registered loopback candidate, run the six-drive overwrite rollback regression. The receiving node must observe an incarnation-bound gRPC undo. Verify that both rollback backups and their receipts are consumed and that GET returns the complete committed predecessor.
 
 Operations: [SEED_DB](validation-heal-operations.md#SEED_DB) → [FAULT](validation-heal-operations.md#FAULT) → [WORKLOAD](validation-heal-operations.md#WORKLOAD) → [START](validation-heal-operations.md#START) → [WINDOW](validation-heal-operations.md#WINDOW) → [VERIFY](validation-heal-operations.md#VERIFY) → [PHYSICAL](validation-heal-operations.md#PHYSICAL) → [NATIVE](validation-heal-operations.md#NATIVE)
 

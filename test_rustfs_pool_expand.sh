@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEST_TMP="$(mktemp -d)"
+trap 'rm -rf -- "${TEST_TMP}"' EXIT
 
 
 export TMPDIR="${TEST_TMP}"
@@ -264,14 +265,15 @@ test_stage_pool_boundaries() (
   DECOMMISSION_POOL_ID=0
 
   ssh() { fail "topology tests must not contact a node"; }
-  service_action() { :; }
-  service_action_all() { :; }
+  service_action() { echo "$2 $1" >> "${fixture}/services"; }
+  service_action_all() { local n; for n in "${NODES[@]}"; do service_action "$1" "${n}"; done; }
   ensure_volume_dirs() { :; }
   start_and_wait_nodes() { :; }
   wait_service_active() { :; }
   wait_decommission() { :; }
   verify_stage_readiness() { :; }
-  configure_proxy_stage() { :; }
+  configure_proxy_stage() { printf '%s ' "${NODE_ENDPOINTS[@]:0:$1}" > "${fixture}/proxy"; }
+  assert_node_not_ready() { printf '%s' "${NODE_ENDPOINTS[$1]}" > "${fixture}/retired"; }
   write_rustfs_config() { printf '%s\n' "$2" > "${fixture}/$1"; }
   verify_pools() { printf '%s\n' "$1" > "${fixture}/pool-count"; }
 
@@ -281,12 +283,27 @@ test_stage_pool_boundaries() (
       expected_count=$((node_count - 1))
       first_pool=2
       step9_decommission > "${fixture}/stage.log"
+      grep -Fq 'verify probe object SHA-256 checksums (step9-decommission-finalized)' "${fixture}/stage.log" \
+        || fail "finalized decommission must verify object integrity"
       ;;
     *) fail "unknown topology test stage: ${stage}" ;;
   esac
 
   assert_eq "${expected_count}" "$(cat "${fixture}/pool-count")" "${stage} expected pool count"
-  for node in "${NODES[@]}"; do
+  local -a configured=("${NODES[@]}")
+  if [ "${stage}" = decommission ]; then
+    configured=("${NODES[@]:1}")
+    [ ! -e "${fixture}/${NODES[0]}" ] || fail "retired node received survivor configuration"
+    assert_eq "${NODE_ENDPOINTS[0]}" "$(cat "${fixture}/retired")" "stopped endpoint"
+    assert_eq 1 "$(grep -cFx "${NODES[0]} stop" "${fixture}/services")" "retired service stop"
+    ! grep -qFx "${NODES[0]} restart" "${fixture}/services" || fail "retired service restarted"
+    grep -Fq "${NODE_ENDPOINTS[1]}" "${fixture}/proxy" || fail "proxy is missing the first survivor"
+    ! grep -Fq "${NODE_ENDPOINTS[0]}" "${fixture}/proxy" || fail "proxy still includes the retired endpoint"
+    for node in "${configured[@]}"; do
+      grep -qFx "${node} restart" "${fixture}/services" || fail "surviving service did not restart"
+    done
+  fi
+  for node in "${configured[@]}"; do
     read -r -a pools < "${fixture}/${node}"
     assert_eq "${expected_count}" "${#pools[@]}" "${stage} ${node} independent pool expressions"
     for ((pool_index = 0; pool_index < expected_count; pool_index++)); do
@@ -394,6 +411,7 @@ test_warp_rounds_reach_threshold() (
   abort_stale_multipart_uploads() { :; }
   report_warp_errors() { :; }
   check_capacity_before_write() { :; }
+  seed_pool_probe_objects() { :; }
   monitor_storage() {
     monitor_calls=$((monitor_calls + 1))
     if [ "${monitor_calls}" -eq 2 ]; then return 0; fi
@@ -419,6 +437,7 @@ test_capacity_guard_stops_writer_and_cleans_mpu_but_fails_step() (
   warp() { exec sleep 30; }
   abort_stale_multipart_uploads() { touch "${TEST_TMP}/guard-mpu-cleaned"; }
   report_warp_errors() { :; }
+  seed_pool_probe_objects() { :; }
   monitor_storage() { CAPACITY_EMERGENCY=1; return 4; }
   if (step4_write_data) >"${TEST_TMP}/guard-step.log" 2>&1; then
     fail "capacity guard must fail the fill step"
@@ -534,6 +553,84 @@ test_package_checksum_before_install() (
   done
 )
 
+test_pool_probe_seed_and_integrity_verification() (
+  reset_endpoint_state
+  local store="${TEST_TMP}/probe-store"
+  mkdir -p "${store}"
+  DRY_RUN=0
+  PROBE_COUNT=4
+  PROBE_BUCKET="pool-test-probes"
+  PROBE_MANIFEST_FILE="${TEST_TMP}/probe-manifest.tsv"
+  admin_api() {
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    return 0
+  }
+  s3_put_file() {
+    local bucket="$1" key="$2" file="$3"
+    mkdir -p "${store}/${bucket}"
+    cp "${file}" "${store}/${bucket}/${key}"
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+  }
+  s3_get_file() {
+    local bucket="$1" key="$2" out_file="$3"
+    if [ -f "${store}/${bucket}/${key}" ]; then
+      cp "${store}/${bucket}/${key}" "${out_file}"
+      printf '200' > "${ADMIN_API_CODE_FILE}"
+    else
+      : > "${out_file}"
+      printf '404' > "${ADMIN_API_CODE_FILE}"
+    fi
+  }
+
+  seed_pool_probe_objects >/dev/null
+  assert_eq "4" "$(wc -l < "${PROBE_MANIFEST_FILE}" | tr -d ' ')" "probe manifest entry count"
+  verify_pool_data_integrity "step5-clean" >/dev/null
+
+  # Corrupt 1 byte of probe-02.bin — integrity check must hard-fail.
+  python3 -c '
+p = "'"${store}/pool-test-probes/probe-02.bin"'"
+data = bytearray(open(p, "rb").read())
+data[17] ^= 0xFF
+open(p, "wb").write(data)
+'
+  if (verify_pool_data_integrity "step6-corrupt") >/dev/null 2>&1; then
+    fail "verify_pool_data_integrity must fail on 1-byte probe corruption"
+  fi
+)
+
+test_step10_single_emission_and_want_all() (
+  reset_endpoint_state
+  DRY_RUN=1
+  FINALIZE_DECOMMISSION=0
+  SELECTED_STEPS=(10)
+  local out
+  out="$(run_steps)"
+  assert_eq "1" "$(printf '%s\n' "${out}" | grep -c '^\[POOL-STEP\] 10 ')" "step 10 emitted exactly once when skipped"
+  printf '%s\n' "${out}" | grep -q '^\[POOL-STEP\] 10 .* SKIP$' \
+    || fail "step 10 must emit SKIP (not PASS) when --finalize-decommission is off: ${out}"
+  if printf '%s\n' "${out}" | grep -q '^\[POOL-STEP\] 10 .* PASS$'; then
+    fail "step 10 must not emit PASS after SKIP: ${out}"
+  fi
+
+  # Steps 1..9 without 10 must NOT emit [POOL-RESULT] PASS all steps passed.
+  SELECTED_STEPS=(1 2 3 4 5 6 7 8 9)
+  step1_download() { :; }; step2_install() { :; }; step3_start_first_pool() { :; }
+  step4_write_data() { :; }; step5_expand_pool2() { :; }; step6_rebalance() { :; }
+  step7_expand_pool3() { :; }; step8_rebalance() { :; }; step9_decommission() { :; }
+  emit_version_line() { :; }
+  out="$(run_steps)"
+  if printf '%s\n' "${out}" | grep -q '^\[POOL-RESULT\] PASS'; then
+    fail "want_all must require step 10 as well as steps 1..9: ${out}"
+  fi
+
+  FINALIZE_DECOMMISSION=1
+  SELECTED_STEPS=(1 2 3 4 5 6 7 8 9 10)
+  out="$(run_steps)"
+  assert_eq "1" "$(printf '%s\n' "${out}" | grep -c '^\[POOL-STEP\] 10 ')" "step 10 emitted once when finalized"
+  printf '%s\n' "${out}" | grep -q '^\[POOL-STEP\] 10 .* PASS$' || fail "step 10 finalized must emit PASS"
+  printf '%s\n' "${out}" | grep -q '^\[POOL-RESULT\] PASS' || fail "steps 1..10 must emit [POOL-RESULT] PASS"
+)
+
 test_package_checksum_before_install rustfs_heal_test.sh step1_download step2_install_and_start
 test_package_checksum_before_install rustfs_pool_expand.sh step1_download step2_install
 test_package_checksum_before_install rustfs_performance_test.sh step2_download step3_install
@@ -548,6 +645,8 @@ test_mpu_failure_keeps_cause_and_request_id_without_sensitive_headers
 test_stop_skips_an_uninstalled_service
 test_warp_rounds_reach_threshold
 test_capacity_guard_stops_writer_and_cleans_mpu_but_fails_step
+test_pool_probe_seed_and_integrity_verification
+test_step10_single_emission_and_want_all
 test_stage_readiness_and_exact_pool_count
 test_stage_pool_boundaries 3 expand
 test_stage_pool_boundaries 4 expand
@@ -574,6 +673,7 @@ test_hot_reload_expand_and_decommission_preserve_pid() (
   verify_stage_readiness() { :; }
   configure_proxy_stage() { :; }
   verify_pools() { :; }
+  verify_pool_data_integrity() { printf 'verify %s\n' "$1" >> "${api_log}"; }
   admin_api() {
     local method="$1" path="$2" query="${3:-}" body="${4:-}"
     printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
@@ -598,6 +698,7 @@ test_hot_reload_expand_and_decommission_preserve_pid() (
   }
 
   step5_expand_pool2 >/dev/null
+  grep -Fxq 'verify step5-expand-pool2' "${api_log}" || fail "hot-reload expansion must verify object integrity"
   assert_eq "0" "$(wc -l < "${stop_log}" | tr -d ' ')" "hot-reload expand must never stop existing nodes"
   grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/enter' "${api_log}" || fail "missing maintenance/enter call"
   grep -Fq 'POST /rustfs/admin/v3/pools/config/check' "${api_log}" || fail "missing config/check call"

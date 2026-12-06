@@ -115,6 +115,12 @@ WARP_ROUNDS="${RUSTFS_WARP_ROUNDS:-1}"
 # Warp log path; empty = auto-created unique temp file (the runner user may
 # not be able to write a shared /tmp path owned by another user).
 WARP_LOG_FILE="${RUSTFS_WARP_LOG_FILE:-}"
+# Deterministic data-integrity probe objects seeded in step 4 and SHA-256
+# verified after every expand, rebalance, and decommission stage.
+PROBE_BUCKET="${RUSTFS_POOL_PROBE_BUCKET:-pool-integrity-probes}"
+PROBE_COUNT="${RUSTFS_POOL_PROBE_COUNT:-16}"
+PROBE_MANIFEST_FILE="${RUSTFS_POOL_PROBE_MANIFEST:-}"
+PROBE_MANIFEST_EPHEMERAL=0
 STORAGE_THRESHOLD=85            # stop writing when usage reaches N% (note suggests 80-85)
 POLL_INTERVAL=30                # status polling interval (seconds)
 CAPACITY_POLL_INTERVAL="${RUSTFS_CAPACITY_POLL_INTERVAL:-2}"
@@ -299,6 +305,217 @@ cleanup_runtime() {
     "${ADMIN_API_CODE_FILE}.headers" "${PROXY_API_CODE_FILE}.headers" \
     "${PROXY_API_CODE_FILE}" "${PROXY_API_TIMING_FILE}" \
     "${ADMIN_ANOMALY_FILE}" "${PROXY_ANOMALY_FILE}"
+  if [ "${PROBE_MANIFEST_EPHEMERAL:-0}" -eq 1 ] && [ -n "${PROBE_MANIFEST_FILE:-}" ]; then
+    rm -f "${PROBE_MANIFEST_FILE}"
+  fi
+}
+
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${path}" | awk '{print $1}'
+  else
+    openssl dgst -sha256 -hex "${path}" 2>/dev/null | awk '{print $NF}'
+  fi
+}
+
+ensure_probe_manifest_path() {
+  if [ -n "${PROBE_MANIFEST_FILE}" ]; then
+    return 0
+  fi
+  if [ -n "${LOG_FILE}" ] && [ -d "$(dirname "${LOG_FILE}")" ]; then
+    PROBE_MANIFEST_FILE="$(dirname "${LOG_FILE}")/pool-probe-manifest.tsv"
+    PROBE_MANIFEST_EPHEMERAL=0
+  else
+    PROBE_MANIFEST_FILE="${TMPDIR:-/tmp}/rustfs-pool-probe-manifest.$$.tsv"
+    PROBE_MANIFEST_EPHEMERAL=1
+  fi
+}
+
+s3_put_file() {
+  local bucket="$1" key="$2" file="$3"
+  local amz_date date_stamp host_port payload_hash
+  local canonical_headers signed_headers canonical_request string_to_sign
+  local scope k_date k_region k_service k_signing signature auth url code
+
+  host_port="$(endpoint_authority "${ADMIN_ENDPOINT}")"
+  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
+  date_stamp="${amz_date:0:8}"
+  payload_hash="$(sha256_file "${file}")"
+  canonical_headers="host:${host_port}
+x-amz-content-sha256:${payload_hash}
+x-amz-date:${amz_date}
+"
+  signed_headers="host;x-amz-content-sha256;x-amz-date"
+  canonical_request="PUT
+/${bucket}/${key}
+
+${canonical_headers}
+${signed_headers}
+${payload_hash}"
+  scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
+  string_to_sign="AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+$(sha256_hex "${canonical_request}")"
+  k_date="$(hmac_sha256_hex "$(hex_of_ascii "AWS4${SECRET_KEY}")" "${date_stamp}")"
+  k_region="$(hmac_sha256_hex "${k_date}" "${SIGV4_REGION}")"
+  k_service="$(hmac_sha256_hex "${k_region}" "${SIGV4_SERVICE}")"
+  k_signing="$(hmac_sha256_hex "${k_service}" "aws4_request")"
+  signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
+  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+
+  url="${ADMIN_ENDPOINT}/${bucket}/${key}"
+  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o /dev/null -w '%{http_code}' \
+    -H "Host: ${host_port}" \
+    -H "x-amz-content-sha256: ${payload_hash}" \
+    -H "x-amz-date: ${amz_date}" \
+    -H "Authorization: ${auth}" \
+    --data-binary "@${file}" \
+    -X PUT "${url}")" || code="000"
+  printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
+}
+
+s3_get_file() {
+  local bucket="$1" key="$2" out_file="$3"
+  local amz_date date_stamp host_port
+  local canonical_headers signed_headers canonical_request string_to_sign
+  local scope k_date k_region k_service k_signing signature auth url code
+
+  host_port="$(endpoint_authority "${ADMIN_ENDPOINT}")"
+  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
+  date_stamp="${amz_date:0:8}"
+  canonical_headers="host:${host_port}
+x-amz-content-sha256:UNSIGNED-PAYLOAD
+x-amz-date:${amz_date}
+"
+  signed_headers="host;x-amz-content-sha256;x-amz-date"
+  canonical_request="GET
+/${bucket}/${key}
+
+${canonical_headers}
+${signed_headers}
+UNSIGNED-PAYLOAD"
+  scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
+  string_to_sign="AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+$(sha256_hex "${canonical_request}")"
+  k_date="$(hmac_sha256_hex "$(hex_of_ascii "AWS4${SECRET_KEY}")" "${date_stamp}")"
+  k_region="$(hmac_sha256_hex "${k_date}" "${SIGV4_REGION}")"
+  k_service="$(hmac_sha256_hex "${k_region}" "${SIGV4_SERVICE}")"
+  k_signing="$(hmac_sha256_hex "${k_service}" "aws4_request")"
+  signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
+  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+
+  url="${ADMIN_ENDPOINT}/${bucket}/${key}"
+  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${out_file}" -w '%{http_code}' \
+    -H "Host: ${host_port}" \
+    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-date: ${amz_date}" \
+    -H "Authorization: ${auth}" \
+    -X GET "${url}")" || code="000"
+  printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
+}
+
+generate_probe_payload() {
+  local index="$1" size="$2" out_file="$3"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${index}" "${size}" "${out_file}" <<'PY'
+import hashlib, sys
+idx, size, out_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+written = 0
+block = 0
+with open(out_path, "wb") as fh:
+    while written < size:
+        digest = hashlib.sha256(f"rustfs-pool-probe:{idx}:{block}".encode()).digest()
+        chunk = digest[: min(len(digest), size - written)]
+        fh.write(chunk)
+        written += len(chunk)
+        block += 1
+PY
+  else
+    yes "rustfs-pool-probe-${index}-deterministic-payload" 2>/dev/null | head -c "${size}" > "${out_file}"
+  fi
+}
+
+seed_pool_probe_objects() {
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: seed ${PROBE_COUNT} deterministic SHA-256 probe objects in ${PROBE_BUCKET}"
+    return 0
+  fi
+  [[ "${PROBE_COUNT}" =~ ^[1-9][0-9]*$ ]] || die "PROBE_COUNT must be a positive integer: ${PROBE_COUNT}"
+  ensure_probe_manifest_path
+  mkdir -p "$(dirname "${PROBE_MANIFEST_FILE}")"
+  local body code tmp_dir i size key file digest actual_size
+  local sizes=(4096 16384 65536 262144)
+  body="$(admin_api PUT "/${PROBE_BUCKET}" "")"
+  code="$(admin_api_code)"
+  if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
+    die "failed to create probe bucket ${PROBE_BUCKET} (HTTP ${code}): ${body}"
+  fi
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/rustfs-pool-probes.XXXXXX")"
+  : > "${PROBE_MANIFEST_FILE}"
+  for ((i=1; i<=PROBE_COUNT; i++)); do
+    size="${sizes[$(( (i - 1) % ${#sizes[@]} ))]}"
+    key="$(printf 'probe-%02d.bin' "${i}")"
+    file="${tmp_dir}/${key}"
+    generate_probe_payload "${i}" "${size}" "${file}"
+    actual_size="$(wc -c < "${file}" | tr -d ' ')"
+    [ "${actual_size}" -eq "${size}" ] || { rm -rf "${tmp_dir}"; die "probe payload ${key} size mismatch: ${actual_size} != ${size}"; }
+    digest="$(sha256_file "${file}")"
+    [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || { rm -rf "${tmp_dir}"; die "invalid SHA-256 for probe ${key}: ${digest}"; }
+    s3_put_file "${PROBE_BUCKET}" "${key}" "${file}"
+    code="$(admin_api_code)"
+    if [ "${code}" != "200" ]; then
+      rm -rf "${tmp_dir}"
+      die "failed to seed probe object ${PROBE_BUCKET}/${key} (HTTP ${code})"
+    fi
+    printf '%s\t%s\t%s\n' "${key}" "${size}" "${digest}" >> "${PROBE_MANIFEST_FILE}"
+    rm -f "${file}"
+  done
+  rm -rf "${tmp_dir}"
+  log "seeded ${PROBE_COUNT} deterministic probe object(s) in ${PROBE_BUCKET} (manifest: ${PROBE_MANIFEST_FILE})"
+}
+
+verify_pool_data_integrity() {
+  local stage="$1"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: verify probe object SHA-256 checksums (${stage})"
+    return 0
+  fi
+  ensure_probe_manifest_path
+  [ -s "${PROBE_MANIFEST_FILE}" ] \
+    || die "probe integrity manifest missing or empty (${PROBE_MANIFEST_FILE}) at ${stage}; run step 4 first"
+  local tmp_dir key expected_size expected_sha dl_file code actual_size actual_sha verified=0
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/rustfs-pool-verify.XXXXXX")"
+  while IFS=$'\t' read -r key expected_size expected_sha; do
+    [ -n "${key}" ] || continue
+    dl_file="${tmp_dir}/${key//\//_}"
+    s3_get_file "${PROBE_BUCKET}" "${key}" "${dl_file}"
+    code="$(admin_api_code)"
+    if [ "${code}" != "200" ]; then
+      rm -rf "${tmp_dir}"
+      die "data integrity FAILED at ${stage}: GET ${PROBE_BUCKET}/${key} returned HTTP ${code}"
+    fi
+    actual_size="$(wc -c < "${dl_file}" | tr -d ' ')"
+    if [ "${actual_size}" != "${expected_size}" ]; then
+      rm -rf "${tmp_dir}"
+      die "data integrity FAILED at ${stage}: ${PROBE_BUCKET}/${key} size ${actual_size} != expected ${expected_size}"
+    fi
+    actual_sha="$(sha256_file "${dl_file}")"
+    if [ "${actual_sha}" != "${expected_sha}" ]; then
+      rm -rf "${tmp_dir}"
+      die "data integrity FAILED at ${stage}: ${PROBE_BUCKET}/${key} SHA-256 ${actual_sha} != expected ${expected_sha}"
+    fi
+    rm -f "${dl_file}"
+    verified=$((verified + 1))
+  done < "${PROBE_MANIFEST_FILE}"
+  rm -rf "${tmp_dir}"
+  [ "${verified}" -gt 0 ] || die "data integrity FAILED at ${stage}: manifest ${PROBE_MANIFEST_FILE} had 0 probe entries"
+  log "data integrity verified (${stage}): ${verified}/${verified} probe object(s) matched exact SHA-256"
 }
 
 # ==================== Admin API (SigV4-signed) ====================
@@ -418,7 +635,7 @@ $(sha256_hex "${canonical_request}")"
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_extra[@]}" \
+    ${curl_extra[@]+"${curl_extra[@]}"} \
     -X "${method}" "${url}")"; then
     curl_exit=0
   else
@@ -1439,6 +1656,7 @@ Stop writing once usage reaches 80%-85%, then continue.
 NOTE
     confirm "Data has been written and usage reached 80%-85%? Continue?"
   fi
+  seed_pool_probe_objects
 }
 
 node_service_main_pid() {
@@ -1563,6 +1781,7 @@ step5_expand_pool2() {
   verify_stage_readiness 2
   configure_proxy_stage 2
   verify_pools 2
+  verify_pool_data_integrity "step5-expand-pool2"
 }
 
 step6_rebalance() {
@@ -1572,6 +1791,7 @@ step6_rebalance() {
     start_rebalance_with_retry
   fi
   wait_rebalance
+  verify_pool_data_integrity "step6-rebalance"
 }
 
 step7_expand_pool3() {
@@ -1604,6 +1824,7 @@ step7_expand_pool3() {
   verify_stage_readiness "${#NODES[@]}"
   configure_proxy_stage "${#NODES[@]}"
   verify_pools "${pool_count}"
+  verify_pool_data_integrity "step7-expand-pool3"
 }
 
 step8_rebalance() {
@@ -1613,6 +1834,7 @@ step8_rebalance() {
     start_rebalance_with_retry
   fi
   wait_rebalance
+  verify_pool_data_integrity "step8-rebalance"
 }
 
 # Abort any stale in-flight multipart uploads in a bucket. warp is killed at
@@ -1700,19 +1922,25 @@ step9_decommission() {
     attempt=$((attempt + 1))
     sleep "${DECOMMISSION_RETRY_DELAY}"
   done
+  verify_pool_data_integrity "step9-decommission"
   if [ "${FINALIZE_DECOMMISSION}" -eq 1 ]; then
     local after_volumes="${VOLUMES_AFTER_DECOMMISSION}" expected_remaining=2
     if [ "${#NODES[@]}" -ge 4 ]; then
       after_volumes="${VOLUMES_AFTER_DECOMMISSION_4}"
       expected_remaining=3
     fi
+    local retired="${NODES[0]}" retired_endpoint="${NODE_ENDPOINTS[0]}" node
+    local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+    local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
     if [ "${HOT_RELOAD}" -eq 1 ]; then
-      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} via maintenance mode & zero-downtime hot-reload"
-      confirm "About to enter decommission maintenance mode and hot-reload surviving nodes without restarting. Continue?"
-      hot_reload_transition "decommission" "${after_volumes}" "${expected_remaining}" "${NODES[*]:1}" "" "${NODES[*]:1}"
+      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} through hot-reload on the surviving nodes"
+      confirm "About to enter decommission maintenance mode and hot-reload surviving nodes. Continue?"
+      hot_reload_transition "decommission" "${after_volumes}" "${expected_remaining}" "${NODES[*]}" "" "${NODES[*]}"
+      service_action stop "${retired}"
     else
-      log "decommission done; removing pool ${DECOMMISSION_POOL_ID} from all node configs and restarting"
-      confirm "About to update all node configs (remove the decommissioned pool) and restart services. Continue?"
+      log "decommission done; restarting the surviving nodes with the remaining pools"
+      confirm "About to stop the retired node and restart the surviving services. Continue?"
+      service_action stop "${retired}"
       for node in "${NODES[@]}"; do
         write_rustfs_config "${node}" "${after_volumes}"
       done
@@ -1721,9 +1949,11 @@ step9_decommission() {
         wait_service_active "${node}"
       done
     fi
+    (NODES=("${retired}"); NODE_ENDPOINTS=("${retired_endpoint}"); assert_node_not_ready 0)
     verify_stage_readiness "${#NODES[@]}"
     configure_proxy_stage "${#NODES[@]}"
     verify_pools "${expected_remaining}"
+    verify_pool_data_integrity "step9-decommission-finalized"
   fi
 }
 
@@ -1737,15 +1967,17 @@ step10_survivor_metadata() {
   log "step 10: surviving-pool metadata writes after pool removal"
   if [ "${FINALIZE_DECOMMISSION}" -ne 1 ]; then
     log "step 10 skipped: --finalize-decommission is off, no pool was removed"
-    emit_step_result 10 "surviving-pool metadata writes after removal" "SKIP"
+    STEP_LAST_STATUS="SKIP"
     return 0
   fi
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: step 10 survivor metadata checks"
-    emit_step_result 10 "surviving-pool metadata writes after removal" "PASS"
+    STEP_LAST_STATUS="PASS"
     return 0
   fi
   local body ids probe_bucket="pool-step10-survivor" code node found
+  local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
+  local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
   # (a) pool ids must stay unique after the removal (the stale-id bug also
   # collided a re-added pool with the survivor's id).
   body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
@@ -1787,11 +2019,7 @@ step10_survivor_metadata() {
     wait_service_active "${node}"
   done
   verify_stage_readiness "${#NODES[@]}"
-  if [ "${#NODES[@]}" -ge 4 ]; then
-    verify_pools 3
-  else
-    verify_pools 2
-  fi
+  verify_pools "${#NODES[@]}"
   body="$(admin_api PUT "/${probe_bucket}" "")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
@@ -1803,7 +2031,7 @@ step10_survivor_metadata() {
     die "post-restart delete-bucket returned HTTP ${code} (rustfs#8726): ${body}"
   fi
   log "step 10 OK: survivors accept metadata writes across a restart"
-  emit_step_result 10 "surviving-pool metadata writes after removal" "PASS"
+  STEP_LAST_STATUS="PASS"
 }
 
 # ==================== CLI parsing ====================
@@ -1878,7 +2106,7 @@ run_steps() {
   local step desc
   # Step descriptions mirror the stepN_* bodies; the workflow report renders
   # them next to each step's result.
-  local -A STEP_DESC=(
+  local -a STEP_DESC=(
     [1]="download package on all nodes"
     [2]="install the RustFS service on all nodes"
     [3]="start the first pool on ${NODES[0]}"
@@ -1893,6 +2121,7 @@ run_steps() {
   for step in "${SELECTED_STEPS[@]}"; do
     CURRENT_STEP_NUM="${step}"
     CURRENT_STEP_DESC="${STEP_DESC[${step}]:-step ${step}}"
+    STEP_LAST_STATUS="PASS"
     case "${step}" in
       1) desc="${STEP_DESC[1]}"; step1_download ;;
       2) desc="${STEP_DESC[2]}"; step2_install ;;
@@ -1907,8 +2136,12 @@ run_steps() {
       *) die "unknown step: ${step}" ;;
     esac
     CURRENT_STEP_NUM=""
-    log "step ${step} completed"
-    emit_step_result "${step}" "${desc}" "PASS"
+    if [ "${STEP_LAST_STATUS}" = "SKIP" ]; then
+      log "step ${step} skipped"
+    else
+      log "step ${step} completed"
+    fi
+    emit_step_result "${step}" "${desc}" "${STEP_LAST_STATUS}"
     if [ "${step}" = "2" ]; then
       emit_version_line
     fi
@@ -1916,7 +2149,7 @@ run_steps() {
   # Verdict line: only emitted when the full pipeline was selected and every
   # step passed (any failing step dies, so reaching here means success).
   local want_all=1 s
-  for s in 1 2 3 4 5 6 7 8 9; do
+  for s in 1 2 3 4 5 6 7 8 9 10; do
     [[ " ${SELECTED_STEPS[*]} " == *" ${s} "* ]] || want_all=0
   done
   if [ "${want_all}" -eq 1 ]; then

@@ -229,18 +229,24 @@ finish_log_capture() {
 }
 
 suite_exit() {
-  local exit_code="${1:-$?}"
+  local exit_code="${1:-$?}" interrupted_validation=0 cleanup_status=PASS
   trap - EXIT INT TERM
   trap '' PIPE
   if [ "${CASE_ACTIVE:-0}" -eq 1 ] && declare -F case_cleanup >/dev/null 2>&1; then
     case_cleanup "signal-or-exit" >> "${TEST_TMP}/test.out" 2>&1 || true
   fi
   if [ "${VALIDATION_ENV_ACTIVE:-0}" -eq 1 ]; then
+    interrupted_validation=1
     VALIDATION_ENV_ACTIVE=0
-    env_teardown "${CURRENT_TOPOLOGY}" || exit_code=1
+    env_teardown "${CURRENT_TOPOLOGY}" || cleanup_status=FAIL
   fi
-  if declare -F mqtt_stop >/dev/null; then mqtt_stop || exit_code=1; fi
-  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || exit_code=1; fi
+  if declare -F mqtt_stop >/dev/null; then mqtt_stop || cleanup_status=FAIL; fi
+  if declare -F mqtt_broker_stop >/dev/null; then mqtt_broker_stop || cleanup_status=FAIL; fi
+  if [ "${interrupted_validation}" -eq 1 ]; then
+    validation_write_result INFRA_ERROR "validation stopped before the case finished" "${cleanup_status}" || exit_code=1
+    [ "${exit_code}" -ne 0 ] || exit_code=1
+  fi
+  [ "${cleanup_status}" = PASS ] || exit_code=1
   if finish_log_capture "${exit_code}"; then
     exit_code=0
   else
@@ -249,7 +255,7 @@ suite_exit() {
     # (a straggler producer holding the FIFO write end) says nothing about the
     # suite result - the case verdicts already carry the product signal. A red
     # run with all-green cases is noise (see the 09-21 run 35560597650).
-    if [ "${exit_code}" -eq 124 ]; then
+    if [ "${exit_code}" -eq 124 ] && [ "${interrupted_validation}" -eq 0 ] && [ "${cleanup_status}" = PASS ]; then
       log "log capture helper timed out; suite result stands"
       exit_code=0
     fi
@@ -297,6 +303,8 @@ MQTT_MODE="${RUSTFS_TIER_MQTT_MODE:-auto}"
 MQTT_BROKER="tcp://${HEAL_IP}:${MQTT_PORT}"
 MQTT_TOPIC="rustfs/events"
 MQTT_SUB_PID=""
+MQTT_READER_PID=""
+MQTT_STREAM_DIR=""
 MQTT_BROKER_OWNED=0
 MQTT_DOCKER=(docker)
 MQTT_CIDFILE=""
@@ -708,12 +716,17 @@ wait_service_active() {
   die "${node}: timed out waiting for ${RUSTFS_SERVICE} (${SERVICE_TIMEOUT}s)"
 }
 
+case_uses_mqtt() {
+  case "${VALIDATION_CASE}" in
+    tiering.transition-and-restore|events.delivery|audit.request-correlation) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 rustfs_config_body() {
   local volumes="$1"
   local mqtt_enabled=true
-  if [ "${VALIDATION_CASE}" = events.delivery ] || [ "${VALIDATION_CASE}" = audit.request-correlation ]; then
-    mqtt_enabled=false
-  fi
+  case_uses_mqtt || mqtt_enabled=false
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -943,6 +956,13 @@ get_first_arn() {
   printf '%s' "${arn}"
 }
 
+get_mqtt_arn() {
+  local raw arn
+  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  arn="$(printf '%s' "${raw}" | jq -r '.[] | select(test("mqtt"; "i")) | .' 2>/dev/null | head -1)"
+  printf '%s' "${arn}"
+}
+
 # ==================== Webhook receiver + MQTT subscriber (heal-local) ====================
 
 receiver_install() {
@@ -1101,18 +1121,31 @@ mqtt_start() {
   local diagnostic="${RESULT_LOG_DIR}/mqtt-${CURRENT_TOPOLOGY:-preflight}.log"
   : > "${MQTT_EVENTS}"
   : > "${diagnostic}"
+  MQTT_STREAM_DIR="$(mktemp -d "$TEST_TMP/mqtt-stream.XXXXXX")" || die "cannot create MQTT capture directory"
+  mkfifo "$MQTT_STREAM_DIR/input" || die "cannot create MQTT capture pipe"
+  # A readiness retry can arrive after the first acknowledgement. Route every
+  # probe here so real events on either side of readiness stay in the journal.
+  (
+    while IFS= read -r line; do
+      if [[ "$line" == "$probe_topic $RUN_TOKEN" ]]; then
+        : > "$MQTT_STREAM_DIR/ready"
+      elif [[ "$line" != "$probe_topic "* ]]; then
+        printf '%s\n' "$line"
+      fi
+    done
+  ) < "$MQTT_STREAM_DIR/input" >> "${MQTT_EVENTS}" &
+  MQTT_READER_PID=$!
   mosquitto_sub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${MQTT_TOPIC}" -t "${probe_topic}" -v \
-    >> "${MQTT_EVENTS}" 2>> "${diagnostic}" &
+    > "$MQTT_STREAM_DIR/input" 2>> "${diagnostic}" &
   MQTT_SUB_PID=$!
   echo "${MQTT_SUB_PID}" > "${MQTT_PIDFILE}"
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
+    if ! kill -0 "${MQTT_SUB_PID}" 2>/dev/null || ! kill -0 "$MQTT_READER_PID" 2>/dev/null; then
       die "MQTT subscriber exited before readiness at ${MQTT_BROKER}; see ${diagnostic}"
     fi
     run_bounded 2 mosquitto_pub -h "${HEAL_IP}" -p "${MQTT_PORT}" -t "${probe_topic}" -m "${RUN_TOKEN}" \
       >> "${diagnostic}" 2>&1 || true
-    if grep -Fxq "${probe_topic} ${RUN_TOKEN}" "${MQTT_EVENTS}" && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
-      : > "${MQTT_EVENTS}"
+    if [ -f "$MQTT_STREAM_DIR/ready" ] && kill -0 "${MQTT_SUB_PID}" 2>/dev/null; then
       log "MQTT publish/subscribe readiness passed at ${MQTT_BROKER}"
       return 0
     fi
@@ -1122,15 +1155,33 @@ mqtt_start() {
 }
 
 mqtt_stop() {
+  local status=0 deadline
   if [ -n "${MQTT_SUB_PID:-}" ]; then
     kill "${MQTT_SUB_PID}" 2>/dev/null || true
-    local deadline=$((SECONDS + 2))
+    deadline=$((SECONDS + 2))
     while kill -0 "${MQTT_SUB_PID}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do sleep 0.1; done
     kill -KILL "${MQTT_SUB_PID}" 2>/dev/null || true
     wait "${MQTT_SUB_PID}" 2>/dev/null || true
     MQTT_SUB_PID=""
   fi
+  if [ -n "$MQTT_READER_PID" ]; then
+    # Drain the pipe after stopping its writer. An interruption before the
+    # subscriber opens it must also have a bounded cleanup path.
+    deadline=$((SECONDS + 2))
+    while kill -0 "$MQTT_READER_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+    if kill -0 "$MQTT_READER_PID" 2>/dev/null; then
+      kill -KILL "$MQTT_READER_PID" 2>/dev/null || true
+    fi
+    wait "$MQTT_READER_PID" 2>/dev/null || status=1
+    MQTT_READER_PID=""
+  fi
+  if [ -n "$MQTT_STREAM_DIR" ]; then
+    rm -f -- "$MQTT_STREAM_DIR/input" "$MQTT_STREAM_DIR/ready"
+    rmdir -- "$MQTT_STREAM_DIR" || return 1
+    MQTT_STREAM_DIR=""
+  fi
   [ -z "${MQTT_PIDFILE:-}" ] || rm -f -- "${MQTT_PIDFILE}"
+  return "$status"
 }
 
 capture_module_startup_diagnostics() {
@@ -1164,8 +1215,10 @@ events_reset() {
 
 notify_count() { wc -l < "${NOTIFY_EVENTS}" 2>/dev/null || echo 0; }
 audit_count()  { wc -l < "${AUDIT_EVENTS}" 2>/dev/null || echo 0; }
+mqtt_count()   { wc -l < "${MQTT_EVENTS}" 2>/dev/null || echo 0; }
 notify_grep()  { grep -E "$1" "${NOTIFY_EVENTS}" 2>/dev/null | head -20; }
 audit_grep()   { grep -E "$1" "${AUDIT_EVENTS}" 2>/dev/null | head -20; }
+mqtt_grep()    { grep -E "$1" "${MQTT_EVENTS}" 2>/dev/null | head -20; }
 
 # Wait until the notify log contains at least n lines matching the pattern.
 wait_notify() {
@@ -1176,6 +1229,17 @@ wait_notify() {
   done
   echo "timed out waiting for notify events (want ${n} matching ${pattern}); have:"
   tail -5 "${NOTIFY_EVENTS}" 2>/dev/null | sed 's/^/    | /'
+  return 1
+}
+
+wait_mqtt() {
+  local n="$1" pattern="${2:-.}" waited=0
+  while [ "${waited}" -lt 300 ]; do
+    if [ "$(grep -cE "${pattern}" "${MQTT_EVENTS}" 2>/dev/null || true)" -ge "${n}" ]; then return 0; fi
+    sleep 2; waited=$((waited+2))
+  done
+  echo "timed out waiting for mqtt events (want ${n} matching ${pattern}); have:"
+  tail -5 "${MQTT_EVENTS}" 2>/dev/null | sed 's/^/    | /'
   return 1
 }
 
@@ -1221,7 +1285,7 @@ resolve_topology() {
 env_setup() {
   local topo="$1" url script
   resolve_topology "${topo}"
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
+  if case_uses_mqtt; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
   url="$(resolve_package_url)"
   log "environment setup: topology=${topo} source=${SOURCE_NODE} target=${TARGET_NODE} endpoint=${ENDPOINT}"
   API_ENDPOINT="${ENDPOINT}"
@@ -1287,7 +1351,7 @@ EOF
       || die "failed to create unique warm-tier bucket ${TIER_BUCKET}: ${AWS_OUT}"
     if [ "${VALIDATION_CASE}" != tiering.transition-and-restore ]; then
       receiver_start
-      if [ "${VALIDATION_CASE}" != events.delivery ] && [ "${VALIDATION_CASE}" != audit.request-correlation ]; then
+      if case_uses_mqtt; then
         mqtt_start
       fi
       # EVT and AUD use the API-managed module switches.
@@ -1719,17 +1783,23 @@ validation_evidence_items() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3"
+  local profile=lifecycle-b
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile lifecycle-b
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
   if [ "${verdict}" != RUNNING ]; then
     args+=(--candidate-manifest "${VALIDATION_CANDIDATE_MANIFEST}"
       --rc-bin "${RC_BIN}" --testing-commit "${VALIDATION_TESTING_COMMIT}"
-      --binary-sha256 "${VALIDATION_BINARY_SHA256}"
-      --evidence "evidence/${VALIDATION_CASE}/test.log"
-      --evidence "evidence/${VALIDATION_CASE}/suite-result.json")
+      --binary-sha256 "${VALIDATION_BINARY_SHA256}")
+    local artifact
+    for artifact in test.log suite-result.json; do
+      if [ "${verdict}" != INFRA_ERROR ] || [ -f "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/${artifact}" ]; then
+        args+=(--evidence "evidence/${VALIDATION_CASE}/${artifact}")
+      fi
+    done
   fi
   if [ "${verdict}" = PASS ]; then
     local item
@@ -2427,37 +2497,85 @@ test_tier102() {
   # invalid credentials must be rejected by the connectivity check
   add_tier rustfs BADTIER "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "wrong-key" "wrong-secret"
   if [ "${RC_CODE}" -eq 0 ]; then
-    echo "note: tier add with invalid credentials succeeded (no verify on add); removing"
-  else
-    printf '%s' "${RC_OUT}" | grep -qiE 'credential|verify|denied|invalid|401|403' || { echo "unexpected error for bad creds: ${RC_OUT}"; return 1; }
+    remove_tier BADTIER || true
+    echo "tier add with invalid credentials unexpectedly succeeded"
+    return 1
   fi
+  printf '%s' "${RC_OUT}" | grep -qiE 'credential|verify|denied|invalid|401|403' || { remove_tier BADTIER || true; echo "unexpected error for bad creds: ${RC_OUT}"; return 1; }
   # A failed tier add can leave a partial tier entry behind; clean it so later
   # tier mutations are not poisoned ("missing field prefix").
   remove_tier BADTIER || true
 }
 
 test_tier103() {
+  # Rotate to a genuinely distinct service account on the target cluster, verify
+  # the rotated credentials work for a real transition, then restore root creds.
+  local sa_body sa_code sa_ak sa_sk tier_body tier_code health_code status=0
+  sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
+  sa_code="$(admin_api_code)"
+  [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code})"; return 1; }
+  sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
+  sa_sk="$(printf '%s' "${sa_body}" | jq -r '.credentials.secretKey // empty')"
+  if [ -z "${sa_ak}" ] || [ -z "${sa_sk}" ] || [ "${sa_ak}" = "${ACCESS_KEY}" ] || [ "${sa_sk}" = "${SECRET_KEY}" ]; then
+    echo "target service account did not return distinct credentials"
+    return 1
+  fi
+
+  rc_run ilm tier edit "${TIER_NAME}" local --access-key "${sa_ak}" --secret-key "${sa_sk}"
+  if ! assert_rc_ok; then
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    return 1
+  fi
+  admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "" >/dev/null; health_code="$(admin_api_code)"
+  tier_body="$(admin_api GET /rustfs/admin/v3/tier "")"; tier_code="$(admin_api_code)"
+  if [ "${health_code}" != "200" ] || [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | jq -e \
+      --arg name "${TIER_NAME}" --arg key "${sa_ak}" '
+        map(select(.type == "rustfs" and .rustfs.name == $name))
+        | length == 1 and (.[0].rustfs | .accessKey == $key and .secretKey == "REDACTED")
+      ' >/dev/null 2>&1; then
+    echo "rotated tier failed verification (health HTTP ${health_code}, configuration HTTP ${tier_code})"
+    rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    return 1
+  fi
+
+  # verify the edited tier works end-to-end with the rotated credentials.
+  new_bucket "t103-b1" || status=1
+  if [ "${status}" -eq 0 ]; then
+    make_test_file ${TEST_TMP}/tier-f1 1048576
+    aws_run s3api put-object --bucket t103-b1 --key f1 --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || status=1
+  fi
+  if [ "${status}" -eq 0 ]; then
+    rc_run ilm rule add local/t103-b1 --storage-class "${TIER_NAME}" --transition-days 0
+    assert_rc_ok || status=1
+  fi
+  if [ "${status}" -eq 0 ]; then
+    local out job
+    out="$(run_transition t103-b1)" || status=1
+    if [ "${status}" -eq 0 ]; then
+      job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+      if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || status=1; fi
+    fi
+  fi
+  if [ "${status}" -eq 0 ]; then
+    local waited=0
+    while [ "${waited}" -lt 120 ]; do
+      aws_run s3api head-object --bucket t103-b1 --key f1
+      if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
+      sleep 3; waited=$((waited+3))
+    done
+    if [ "${waited}" -ge 120 ]; then
+      echo "object not transitioned after credential rotation: ${AWS_OUT}"
+      status=1
+    fi
+  fi
+  rm_bucket t103-b1 || true
+  # Restore root credentials on the shared tier and remove temporary target SA.
   rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
-  assert_rc_ok || return 1
-  # verify the edited tier still works end-to-end via a transition.
-  new_bucket "t103-b1" || return 1
-  make_test_file ${TEST_TMP}/tier-f1 1048576
-  aws_run s3api put-object --bucket t103-b1 --key f1 --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  rc_run ilm rule add local/t103-b1 --storage-class "${TIER_NAME}" --transition-days 0
-  assert_rc_ok || return 1
-  local out job
-  out="$(run_transition t103-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
-  if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
-  local waited=0
-  while [ "${waited}" -lt 120 ]; do
-    aws_run s3api head-object --bucket t103-b1 --key f1
-    if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
-    sleep 3; waited=$((waited+3))
-  done
-  [ "${waited}" -lt 120 ] || { echo "object not transitioned after edit: ${AWS_OUT}"; return 1; }
-  rm_bucket t103-b1
+  assert_rc_ok || status=1
+  API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+  return "${status}"
 }
 
 test_tier104() {
@@ -2624,34 +2742,62 @@ test_tier107() {
 }
 
 test_tier108() {
-  new_bucket "t108-b1" || return 1
-  aws_run s3api put-bucket-versioning --bucket t108-b1 --versioning-configuration Status=Enabled
-  assert_aws_ok || return 1
-  make_test_file ${TEST_TMP}/tier-f1 65536
-  aws_run s3api put-object --bucket t108-b1 --key f --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  local vid1
-  vid1="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId')"
-  aws_run s3api put-object --bucket t108-b1 --key f --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  local vid2
-  vid2="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId')"
-  rc_run ilm rule add local/t108-b1 --noncurrent-transition-days 0 --noncurrent-transition-storage-class "${TIER_NAME}"
+  local token="${RUN_TOKEN//-/}" source="t108-${RUN_TOKEN}-src" remote="t108-${RUN_TOKEN}-remote"
+  local tier="T108R${token}" key_id v1 v2 out job pass identity first_identity="" first_sha="" remote_sha remote_bytes waited
+  local -a probe=(python3 "${SCRIPT_DIR}/scripts/encrypted_version_reads.py")
+  new_remote_bucket "${remote}" || return 1
+  wait_remote_state "${remote}" "" empty || return 1
+  add_tier rustfs "${tier}" "${TARGET_ENDPOINT}" "${remote}" "${ACCESS_KEY}" "${SECRET_KEY}"
   assert_rc_ok || return 1
-  local out job
-  out="$(run_transition t108-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
-  if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
-  local waited=0
-  while [ "${waited}" -lt 120 ]; do
-    aws_run s3api head-object --bucket t108-b1 --key f --version-id "${vid1}"
-    if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then break; fi
-    sleep 3; waited=$((waited+3))
+  new_bucket "${source}" || return 1
+  aws_run s3api put-bucket-versioning --bucket "${source}" --versioning-configuration Status=Enabled
+  assert_aws_ok || return 1
+  rc_run admin kms key create local --name "t108-${token}" --tag env=ci --json
+  assert_rc_ok || return 1
+  key_id="$(jq -er '.key_id // .KeyId // .data.key_id // .result.key_id | strings | select(length > 0)' <<< "${RC_OUT}")" || return 1
+  v1="$("${probe[@]}" put "${ENDPOINT}" "${source}" "${key_id}" v1)" || return 1
+  v2="$("${probe[@]}" put "${ENDPOINT}" "${source}" "${key_id}" v2)" || return 1
+  [ "${v1}" != "${v2}" ] || { echo "overwrite reused VersionId"; return 1; }
+  "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v1 --version "${v1}" || return 1
+  rc_run ilm rule add "local/${source}" --noncurrent-transition-days 0 --noncurrent-transition-storage-class "${tier}"
+  assert_rc_ok || return 1
+
+  for pass in 1 2; do
+    out="$(run_transition "${source}")" || return 1
+    job="$(jq -r '.job_id // empty' <<< "${out}")" || return 1
+    if [ -n "${job}" ]; then out="$(wait_transition_job_terminal "${job}")" || return 1; fi
+    jq -e '(.status // .state) as $state | (.report | type == "object") and
+      (.report.transition_failed // 0) == 0 and (.report.tier_failure // 0) == 0 and
+      (.report.skipped_queue_full // 0) == 0 and (.report.skipped_queue_closed // 0) == 0 and
+      (.report.skipped_queue_timeout // 0) == 0 and
+      ($state == "completed" or ($state == "partial" and (.report.skipped_already_in_flight // 0) > 0))' \
+      <<< "${out}" >/dev/null || { echo "transition run failed: ${out}"; return 1; }
+    waited=0
+    while [ "${waited}" -lt 120 ]; do
+      aws_run s3api head-object --bucket "${source}" --key object --version-id "${v1}"
+      if [ "${AWS_CODE}" -eq 0 ] && jq -e --arg tier "${tier}" --arg version "${v1}" \
+        '.StorageClass == $tier and .VersionId == $version' <<< "${AWS_OUT}" >/dev/null; then break; fi
+      sleep 3; waited=$((waited+3))
+    done
+    [ "${waited}" -lt 120 ] || { echo "historical version ${v1} did not transition to ${tier}"; return 1; }
+    wait_remote_state "${remote}" "" nonempty || return 1
+    read_remote_tier_keys "${remote}" || return 1
+    identity="$(jq -er 'select(length == 1) | .[0]' <<< "${REMOTE_TIER_KEYS}")" \
+      || { echo "expected exactly one physical remote object: ${REMOTE_TIER_KEYS}"; return 1; }
+    aws_target_run_with_timeout "${REMOTE_PROBE_TIMEOUT}" s3api get-object --bucket "${remote}" --key "${identity}" "${TEST_TMP}/tier108-remote.bin"
+    assert_aws_ok || return 1
+    [ -s "${TEST_TMP}/tier108-remote.bin" ] || { echo "cold object is empty"; return 1; }
+    remote_bytes="$(wc -c < "${TEST_TMP}/tier108-remote.bin")"
+    jq -e --argjson bytes "${remote_bytes}" '.ContentLength == $bytes' <<< "${AWS_OUT}" >/dev/null || return 1
+    remote_sha="$(sha256_file "${TEST_TMP}/tier108-remote.bin")" || return 1
+    [[ "${remote_sha}" =~ ^[0-9a-f]{64}$ ]] || { echo "cold object digest unavailable"; return 1; }
+    if [ "${pass}" -eq 1 ]; then first_identity="${identity}"; first_sha="${remote_sha}"; fi
+    [ "${identity}" = "${first_identity}" ] && [ "${remote_sha}" = "${first_sha}" ] || { echo "retry replaced the remote object"; return 1; }
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v1 --version "${v1}" --storage-class "${tier}" || return 1
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v2 --version "${v2}" || return 1
+    "${probe[@]}" verify "${ENDPOINT}" "${source}" "${key_id}" v2 --version "${v2}" --latest || return 1
+    echo "transition pass ${pass}: cold version ${v1} at ${remote}/${identity} (sha256=${remote_sha}), hot version ${v2}"
   done
-  [ "${waited}" -lt 120 ] || { echo "noncurrent version not transitioned: ${AWS_OUT}"; return 1; }
-  aws_run s3api head-object --bucket t108-b1 --key f --version-id "${vid2}"
-  if printf '%s' "${AWS_OUT}" | grep -q "${TIER_NAME}"; then echo "current version unexpectedly transitioned: ${AWS_OUT}"; return 1; fi
-  rm_bucket t108-b1
 }
 
 test_tier109() {
@@ -3013,6 +3159,21 @@ test_evt103() {
   notify_grep "ObjectCreated" | grep -q "evt103-b1" || { echo "event missing bucket: $(notify_grep 'ObjectCreated')"; return 1; }
   notify_grep "ObjectCreated" | grep -q "a/b.txt" || { echo "event missing key: $(notify_grep 'ObjectCreated')"; return 1; }
   notify_grep "ObjectCreated" | grep -qiE 'etag|size|region' || { echo "event missing fields: $(notify_grep 'ObjectCreated')"; return 1; }
+  # Also exercise live MQTT delivery when the MQTT broker/subscriber is active
+  if [ -z "${VALIDATION_CASE}" ]; then
+    local mqtt_arn
+    mqtt_arn="$(get_mqtt_arn)"
+    [ -n "${mqtt_arn}" ] || { echo "MQTT target ARN missing despite active MQTT broker"; rm_bucket evt103-b1; return 1; }
+    rc_run event add local/evt103-b1 "${mqtt_arn}" --event s3:ObjectCreated:*
+    assert_rc_ok || { rm_bucket evt103-b1; return 1; }
+    events_reset
+    aws_run s3api put-object --bucket evt103-b1 --key mqtt/c.txt --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || { rm_bucket evt103-b1; return 1; }
+    aws_run s3api put-object --bucket evt103-b1 --key poke-mqtt-103 --body ${TEST_TMP}/tier-f1
+    assert_aws_ok || { rm_bucket evt103-b1; return 1; }
+    wait_mqtt 1 "evt103-b1" || { rm_bucket evt103-b1; return 1; }
+    mqtt_grep "evt103-b1" | grep -q "mqtt/c.txt" || { echo "MQTT event missing key mqtt/c.txt: $(mqtt_grep 'evt103-b1')"; rm_bucket evt103-b1; return 1; }
+  fi
   rm_bucket evt103-b1
 }
 
@@ -3254,6 +3415,11 @@ test_aud101() {
   body="$(admin_api GET /rustfs/admin/v3/audit/target/list "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "GET audit target list -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -q "audit1" || { echo "audit1 not listed: ${body}"; return 1; }
+  admin_api DELETE "/rustfs/admin/v3/audit/target/audit_webhook/audit1/reset" "" >/dev/null
+  [ "$(admin_api_code)" = "200" ] || { echo "resetting audit1 returned HTTP $(admin_api_code)"; return 1; }
+  body="$(admin_api GET "/rustfs/admin/v3/audit/target/list" "")"
+  [ "$(admin_api_code)" = "200" ] && ! printf '%s' "${body}" | grep -q '"audit1"' \
+    || { echo "audit1 is still registered or the listing failed"; return 1; }
 }
 
 test_aud102() {
@@ -3332,17 +3498,27 @@ test_aud106() {
   events_reset
   make_test_file ${TEST_TMP}/tier-f1 65536
   aws_run s3api put-object --bucket aud106-b1 --key f1 --body ${TEST_TMP}/tier-f1
-  assert_aws_ok || return 1
-  sleep 3
-  # authorization headers must be redacted; target tokens must never appear
+  assert_aws_ok || { rm_bucket aud106-b1; return 1; }
+  # Exercise presigned GET so query-string X-Amz-Signature redaction is tested too.
+  local presigned_url presign_code
+  presigned_url="$(aws --endpoint-url "${ENDPOINT}" --region "${REGION}" s3 presign "s3://aud106-b1/f1" --expires-in 300)"
+  [ -n "${presigned_url}" ] || { echo "failed to generate presigned URL for aud106"; rm_bucket aud106-b1; return 1; }
+  presign_code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o /dev/null -w '%{http_code}' "${presigned_url}")" || presign_code="000"
+  [ "${presign_code}" = "200" ] || { echo "presigned GET returned HTTP ${presign_code}"; rm_bucket aud106-b1; return 1; }
+  wait_audit 2 "aud106-b1" || { rm_bucket aud106-b1; return 1; }
+  [ "$(audit_count)" -gt 0 ] || { echo "no audit events captured before redaction checks"; rm_bucket aud106-b1; return 1; }
+  # authorization headers, query signatures, and target tokens must be redacted
   if grep -qE '"authorization":"[^*]' "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit leaks raw authorization header:"; grep -oE '"authorization":"[^"]*"' "${AUDIT_EVENTS}" | head -2; return 1
+    echo "audit leaks raw authorization header:"; grep -oE '"authorization":"[^"]*"' "${AUDIT_EVENTS}" | head -2; rm_bucket aud106-b1; return 1
+  fi
+  if grep -qiE 'X-Amz-Signature=[0-9a-f]{16,}|"X-Amz-Signature"[[:space:]]*:[[:space:]]*"[0-9a-f]{16,}"' "${AUDIT_EVENTS}" 2>/dev/null; then
+    echo "audit leaks raw X-Amz-Signature:"; grep -iE 'X-Amz-Signature' "${AUDIT_EVENTS}" | head -2; rm_bucket aud106-b1; return 1
   fi
   if grep -q "${NOTIFY_TOKEN}\|${AUDIT_TOKEN}" "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit leaks target auth token"; return 1
+    echo "audit leaks target auth token"; rm_bucket aud106-b1; return 1
   fi
   if grep -qiE '"secretkey"[^:]*:[[:space:]]*"[^"*]' "${AUDIT_EVENTS}" 2>/dev/null; then
-    echo "audit may contain sensitive fields:"; grep -iE 'secret' "${AUDIT_EVENTS}" | head -3; return 1
+    echo "audit may contain sensitive fields:"; grep -iE 'secret' "${AUDIT_EVENTS}" | head -3; rm_bucket aud106-b1; return 1
   fi
   rm_bucket aud106-b1
 }
@@ -3467,7 +3643,7 @@ main() {
   need_cmd python3 "Python 3 (path canonicalization and receiver)"
   need_cmd curl "HTTP client"
   need_cmd openssl "OpenSSL (SigV4)"
-  if [ -z "${VALIDATION_CASE}" ]; then
+  if case_uses_mqtt; then
     need_cmd mosquitto_sub "mosquitto clients"
     need_cmd mosquitto_pub "mosquitto clients"
   fi
@@ -3484,7 +3660,7 @@ main() {
   log "rc: path=${RC_BIN} version=${RC_VERSION} sha256=${RC_SHA256:-dry-run} config=${RC_CONFIG_DIR}"
 
   # Fail dependency preflight before purging packages, data, or server logs.
-  if [ -z "${VALIDATION_CASE}" ]; then mqtt_prepare; fi
+  if case_uses_mqtt; then mqtt_prepare; fi
   receiver_install
   local overall_fail=0 topo
   for topo in "${SELECTED_TOPOLOGIES[@]}"; do
@@ -3496,11 +3672,22 @@ main() {
     fi
     env_setup "${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${SOURCE_NODE}" | awk '{print $1}')"
+      VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${SOURCE_NODE}" | awk '{print $1}')"
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+        RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+      fi
     fi
     PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
     if [[ "${VALIDATION_CASE}" == source-procedure.tier.* ]]; then
+      case "${VALIDATION_SOURCE_CASE_ID}" in
+        TIER-102|TIER-103|TIER-106|TIER-111)
+          add_tier rustfs "${TIER_NAME}" "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "${ACCESS_KEY}" "${SECRET_KEY}"
+          assert_rc_ok "create source procedure tier" || die "failed to prepare ${TIER_NAME}"
+          ;;
+      esac
       run_all_tests
     elif [ -n "${VALIDATION_CASE}" ]; then
       case "${VALIDATION_CASE}" in

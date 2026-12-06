@@ -28,6 +28,7 @@ try:
     from .scopes import verify_parts
     from .stop import idle_fleet
     from . import orphan
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
     from heal_workload import Recorder, verify_seed
@@ -40,6 +41,7 @@ except ImportError:
     from scopes import verify_parts
     from stop import idle_fleet
     import orphan
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = 'heal.admin-option-contract'
@@ -532,7 +534,10 @@ def run_instance(args, topology, nodes, branch, fixture, phase):
     directory = args.evidence / topology / branch / fixture / phase
     directory.mkdir(parents=True)
     candidate = json.loads(args.candidate.read_text())
-    require(candidate['source_sha'] == REFERENCE['candidateCommit'], 'A10 option contract is not reviewed for this candidate')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), (REFERENCE['candidateCommit'],),
+        'A10 option contract is not reviewed for this candidate',
+    )
     run_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-{topology.lower()}"
     is_orphan = branch == 'remove-true'
     runtime = 'orphan-preserve' if is_orphan else 'scope-isolation' if topology == 'H2' else 'manual'
@@ -549,11 +554,14 @@ def run_instance(args, topology, nodes, branch, fixture, phase):
         'maxInventoryBytes': 512 * 1024**2}
     baseline_options, selected_options = paired_options(branch)
     options = baseline_options if phase == 'baseline' else selected_options
-    fleet.record('A10-source-bound-contract', {**REFERENCE, 'branch': branch, 'fixture': fixture, 'phase': phase,
+    contract_record = {**REFERENCE, 'branch': branch, 'fixture': fixture, 'phase': phase,
         'baselineOptions': baseline_options, 'selectedOptions': selected_options,
         'singleLogicalFieldDelta': 'pool/set selector pair' if branch.startswith('selector-') else branch,
         'registeredExecutionPhases': source_phases(branch),
-        'baselineExecutionRequired': branch != 'remove-true'})
+        'baselineExecutionRequired': branch != 'remove-true'}
+    if not pin['reviewedCandidate']:
+        contract_record.update(candidateCommit=candidate['source_sha'], candidatePinMode=pin['candidatePinMode'])
+    fleet.record('A10-source-bound-contract', contract_record)
     fleet.record('binding', binding)
     fleet.record('inspector-build', verify_inspector(args.tool_directory, candidate))
     probe, active, recorder = Probe(binding), [], None

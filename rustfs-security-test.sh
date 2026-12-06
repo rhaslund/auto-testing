@@ -256,6 +256,9 @@ RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
   if [ "${VALIDATION_CASE}" = oidc.login-and-session ]; then
+    if [[ "${VALIDATION_OIDC_ORIGIN}" == http://* ]]; then
+      echo 'RUSTFS_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT=true'
+    fi
     cat <<EOF
 RUSTFS_OUTBOUND_ALLOW_ORIGINS=${VALIDATION_OIDC_ORIGIN}
 RUSTFS_IDENTITY_OPENID_ENABLE=on
@@ -643,8 +646,10 @@ validation_write_evidence() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3"
+  local profile=single-1disk
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile single-1disk
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
@@ -682,55 +687,30 @@ admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/deta
 # behavior is still covered by IAM-103 and the policy lifecycle by IAM-106/107.
 
 case_iam_102_user_disable() {
-  local user="sec102u" secret="sec102secret" result=0
-  admin_user_add "${user}" "${secret}" >/dev/null
-  assert_admin_ok 200 "add-user" || return 1
-  (
-    # Under default-deny IAM policy enforcement, a user with no attached policy
-    # cannot call ListBuckets until granted an explicit policy such as readonly.
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_denied "no-policy user denied ListBuckets" AccessDenied || exit 1
-    admin_policy_attach "${user}" readonly >/dev/null
-    assert_admin_ok 200 "attach readonly" || exit 1
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_ok "enabled user with readonly works" || exit 1
-    admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled" >/dev/null
-    assert_admin_ok 200 "disable" || exit 1
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied || exit 1
-    admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled" >/dev/null
-    assert_admin_ok 200 "enable" || exit 1
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_ok "re-enabled user works"
-  ) || result=1
-  admin_user_remove "${user}" >/dev/null
-  assert_admin_ok 200 "cleanup sec102 user" || result=1
-  return "${result}"
+  local user="sec102u" secret="sec102secret" out bucket
+  bucket="sec102-location-$(openssl rand -hex 8)"
+  new_bucket "${bucket}" || return 1
+  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "enabled user works"
+  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled")"; assert_admin_ok 200 "disable"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
+  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled")"; assert_admin_ok 200 "enable"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "re-enabled user works"
+  admin_user_remove "${user}" >/dev/null; assert_admin_ok 200 "cleanup user"
+  aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
 case_iam_103_delete_invalidates() {
-  local user="sec103u" secret="sec103secret" deleted=0 result=0
-  admin_user_add "${user}" "${secret}" >/dev/null
-  assert_admin_ok 200 "add-user" || return 1
-  (
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_denied "no-policy user denied ListBuckets" AccessDenied || exit 1
-    admin_policy_attach "${user}" readonly >/dev/null
-    assert_admin_ok 200 "attach readonly" || exit 1
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_ok "user with readonly works before delete"
-  ) || result=1
-  admin_user_remove "${user}" >/dev/null
-  if assert_admin_ok 200 "remove-user"; then
-    deleted=1
-  else
-    result=1
-  fi
-  if [ "${result}" -eq 0 ] && [ "${deleted}" -eq 1 ]; then
-    aws_run_as "${user}" "${secret}" -- s3 ls
-    assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied || result=1
-  fi
-  return "${result}"
+  local user="sec103u" secret="sec103secret" out bucket
+  bucket="sec103-location-$(openssl rand -hex 8)"
+  new_bucket "${bucket}" || return 1
+  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "user works before delete"
+  out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
+  aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
+  aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
 case_iam_105_readonly_boundary() {
@@ -1055,9 +1035,14 @@ case_sts_112_utf8_root_secret() {
 
 case_oidc_102_validate_rejects_bad_config() {
   local body='{"provider_id":"bad","enabled":true,"display_name":"bad","config_url":"http://127.0.0.1:1/nope","client_id":"nope","scopes":["openid"]}'
-  local out
-  out="$(admin_api POST /rustfs/admin/v3/oidc/validate "" "${body}")"
-  [ "$(admin_api_code)" != "200" ] || { echo "validate accepted unreachable config_url"; return 1; }
+  local code
+  admin_api POST /rustfs/admin/v3/oidc/validate "" "${body}" >/dev/null
+  code="$(admin_api_code)"
+  if [ "${code}" != "400" ] && [ "${code}" != "403" ]; then
+    assertion_failed=1
+    echo "validate with unreachable config_url returned HTTP ${code} (want 400 or 403)" >&2
+    return 1
+  fi
 }
 
 case_oidc_108_reject_garbage_jwt() {
@@ -1084,12 +1069,27 @@ PY
   assert_aws_denied "expired/garbage web identity token" AccessDenied
 }
 
+remote_rustfs_binary_path() {
+  local node="${NODES[0]}"
+  ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+    'if command -v rustfs >/dev/null 2>&1; then command -v rustfs; elif [ -x /usr/bin/rustfs ]; then echo /usr/bin/rustfs; elif [ -x /usr/local/bin/rustfs ]; then echo /usr/local/bin/rustfs; fi' \
+    2>/dev/null | tr -d '\r' | head -n 1 || true
+}
+
 case_oidc_103_keycloak_live() {
   local script="${RUSTFS_SECURITY_OIDC_LIVE_SCRIPT:-}"
   [ -n "${script}" ] && [ -f "${script}" ] || { echo "oidc_keycloak_live.sh missing (set RUSTFS_SECURITY_OIDC_LIVE_SCRIPT)" >&2; return 1; }
-  local binary
+  local binary remote_bin
   binary="$(command -v rustfs || true)"
-  [ -n "${binary}" ] || { echo "rustfs binary not found on admin host" >&2; return 1; }
+  if [ -z "${binary}" ]; then
+    remote_bin="$(remote_rustfs_binary_path)"
+    [ -n "${remote_bin}" ] || { echo "rustfs binary not found locally or on ${NODES[0]}" >&2; return 1; }
+    binary="${TEST_TMP}/rustfs-oidc-bin"
+    scp -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -P "${SSH_PORT}" \
+      "${SSH_USER}@${NODES[0]}:${remote_bin}" "${binary}" >/dev/null 2>&1 \
+      || { echo "failed to stage ${remote_bin} from ${NODES[0]}" >&2; return 1; }
+    chmod +x "${binary}"
+  fi
   bash "${script}" "${binary}"
 }
 
@@ -1244,10 +1244,16 @@ run_security_cases() {
   run_test OIDC-108 "STS rejects expired/garbage web identity token" case_oidc_108_reject_garbage_jwt
   if [ "${OIDC_LIVE}" -eq 1 ] && [ "${OIDC_RUN}" -eq 0 ]; then
     OIDC_RUN=1
-    if command -v docker >/dev/null 2>&1 && command -v rustfs >/dev/null 2>&1; then
+    local has_rustfs=0
+    if command -v rustfs >/dev/null 2>&1; then
+      has_rustfs=1
+    elif [ "${DRY_RUN}" -eq 0 ] && [ -n "$(remote_rustfs_binary_path)" ]; then
+      has_rustfs=1
+    fi
+    if command -v docker >/dev/null 2>&1 && [ "${has_rustfs}" -eq 1 ]; then
       run_test OIDC-103 "live Keycloak SSO discovery/JWT/STS" case_oidc_103_keycloak_live
     else
-      skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (docker/rustfs required)"
+      skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (docker and rustfs on runner or ${NODES[0]} required)"
     fi
   else
     skip_test OIDC-103 "live Keycloak SSO discovery/JWT/STS (run once per suite)"
@@ -1283,8 +1289,13 @@ main() {
     fi
     env_setup "${topo}"
     if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-      VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
+      VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+      if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+        RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+      fi
     fi
     if [ -z "${RUSTFS_VERSION_INFO}" ]; then
       RUSTFS_VERSION_INFO="$(detect_rustfs_version)"

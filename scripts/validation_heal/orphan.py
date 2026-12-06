@@ -27,6 +27,7 @@ try:
     from .shards import files, map_target, run_task, validate_absent_request
     from .scopes import verify_parts
     from .stop import idle_fleet
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from authority import object_files
     from heal_probe import Probe, canonical, compare_inventories, payload, require, save
@@ -39,6 +40,7 @@ except ImportError:
     from shards import files, map_target, run_task, validate_absent_request
     from scopes import verify_parts
     from stop import idle_fleet
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = 'heal.dangling-and-orphan-safety'
@@ -216,8 +218,13 @@ def run_branch(args, topology, nodes, branch):
     directory = args.evidence / topology / branch
     directory.mkdir(parents=True)
     candidate = json.loads(args.candidate.read_text())
-    require(candidate['source_sha'] == CANDIDATE, 'C10 requires its reviewed candidate codec/grace policy')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), (CANDIDATE,),
+        'C10 requires its reviewed candidate codec/grace policy',
+    )
     result = {'topology': topology, 'branch': branch, 'verdict': 'RUNNING', 'cleanup': 'PENDING'}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
     run_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-{topology.lower()}"
     runtime = 'orphan-before' if branch == BRANCHES[1] else 'orphan-after' if branch == BRANCHES[2] else 'orphan-preserve'
     grace = 300 if runtime == 'orphan-before' else 30 if runtime == 'orphan-after' else 0

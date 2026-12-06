@@ -5,10 +5,12 @@ on:
     paths:
       - validation-cases.json
       - validation-migration-review.json
+      - rustfs-s3-compat-test.sh
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
       - scripts/validation_result.py
+      - test_validation_*.py
       - test_validation_migration.py
       - test_validation_ilm.py
       - scripts/validation_ilm/**
@@ -79,6 +81,7 @@ on:
       - test_validation_scanner_usage.py
       - rustfs-scanner-usage-test.sh
       - scripts/validation_scanner_usage/**
+      - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
       - test_validation_scanner_all_in_one.py
       - rustfs-scanner-all-in-one-test.sh
@@ -86,16 +89,29 @@ on:
       - test_perf_gate.py
       - rustfs-scanner-perf-gate.sh
       - scripts/perf_gate/**
+      - docs/source-test-migration-inventory.md
+      - docs/validation-migration-map.md
+      - rustfs-fault-tolerance-test.sh
+      - rustfs-kms-test.sh
+      - rustfs-security-test.sh
+      - rustfs-table-test.sh
+      - rustfs-upgrade-test.sh
+      - scripts/validation_topology.py
+      - test_source_procedure_catalog.py
+      - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
+      - .github/workflows/rustfs-pr-smoke.yml
   push:
     branches: [main]
     paths:
       - validation-cases.json
       - validation-migration-review.json
+      - rustfs-s3-compat-test.sh
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
       - scripts/validation_result.py
+      - test_validation_*.py
       - test_validation_migration.py
       - test_validation_ilm.py
       - scripts/validation_ilm/**
@@ -166,6 +182,7 @@ on:
       - test_validation_scanner_usage.py
       - rustfs-scanner-usage-test.sh
       - scripts/validation_scanner_usage/**
+      - testdata/scanner-usage/**
       - docs/scanner-usage-validation.md
       - test_validation_scanner_all_in_one.py
       - rustfs-scanner-all-in-one-test.sh
@@ -173,7 +190,18 @@ on:
       - test_perf_gate.py
       - rustfs-scanner-perf-gate.sh
       - scripts/perf_gate/**
+      - docs/source-test-migration-inventory.md
+      - docs/validation-migration-map.md
+      - rustfs-fault-tolerance-test.sh
+      - rustfs-kms-test.sh
+      - rustfs-security-test.sh
+      - rustfs-table-test.sh
+      - rustfs-upgrade-test.sh
+      - scripts/validation_topology.py
+      - test_source_procedure_catalog.py
+      - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
+      - .github/workflows/rustfs-pr-smoke.yml
 
 permissions:
   contents: read
@@ -188,31 +216,21 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/validation_catalog.py check
       - run: python3 -B scripts/validation_migration_review.py --require-complete
-      - run: python3 -B -m unittest -v test_validation_migration.py
-      - run: python3 -B -m unittest -v test_validation_ilm.py
       - run: python3 -m pip install -r scripts/validation_ilm/requirements.txt
-      - run: python3 -B -m unittest -v test_validation_pool.py
-      - run: python3 -B -m unittest -v test_validation_replication.py test_rustfs_replication.py
       - name: Install network namespace test dependency
         run: |
           if ! command -v nft >/dev/null; then
             sudo apt-get update
             sudo apt-get install --no-install-recommends -y nftables
           fi
-      - run: python3 -B -m unittest -v test_validation_heal.py test_validation_heal_recovery.py test_validation_heal_authorization.py test_validation_heal_full_restart.py test_validation_heal_mrf.py test_validation_heal_unformatted.py test_validation_heal_performance.py test_validation_heal_scopes.py test_validation_heal_multi_pool.py test_validation_heal_bucket_metadata.py test_validation_heal_native.py test_validation_heal_manager_native.py test_validation_heal_manager_fixture.py test_validation_heal_journal_fault.py test_validation_heal_checkpoint.py test_validation_heal_authority.py test_validation_heal_orphan.py test_validation_heal_options.py test_validation_heal_environment.py test_validation_heal_environment_gate.py test_validation_heal_queue_pressure.py test_validation_heal_nolock.py test_validation_heal_race.py test_validation_heal_write_quorum.py test_validation_heal_schema.py test_validation_heal_encrypted.py test_validation_heal_coordinator_crash.py test_validation_heal_flapping.py test_validation_heal_capacity.py test_validation_heal_network.py test_validation_oidc.py test_validation_webhooks.py
-      - run: python3 -B -m unittest -v test_validation_heal_timeout_retention.py test_validation_heal_race_retention.py test_validation_heal_retained_scene.py test_validation_heal_lock_timeout_runner.py test_validation_heal_lock_source.py test_validation_heal_lock_timeout.py test_validation_heal_lock_observer.py test_validation_heal_lock_successor.py test_validation_heal_caller_abort.py test_validation_heal_status_keepalive.py test_validation_heal_mpu_race_runner.py test_validation_heal_race_io.py test_validation_heal_race_physical.py test_validation_heal_g03_source.py test_validation_heal_version_race_fixture.py test_validation_heal_version_race_physical.py test_validation_heal_version_race_adapter.py test_validation_heal_version_race_runner.py
+      - run: python3 -B -m unittest discover -s . -p 'test_validation_*.py' -v
+      - run: python3 -B -m unittest -v test_rustfs_replication.py
+      - run: python3 -B -m unittest -v test_source_procedure_catalog.py test_source_test_migration_inventory.py
       - run: python3 -B scripts/validation_heal/matrix.py check
-      - run: python3 -B -m unittest -v test_validation_heal_outcome.py test_validation_heal_outcome_grace.py
-      - run: python3 -B -m unittest -v test_validation_heal_persistence.py test_validation_heal_persistence_mrf.py
-      - run: python3 -B -m unittest -v test_validation_heal_incarnation.py test_validation_heal_incarnation_replay.py
-      - run: python3 -B -m unittest -v test_validation_heal_incarnation_native.py
-      - run: python3 -B -m unittest -v test_validation_heal_race_native.py test_validation_heal_g06_source.py
-      - run: python3 -B -m unittest -v test_validation_heal_g02_source.py test_validation_heal_endpoint_resolution.py
       - run: bash -n scripts/run_validation_case.sh scripts/validation_heal/run_case.sh scripts/validation_oidc/run_case.sh
       - run: bash -n rustfs-storage-test.sh rustfs_pool_expand.sh rustfs-replication-test.sh scripts/validation_pool/run_case.sh scripts/validation_replication/run_case.sh test_validation_scanner_usage.sh
       - run: bash test_validation_scanner_usage.sh
       - run: RUSTFS_TIER_TEST_MODE=versioned-cleanup bash test_rustfs_tier.sh
-      - run: python3 -B -m unittest -v test_validation_scanner_usage.py
       - run: bash -n rustfs-scanner-usage-test.sh scripts/validation_scanner_usage/run_case.sh
-      - run: python3 -B -m unittest -v test_validation_scanner_all_in_one.py test_perf_gate.py
+      - run: python3 -B -m unittest -v test_perf_gate.py
       - run: bash -n rustfs-scanner-all-in-one-test.sh scripts/validation_scanner_all_in_one/run_case.sh rustfs-scanner-perf-gate.sh scripts/perf_gate/run_case.sh

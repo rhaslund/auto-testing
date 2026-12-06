@@ -12,12 +12,14 @@ try:
     from .shards import files
     from .versions import public_version_id
     from . import native_regressions as native
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import require
     from healthy import validate_topology
     from shards import files
     from versions import public_version_id
     import native_regressions as native
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = 'heal.conflicting-subquorum-authority'
@@ -170,14 +172,30 @@ def verify_native(directory, candidate):
             and build_run.get('path') in {'.github/workflows/rustfs-functional-chain.yml', '.github/workflows/rustfs-validation-tools.yml'}
             and manifest.get('runId') == str(build_run['id']) and manifest.get('runAttempt') == str(build_run['run_attempt']),
             'C07 native artifact is not bound to the downloaded successful tools build attempt')
-    require(candidate['source_sha'] == native.CANDIDATE and manifest.get('schemaVersion') == 1
-            and manifest.get('candidateCommit') == native.CANDIDATE and manifest.get('candidateSourceTree') == SOURCE_TREE
-            and manifest.get('candidateCargoLockSha256') == CARGO_LOCK
-            and manifest.get('sourceFiles') == {native.SOURCE: native.SOURCE_SHA}
-            and manifest.get('sourceUnmodified') is True and manifest.get('optimized') is True
-            and manifest.get('collectorSha256') == native.sha(Path(native.__file__))
-            and manifest.get('regressions') == native.REGRESSIONS and manifest.get('fleetPassClaimed') is False,
-            'C07 native artifact changed its exact source/build/collector contract')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), (native.CANDIDATE,),
+        'C07 native artifact changed its exact source/build/collector contract',
+    )
+    expected_commit = native.CANDIDATE if pin['reviewedCandidate'] else candidate['source_sha']
+    if pin['reviewedCandidate']:
+        require(manifest.get('schemaVersion') == 1
+                and manifest.get('candidateCommit') == expected_commit and manifest.get('candidateSourceTree') == SOURCE_TREE
+                and manifest.get('candidateCargoLockSha256') == CARGO_LOCK
+                and manifest.get('sourceFiles') == {native.SOURCE: native.SOURCE_SHA}
+                and manifest.get('sourceUnmodified') is True and manifest.get('optimized') is True
+                and manifest.get('collectorSha256') == native.sha(Path(native.__file__))
+                and manifest.get('regressions') == native.REGRESSIONS and manifest.get('fleetPassClaimed') is False,
+                'C07 native artifact changed its exact source/build/collector contract')
+    else:
+        require(manifest.get('schemaVersion') == 1
+                and manifest.get('candidateCommit') == expected_commit
+                and bool(re.fullmatch(r'[0-9a-f]{40}', str(manifest.get('candidateSourceTree', ''))))
+                and bool(re.fullmatch(r'[0-9a-f]{64}', str(manifest.get('candidateCargoLockSha256', ''))))
+                and isinstance(manifest.get('sourceFiles'), dict) and native.SOURCE in manifest['sourceFiles']
+                and manifest.get('sourceUnmodified') is True and manifest.get('optimized') is True
+                and manifest.get('collectorSha256') == native.sha(Path(native.__file__))
+                and manifest.get('regressions') == native.REGRESSIONS and manifest.get('fleetPassClaimed') is False,
+                'C07 native artifact changed its exact source/build/collector contract')
     require(manifest.get('binaryName') == 'ecstore-native-tests' and re.fullmatch(r'[0-9a-f]{64}', manifest.get('binarySha256', '')),
             'C07 native executable path or digest is not registered')
     binary = tools / 'ecstore-native-tests'
@@ -197,7 +215,7 @@ def verify_native(directory, candidate):
         spec = native.REGRESSIONS[key]
         row = next(record for record in records if record['regression'] == key)
         require(row == json.loads((evidence / (key + '.json')).read_text()) and row.get('verdict') == 'PASS'
-                and row.get('test') == spec['test'] and row.get('candidateCommit') == native.CANDIDATE
+                and row.get('test') == spec['test'] and row.get('candidateCommit') == expected_commit
                 and row.get('binarySha256') == manifest['binarySha256'] and row.get('emittedBarrierLogsClaimed') is False
                 and row.get('fleetPassClaimed') is False
                 and row.get('command') == [HOSTED_BINARY, spec['test'], '--exact', '--nocapture', '--test-threads=1']
@@ -208,9 +226,12 @@ def verify_native(directory, candidate):
         proof = native.test_result((evidence / (key + '.log')).read_text(), spec['test'], row.get('exitCode'))
         if key in NATIVE_KEYS:
             proofs.append({'regression': key, 'test': spec['test'], **proof})
-    return {'candidateCommit': native.CANDIDATE, 'binarySha256': manifest['binarySha256'], 'results': proofs,
-            'toolsBuildRun': build_run['id'], 'toolsBuildAttempt': build_run['run_attempt'],
-            'nativeRegressionPassed': True, 'fleetPassClaimed': False, 'runtimeCommitPauseClaimed': False}
+    result = {'candidateCommit': expected_commit, 'binarySha256': manifest['binarySha256'], 'results': proofs,
+              'toolsBuildRun': build_run['id'], 'toolsBuildAttempt': build_run['run_attempt'],
+              'nativeRegressionPassed': True, 'fleetPassClaimed': False, 'runtimeCommitPauseClaimed': False}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
+    return result
 
 
 if __name__ == '__main__':

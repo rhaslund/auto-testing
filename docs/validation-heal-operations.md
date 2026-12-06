@@ -611,6 +611,25 @@ Existing replacement regression functions include `test_cluster_root_heal_recove
 
 Archive the candidate SHA, the native-test source SHA, the complete command, the test count, the exitCode, the runtime, and the barrier events. Native and fleet are scored separately. Missing exact native evidence does not affect the truthfulness of black-box branches that have already been completed, but it cannot be announced that every branch of that case is complete.
 
+<a id="NATIVE-DELETE-RECEIPT-BINDING"></a>
+
+#### Native delete-receipt directory binding
+
+The profile for [RustFS #9888](https://github.com/rustfs/rustfs/issues/9888) runs two exact Linux storage tests from candidate `65be710589747ab69068841b3261535f52056b6d`.
+
+- `delete-receipt-publication-binding` replaces the pinned directory during receipt publication. The operation must return `OutdatedXLMeta` and the replacement must receive no receipt.
+- `delete-receipt-finalize-binding` replaces the directory during proof removal. Finalization must reject the replacement, preserve its entries, and keep the detached transaction's finished receipt.
+
+Run the existing [RustFS Validation Tools workflow](https://github.com/rustfs/rustfs/actions/workflows/rustfs-validation-tools.yml) with `candidate_sha=65be710589747ab69068841b3261535f52056b6d`, `auto_testing_sha` set to the exact reviewed harness commit, and `build_native_heal=true`. The runner binds the candidate tree, lockfile, source files, and test executable, then archives one exact result per test. For local execution, point `candidate_checkout` at a clean checkout of that SHA. Use fresh paths for `native_tools` and `native_evidence`.
+
+```bash
+python3 -B scripts/validation_heal/native_regressions.py build --source "$candidate_checkout" \
+  --commit 65be710589747ab69068841b3261535f52056b6d --out "$native_tools"
+python3 -B scripts/validation_heal/native_regressions.py run --directory "$native_tools" --out "$native_evidence"
+```
+
+The profile covers the deterministic filesystem switches in those tests. Fleet behavior, power loss, and throughput have their own acceptance evidence.
+
 ## 7. Recovery, reporting, and safe handover
 
 <a id="RECOVER"></a>
@@ -674,6 +693,8 @@ Owned Heal services request a per-unit journal budget of 1,000,000 messages per 
 `race_native.py` builds and runs the reviewed tests in `race_native_contracts.json` on a hosted tools runner. The candidate checkout must match the exact commit, tree, lock and reviewed Rust files; the producer and registry must match the exact auto-testing checkout. The build uses a fresh target directory and rejects compiler wrappers or injected Rust flags. Each selected regression runs in a separate process with one exact nonignored test. Original logs, executable digest and ordered barrier milestones are retained. These artifacts are separate from `native_regressions.py`; existing F07/C11 artifact contracts remain unchanged.
 
 The first registered source is `6afdec9fe1b0b88007f2e5b445c19bf73d51d3ca`. G01 includes real Heal during committed overwrite cleanup in four disk/parity/mode scenarios and the existing stale read-repair final-rename test. The G02 subset covers the version-specific shared Heal owner and queued successor PUT. The I05 subset reuses the actual cancelled physical unlink owner and stale read-repair fences. These legacy subsets do not complete G02 or I05; I05 also needs its TCP disconnect, timeout and file-descriptor matrix.
+
+Sources `6336a21da9760df52f0e85f0dd84b78f865b70eb` and `8595b7043e96e50bc3ae34e29351f96c0a7a3195` enable G01 with three exact native tests. Each source requires its own hosted native tools bundle. The `rustfs-ecstore` library runs the committed-cleanup and stale-final-rename regressions. The `rustfs` library runs the six-drive, three-generation split through read repair and a loopback RPC target. It checks the incarnation-bound undo call, removal of both backups and receipts, and the full predecessor body. The native tools artifact must contain both library executables and their digests. Public H1/H2 coverage is still required for a G01 pass.
 
 Source `bd0671ba781d8ebf509f4f03533228dfb44496f1` adds complete G02 and G03 native groups. The versioned PUT group requires both the historical lock owner and an actual new-version commit while historical reconstruction is paused. The deletion group requires exact historical and current version deletion before releasing stale reconstruction. Both use real `4/2` and `16/4` local geometries, physical write-tail drain, exact surviving encoded shards and complete version bodies. Its G01 fixture pauses every shuffled cleanup slot and checks every new encoded shard again after cleanup and before GET. These source contracts require fresh same-source hosted artifacts; local tests or an older source's artifacts cannot supply them.
 

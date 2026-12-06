@@ -17,6 +17,8 @@ BUILD_COMMAND = ['cargo', 'test', '--locked', '--release', '-p', 'rustfs-ecstore
                  '--lib', '--no-run', '--message-format=json']
 RUNTIME_ENV = {'RUST_MIN_STACK': '33554432'}
 BINARY = 'ecstore-race-native-tests'
+LIBRARIES = {'rustfs-ecstore': ('rustfs_ecstore', BINARY), 'rustfs': ('rustfs', 'rustfs-race-native-tests')}
+RPC_SOURCE = 'rustfs/src/storage/rpc/node_service.rs'
 KIND = 'exact-source-race-native-not-release-service'
 CASE_IDS = {'heal.admin-nolock-safety', 'heal.race-unversioned-overwrite', 'heal.race-versioned-put',
             'heal.race-version-delete', 'heal.race-markers-and-batch-delete',
@@ -59,6 +61,22 @@ def registry():
     return value['candidates']
 
 
+def package_for(spec):
+    return spec.get('package', 'rustfs-ecstore')
+
+
+def packages_for(contract):
+    return sorted({package_for(spec) for spec in contract['regressions'].values()})
+
+
+def build_command(contract):
+    packages = packages_for(contract)
+    if packages == ['rustfs-ecstore']:
+        return BUILD_COMMAND
+    return ['cargo', 'test', '--locked', '--release', *[arg for package in packages for arg in ('-p', package)],
+            '--lib', '--no-run', '--message-format=json']
+
+
 def contract_for(commit):
     require(isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}', commit),
             'native source must be an exact lowercase commit SHA')
@@ -75,15 +93,19 @@ def contract_for(commit):
     for path, digest in contract['sourceFiles'].items():
         relative = PurePosixPath(path)
         require(len(path) <= 256 and not relative.is_absolute() and '..' not in relative.parts
-                and '\\' not in path and path.startswith('crates/') and path.endswith('.rs')
+                and '\\' not in path and (path.startswith('crates/') or path == RPC_SOURCE) and path.endswith('.rs')
                 and re.fullmatch(r'[0-9a-f]{64}', digest), 'native source path or digest differs')
     for label, spec in contract['regressions'].items():
         require(re.fullmatch(r'[a-z][a-z0-9-]{0,63}', label) and isinstance(spec, dict)
-                and set(spec) == {'test', 'sourcePath', 'sourceAssertions', 'witnessKind', 'milestonePrefix', 'milestones'},
+                and set(spec) - {'package'} == {'test', 'sourcePath', 'sourceAssertions', 'witnessKind', 'milestonePrefix', 'milestones'}
+                and package_for(spec) in LIBRARIES,
                 'native regression fields differ')
         require(isinstance(spec['test'], str) and len(spec['test']) <= 512
-                and re.fullmatch(r'(set_disk|store)(::[A-Za-z_][A-Za-z0-9_]*)+', spec['test'])
                 and spec['sourcePath'] in contract['sourceFiles']
+                and (re.fullmatch(r'(set_disk|store)(::[A-Za-z_][A-Za-z0-9_]*)+', spec['test'])
+                     and package_for(spec) == 'rustfs-ecstore' and spec['sourcePath'].startswith('crates/ecstore/')
+                     or re.fullmatch(r'storage::rpc::node_service::tests::[A-Za-z_][A-Za-z0-9_]*', spec['test'])
+                     and package_for(spec) == 'rustfs' and spec['sourcePath'] == RPC_SOURCE)
                 and isinstance(spec['sourceAssertions'], list) and 1 <= len(spec['sourceAssertions']) <= 32
                 and all(isinstance(item, str) and 0 < len(item) <= 512 for item in spec['sourceAssertions']),
                 'native test identity or source assertions differ')
@@ -105,7 +127,8 @@ def contract_for(commit):
                 and all(isinstance(label, str) and label in contract['regressions'] for label in labels)
                 and len(labels) == len(set(labels)), 'native case lost its exact required regression group')
         used.update(labels)
-    require(used == set(contract['regressions']), 'native regressions contain an unbound case subset')
+    require(used == set(contract['regressions']) and 'rustfs-ecstore' in packages_for(contract),
+            'native contract must include the ecstore suite and bind all regressions to cases')
     return contract
 
 
@@ -145,7 +168,7 @@ def verify(directory):
             and value.get('sourceFiles') == contract['sourceFiles']
             and value.get('regressions') == contract['regressions']
             and value.get('cases') == contract['cases']
-            and value.get('buildEnvironment') == BUILD_ENV and value.get('buildCommand') == BUILD_COMMAND
+            and value.get('buildEnvironment') == BUILD_ENV and value.get('buildCommand') == build_command(contract)
             and value.get('runtimeEnvironment') == RUNTIME_ENV and value.get('optimized') is True
             and value.get('sourceUnmodified') is True and value.get('binaryName') == BINARY
             and value.get('collectorSha256') == sha(Path(__file__))
@@ -159,10 +182,19 @@ def verify(directory):
             and re.fullmatch(r'[0-9a-f]{64}', value['registrySourceSha256']), 'native driver or registry source identity is absent')
     require(all(isinstance(value.get(key), str) and re.fullmatch(r'[1-9][0-9]*', value[key])
                 for key in ('runId', 'runAttempt')), 'native build attempt identity is absent')
-    binary = directory / BINARY
-    require(binary.is_file() and not binary.is_symlink() and sha(binary) == value.get('binarySha256'),
-            'exact race native executable changed')
-    return value, binary
+    packages = packages_for(contract)
+    additional = value.get('additionalBinaries', {})
+    require(isinstance(additional, dict)
+            and set(additional) == {LIBRARIES[p][1] for p in packages if p != 'rustfs-ecstore'},
+            'native manifest must bind every additional test executable')
+    binaries = {}
+    for package in packages:
+        binary = directory / LIBRARIES[package][1]
+        digest = value.get('binarySha256') if package == 'rustfs-ecstore' else additional[binary.name]
+        require(binary.is_file() and not binary.is_symlink() and sha(binary) == digest,
+                'exact race native executable changed')
+        binaries[package] = binary
+    return value, binaries
 
 
 def build(source, commit, testing_commit, out):
@@ -207,46 +239,60 @@ def build(source, commit, testing_commit, out):
     save(out / 'race-native-build-request.json', request)
     env = {**os.environ, **BUILD_ENV, 'CARGO_TARGET_DIR': str(target)}
     with (out / 'cargo.jsonl').open('x') as stdout, (out / 'cargo.stderr').open('x') as stderr:
-        result = subprocess.run(BUILD_COMMAND, cwd=source, env=env, stdout=stdout, stderr=stderr, timeout=9000)
+        result = subprocess.run(build_command(contract), cwd=source, env=env, stdout=stdout, stderr=stderr, timeout=9000)
     require(result.returncode == 0, 'native build failed; preserve original diagnostics')
     require(not git('status', '--porcelain', '--untracked-files=all'), 'native build changed candidate source')
     require(sha(Path(__file__)) == collector_digest and sha(CONTRACTS) == registry_digest,
             'native build changed its helper source or registry')
-    executables = []
-    for line in (out / 'cargo.jsonl').read_text().splitlines():
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (row.get('reason') == 'compiler-artifact' and row.get('profile', {}).get('test') is True
-                and row.get('target', {}).get('name') == 'rustfs_ecstore' and row.get('executable')):
-            executables.append(Path(row['executable']))
-    require(len(executables) == 1 and not executables[0].is_symlink()
-            and executables[0].resolve().is_relative_to(target.resolve()), 'native build executable escaped its target')
-    binary = out / BINARY
-    shutil.copyfile(executables[0], binary)
-    binary.chmod(0o500)
-    listing = subprocess.run([str(binary), '--list'], capture_output=True, text=True, timeout=60)
-    (out / 'test-inventory.log').write_text(listing.stdout + listing.stderr)
-    require(listing.returncode == 0, 'native test inventory failed')
-    names = [line.removesuffix(': test') for line in listing.stdout.splitlines() if line.endswith(': test')]
-    require(len(names) == len(set(names)), 'native test inventory duplicates an identity')
-    require(all(names.count(spec['test']) == 1 for spec in contract['regressions'].values()),
-            'required exact native test is absent or repeated')
+    binary_digests = {}
+    for package in packages_for(contract):
+        executable = cargo_executable(out / 'cargo.jsonl', target, package)
+        binary = out / LIBRARIES[package][1]
+        shutil.copyfile(executable, binary)
+        binary.chmod(0o500)
+        listing = subprocess.run([str(binary), '--list'], capture_output=True, text=True, timeout=60)
+        log = 'test-inventory.log' if package == 'rustfs-ecstore' else package + '-test-inventory.log'
+        (out / log).write_text(listing.stdout + listing.stderr)
+        require(listing.returncode == 0, 'native test inventory failed')
+        names = [line.removesuffix(': test') for line in listing.stdout.splitlines() if line.endswith(': test')]
+        require(len(names) == len(set(names)), 'native test inventory duplicates an identity')
+        require(all(spec['test'] in names for spec in contract['regressions'].values() if package_for(spec) == package),
+                'required exact native test is absent from its library')
+        binary_digests[binary.name] = sha(binary)
+    primary_digest = binary_digests.pop(BINARY)
     save(out / 'race-native.json', {**request, 'schemaVersion': 1, 'optimized': True, 'sourceUnmodified': True,
-         'binaryName': BINARY, 'binarySha256': sha(binary), 'collectorSha256': sha(Path(__file__)),
-         'buildEnvironment': BUILD_ENV, 'buildCommand': BUILD_COMMAND, 'runtimeEnvironment': RUNTIME_ENV})
+         'binaryName': BINARY, 'binarySha256': primary_digest, 'collectorSha256': sha(Path(__file__)),
+         **({'additionalBinaries': binary_digests} if binary_digests else {}),
+         'buildEnvironment': BUILD_ENV, 'buildCommand': build_command(contract), 'runtimeEnvironment': RUNTIME_ENV})
+
+
+def cargo_executable(messages, target, package):
+    executables = []
+    with messages.open() as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            library = row.get('target', {})
+            if (row.get('reason') == 'compiler-artifact' and row.get('profile', {}).get('test') is True
+                    and library.get('name') == LIBRARIES[package][0] and library.get('kind') == ['lib']
+                    and row.get('executable')):
+                executables.append(Path(row['executable']))
+    require(len(executables) == 1 and executables[0].is_file() and not executables[0].is_symlink()
+            and executables[0].resolve().is_relative_to(target.resolve()), 'expected one native library executable in target')
+    return executables[0]
 
 
 def run(directory, out):
-    value, binary = verify(directory)
+    value, binaries = verify(directory)
     require(not out.exists(), 'retain original native run; no automatic retries')
     out.mkdir(parents=True)
     rows = []
     for label, spec in value['regressions'].items():
         require(verify(directory)[0] == value, 'native identity changed before execution')
         require(re.fullmatch(r'[a-z][a-z0-9-]*', label), 'invalid reviewed native label')
-        command = [str(binary), spec['test'], '--exact', '--show-output', '--test-threads=1']
+        command = [str(binaries[package_for(spec)]), spec['test'], '--exact', '--show-output', '--test-threads=1']
         result = subprocess.run(command, env={**os.environ, **RUNTIME_ENV}, capture_output=True, text=True, timeout=300)
         log = out / (label + '.log')
         log.write_text(result.stdout + result.stderr)

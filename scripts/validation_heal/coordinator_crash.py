@@ -31,6 +31,7 @@ try:
     from .stop import validate_unknown_token
     from .unformatted import binding as lab_binding
     from .fleet_node import PROCESS_FIELDS
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, canonical, require, save
     from heal_workload import Recorder, seed, verify_seed
@@ -43,6 +44,7 @@ except ImportError:
     from shards import files
     from scanner_repair import event_time
     from stop import validate_unknown_token
+    from execution_policy import require_reviewed_candidate_or_sweep
     from unformatted import binding as lab_binding
     from fleet_node import PROCESS_FIELDS
 
@@ -347,9 +349,16 @@ def run_replacement(args, nodes):
     fleet = Fleet(nodes, directory, run_id, args.tool_directory, runtime_profile="replacement", resource_profile="full-restart")
     fleet.node_runtime_profiles = {node: "replacement-target" for node in nodes[1:]}
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] == REFERENCE["candidateCommit"], "unreviewed coordinator durability boundary")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (REFERENCE["candidateCommit"],),
+        "unreviewed coordinator durability boundary",
+    )
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
-    fleet.record("registered-coordinator-support-table", REFERENCE)
+    coord_contract = (
+        REFERENCE if pin["reviewedCandidate"]
+        else {**REFERENCE, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("registered-coordinator-support-table", coord_contract)
     fleet.record("registered-replacement-crash-budget", {"objects": REPLACEMENT_COUNT,
         "objectBytes": mrf_replay.SIZE, "rebuildSeconds": replacement.REBUILD_SECONDS,
         "requiresNonzeroAndUnfinishedPhysicalProgress": True})
@@ -400,7 +409,11 @@ def main():
             "F04 requires the actual four current Heal nodes")
     require(bool(re.fullmatch(r"[0-9a-f]{64}", args.binary_sha))
             and bool(re.fullmatch(r"[1-9][0-9]*", os.environ.get("GITHUB_RUN_ID", ""))), "verified workflow candidate required")
-    require(json.loads(args.candidate.read_text())["source_sha"] == REFERENCE["candidateCommit"], "unreviewed coordinator persistence support")
+    require_reviewed_candidate_or_sweep(
+        json.loads(args.candidate.read_text()).get("source_sha"),
+        (REFERENCE["candidateCommit"],),
+        "unreviewed coordinator persistence support",
+    )
     recipe = select(CASE_ID)[0]
     require(recipe["variants"] == list(BRANCHES) and recipe["contract"]["probes"]["topology"] == "H2",
             "F04 omitted its source branches or topology")

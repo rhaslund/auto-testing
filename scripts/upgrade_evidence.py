@@ -145,6 +145,51 @@ def check_cleanup(state_file: Path):
         raise ValueError("upgrade cleanup incomplete; fleet remains quarantined")
 
 
+def validate_rolling_verdict(verdict_file: Path, case_id: str | None = None) -> dict:
+    """Validate structured rolling-upgrade-verdict.json and optional per-case status."""
+    doc = json.loads(verdict_file.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema") != 1:
+        raise ValueError("invalid rolling verdict schema")
+    if doc.get("verdict") not in ("PASS", "FAIL"):
+        raise ValueError("invalid rolling verdict status")
+    cases = doc.get("cases")
+    prober = doc.get("ha_prober")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("rolling verdict contains no case records")
+    if not isinstance(prober, dict):
+        raise ValueError("rolling verdict missing ha_prober telemetry")
+    for required_key in ("http_5xx_count", "corruption_count", "zero_downtime_availability_pct", "sla_passed"):
+        if required_key not in prober:
+            raise ValueError(f"rolling verdict missing ha_prober.{required_key}")
+
+    if case_id is not None:
+        matched = next((row for row in cases if isinstance(row, dict) and row.get("id") == case_id), None)
+        if matched is None:
+            raise ValueError(f"rolling verdict missing case {case_id}")
+        if matched.get("status") != "PASS":
+            code = matched.get("failure_code") or "CASE_FAILED"
+            err = redact(str(matched.get("error") or "assertion failed"))
+            raise ValueError(f"{case_id} failed ({code}): {err}")
+        if case_id in ("UPG-501", "UPG-505"):
+            if not prober.get("sla_passed") or prober.get("http_5xx_count", 0) > 0 or prober.get("corruption_count", 0) > 0:
+                raise ValueError(
+                    f"{case_id} HA prober SLA failed: availability={prober.get('zero_downtime_availability_pct')}% "
+                    f"5xx={prober.get('http_5xx_count')} corruption={prober.get('corruption_count')}"
+                )
+        return matched
+
+    if doc.get("verdict") != "PASS":
+        codes = ",".join(str(c) for c in doc.get("failure_codes", [])) or "ROLLING_UPGRADE_FAILED"
+        raise ValueError(f"rolling upgrade verdict FAIL ({codes})")
+    if doc.get("failure_codes"):
+        raise ValueError("rolling upgrade PASS verdict must not carry failure_codes")
+    if not prober.get("sla_passed") or prober.get("http_5xx_count", 0) > 0 or prober.get("corruption_count", 0) > 0:
+        raise ValueError("rolling upgrade HA prober SLA failed despite PASS verdict")
+    if any(not isinstance(row, dict) or row.get("status") != "PASS" for row in cases):
+        raise ValueError("rolling upgrade has non-PASS case entries")
+    return doc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -169,6 +214,9 @@ def main():
     body.add_argument("--manifest", type=Path, required=True)
     body.add_argument("--key", required=True)
     body.add_argument("--body", type=Path, required=True)
+    rolling = commands.add_parser("check-rolling-verdict")
+    rolling.add_argument("--verdict", type=Path, required=True)
+    rolling.add_argument("--case")
     args = parser.parse_args()
     try:
         if args.command == "validate-delete":
@@ -188,6 +236,10 @@ def main():
             check_seed(args.manifest, args.keys_file)
         elif args.command == "check-body":
             check_body(args.manifest, args.key, args.body)
+        elif args.command == "check-rolling-verdict":
+            matched = validate_rolling_verdict(args.verdict, args.case)
+            if args.case:
+                print(json.dumps(safe_value(matched), ensure_ascii=False))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"upgrade evidence failed: {error}")
         return 1

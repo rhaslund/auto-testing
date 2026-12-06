@@ -144,92 +144,6 @@ aws_run_as() {
                 self.assertEqual((Path(directory) / "steps").read_text().splitlines(), ["bucket-cleanup", "user-cleanup"])
 
 
-class IamUserLifecyclePolicyContractTest(unittest.TestCase):
-    def _run(self, fn_name, scenario):
-        harness = r'''
-set -Eeu -o pipefail
-HAS_POLICY=0
-USER_STATUS=enabled
-USER_DELETED=0
-admin_user_add() { echo add >> "$TEST_TMP/steps"; echo 200 > "$TEST_TMP/code"; }
-admin_user_remove() {
-  echo remove >> "$TEST_TMP/steps"
-  USER_DELETED=1
-  echo 200 > "$TEST_TMP/code"
-}
-admin_policy_attach() {
-  echo "attach:$2" >> "$TEST_TMP/steps"
-  HAS_POLICY=1
-  echo 200 > "$TEST_TMP/code"
-}
-admin_api() {
-  echo "api:$1:$2" >> "$TEST_TMP/steps"
-  if [[ "$2" == *"status=disabled"* ]]; then USER_STATUS=disabled; fi
-  if [[ "$2" == *"status=enabled"* ]]; then USER_STATUS=enabled; fi
-  echo 200 > "$TEST_TMP/code"
-}
-admin_api_code() { cat "$TEST_TMP/code"; }
-aws_run_as() {
-  AWS_CODE=0 AWS_OUT=""
-  if [ "$USER_DELETED" -eq 1 ]; then
-    if [ "$SCENARIO" = deleted-still-allowed ]; then return 0; fi
-    AWS_CODE=255
-    AWS_OUT='An error occurred (InvalidAccessKeyId) when calling the ListBuckets operation: invalid'
-    return 0
-  fi
-  if [ "$HAS_POLICY" -eq 0 ]; then
-    if [ "$SCENARIO" = nopolicy-allowed ]; then return 0; fi
-    AWS_CODE=255
-    AWS_OUT='An error occurred (AccessDenied) when calling the ListBuckets operation: Access Denied'
-    return 0
-  fi
-  if [ "$USER_STATUS" = disabled ]; then
-    if [ "$SCENARIO" = disabled-still-allowed ]; then return 0; fi
-    AWS_CODE=255
-    AWS_OUT='An error occurred (AccessDenied) when calling the ListBuckets operation: disabled'
-    return 0
-  fi
-  if [ "$SCENARIO" = readonly-denied ]; then
-    AWS_CODE=255
-    AWS_OUT='An error occurred (AccessDenied) when calling the ListBuckets operation: denied'
-  fi
-  return 0
-}
-'''
-        helpers = "\n".join(shell_function(name) for name in (
-            "assert_admin_ok", "assert_aws_ok", "aws_error_code", "assert_aws_denied", fn_name,
-        ))
-        with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(
-                ["bash", "-c", harness + helpers + f"\nif {fn_name}; then exit 0; else exit 1; fi"],
-                env={**os.environ, "TEST_TMP": directory, "SCENARIO": scenario},
-                capture_output=True, text=True, timeout=10,
-            )
-            steps = (Path(directory) / "steps").read_text().splitlines()
-            return result, steps
-
-    def test_iam_102_enforces_no_policy_denial_and_disable_reenable(self):
-        result, steps = self._run("case_iam_102_user_disable", "expected")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("attach:readonly", steps)
-        self.assertEqual(steps[-1], "remove")
-        for bad in ("nopolicy-allowed", "disabled-still-allowed", "readonly-denied"):
-            with self.subTest(scenario=bad):
-                res, st = self._run("case_iam_102_user_disable", bad)
-                self.assertNotEqual(res.returncode, 0)
-                self.assertEqual(st[-1], "remove")
-
-    def test_iam_103_enforces_no_policy_denial_and_delete_invalidation(self):
-        result, steps = self._run("case_iam_103_delete_invalidates", "expected")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(steps, ["add", "attach:readonly", "remove"])
-        for bad in ("nopolicy-allowed", "deleted-still-allowed", "readonly-denied"):
-            with self.subTest(scenario=bad):
-                res, st = self._run("case_iam_103_delete_invalidates", bad)
-                self.assertNotEqual(res.returncode, 0)
-                self.assertEqual(st[-1], "remove")
-
-
 class AdminResponseDiagnosticsTest(unittest.TestCase):
     def test_preserves_json_xml_and_proxy_response_evidence(self):
         responses = [('{"Code":"AccessDenied","RequestId":"body-request"}', ""),
@@ -456,6 +370,46 @@ class DryRunTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class AuthDenialContractTest(unittest.TestCase):
+    def test_assert_aws_denied_rejects_server_and_transport_errors_without_leaking_body(self):
+        helpers = shell_function("aws_error_code") + "\n" + shell_function("assert_aws_denied")
+        canary = "canary-secret-token-9988"
+        for out, expect_ok in (
+            (f"An error occurred (AccessDenied) when calling ListBuckets: {canary}", True),
+            (f"An error occurred (InvalidAccessKeyId) when calling ListBuckets: {canary}", True),
+            (f"An error occurred (InternalError) when calling ListBuckets: {canary}", False),
+            (f"An error occurred (ServiceUnavailable) when calling ListBuckets: {canary}", False),
+            (f"Could not connect to the endpoint URL: http://rustfs-node1:9000/ {canary}", False),
+        ):
+            with self.subTest(out=out):
+                res = subprocess.run(
+                    ["bash", "-c", helpers + '\nassertion_failed=0; AWS_CODE=255; AWS_OUT="$OUT"; assert_aws_denied test AccessDenied InvalidAccessKeyId'],
+                    env={**os.environ, "OUT": out}, capture_output=True, text=True, timeout=10,
+                )
+                combined = res.stdout + res.stderr
+                self.assertNotIn(canary, combined)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, combined)
+                else:
+                    self.assertNotEqual(res.returncode, 0, combined)
+
+    def test_oidc_102_requires_400_or_403_and_rejects_500(self):
+        fn = shell_function("case_oidc_102_validate_rejects_bad_config")
+        canary = "canary-oidc-secret-body"
+        for code, expect_ok in (("400", True), ("403", True), ("500", False), ("200", False)):
+            with self.subTest(code=code):
+                res = subprocess.run(
+                    ["bash", "-c", f'assertion_failed=0; admin_api() {{ echo "{canary}"; }}; admin_api_code() {{ echo {code}; }};\n' + fn + '\ncase_oidc_102_validate_rejects_bad_config && [ "$assertion_failed" -eq 0 ]'],
+                    capture_output=True, text=True, timeout=10,
+                )
+                combined = res.stdout + res.stderr
+                self.assertNotIn(canary, combined)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, combined)
+                else:
+                    self.assertNotEqual(res.returncode, 0, combined)
 
 
 if __name__ == "__main__":

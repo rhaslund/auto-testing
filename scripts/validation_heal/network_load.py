@@ -8,10 +8,12 @@ import threading
 import time
 
 try:
+    from .execution_policy import require_reviewed_candidate_or_sweep
     from .heal_probe import payload, require, validate_s3_request
     from .heal_workload import Recorder
     from .network_fixtures import MPU_MINIMUM, MPU_SOURCE
 except ImportError:
+    from execution_policy import require_reviewed_candidate_or_sweep
     from heal_probe import payload, require, validate_s3_request
     from heal_workload import Recorder
     from network_fixtures import MPU_MINIMUM, MPU_SOURCE
@@ -55,11 +57,15 @@ DISK_SOURCE['62ff96774fa4139d45f14d70b70519aae8070ac0'] = DISK_SOURCE['85c706cac
 
 
 def source_reference(candidate):
-    require(candidate in SOURCE_FILES, 'DL operations are not reviewed for this exact candidate')
-    return {'candidateCommit': candidate, 'sourceFiles': {**SOURCE_FILES[candidate],
-        'crates/ecstore/src/set_disk/mod.rs': MPU_SOURCE[candidate],
+    pin = require_reviewed_candidate_or_sweep(
+        candidate, tuple(SOURCE_FILES),
+        'DL operations are not reviewed for this exact candidate',
+    )
+    ref_sha = pin['referenceCommit']
+    result = {'candidateCommit': candidate, 'sourceFiles': {**SOURCE_FILES[ref_sha],
+        'crates/ecstore/src/set_disk/mod.rs': MPU_SOURCE[ref_sha],
         'crates/ecstore/src/set_disk/metadata.rs': MPU_LAYOUT_SOURCE,
-        'crates/ecstore/src/disk/mod.rs': DISK_SOURCE[candidate],
+        'crates/ecstore/src/disk/mod.rs': DISK_SOURCE[ref_sha],
         'crates/ecstore/src/set_disk/ops/multipart.rs': MULTIPART_SOURCE},
         'multipartLayout': {'systemBucket': '.rustfs.sys/multipart', 'keyRoot': 'sha256(bucket + "/" + object)',
                             'uploadIdDecodedForScope': False},
@@ -67,6 +73,9 @@ def source_reference(candidate):
         'abortRefusalIsNotRollback': True, 'listDuringPartitionIsNotGlobalCompleteness': True,
         'maximumWorkers': 4, 'admissionSeconds': ADMISSION_SECONDS,
         'automaticMutationRetries': 0, 'serverCommitFenceClaimed': False}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
+    return result
 
 
 def digest(body):

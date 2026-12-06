@@ -100,14 +100,35 @@ INCARNATION_REGRESSIONS = {
         "relatedCases": ["heal.bucket-incarnation-recreation"], "barrierEvents": INCARNATION_EVENTS,
         "limits": "native storage commit evidence only; not canonical fleet checkpoint/MRF replay"},
 }
+DELETE_RECEIPT_CANDIDATE = "65be710589747ab69068841b3261535f52056b6d"
+DELETE_RECEIPT_SOURCE = "crates/ecstore/src/disk/local/delete_recovery.rs"
+DELETE_RECEIPT_PREFIX = "disk::local::delete_recovery::tests::"
+DELETE_RECEIPT_REGRESSIONS = {
+    "delete-receipt-publication-binding": {
+        "test": DELETE_RECEIPT_PREFIX + "delete_recovery_receipt_publication_rejects_replaced_transaction_directory",
+        "sourceAssertions": ["the transaction directory is replaced after the publisher pins it",
+            "publication returns OutdatedXLMeta", "the replacement directory receives no receipt"],
+        "fenceKind": "deterministic transaction-directory replacement in the exact candidate test",
+        "relatedCases": [],
+        "limits": "native Linux publication fence only; no fleet, performance or power-loss result"},
+    "delete-receipt-finalize-binding": {
+        "test": DELETE_RECEIPT_PREFIX + "delete_recovery_finalize_preserves_receipt_when_transaction_directory_is_replaced",
+        "sourceAssertions": ["a committed and finished transaction directory is replaced during proof removal",
+            "finalization returns OutdatedXLMeta", "the replacement proof and receipt remain byte-identical",
+            "the detached transaction retains its finished commit receipt"],
+        "fenceKind": "deterministic transaction-directory replacement in the exact candidate test",
+        "relatedCases": [],
+        "limits": "native Linux finalization fence only; no fleet, performance or power-loss result"},
+}
 CARGO_LOCK_SHA = "d8f7bc416ba67d19873d34e9389e5aa823b22d7d7552706a5a810cee26f6eda2"
 BUILD_ENV = {'CARGO_BUILD_JOBS': '2', 'CARGO_INCREMENTAL': '0', 'CARGO_PROFILE_RELEASE_DEBUG': '0',
              'CARGO_PROFILE_RELEASE_STRIP': 'debuginfo'}
 BUILD_COMMAND = ['cargo', 'test', '--locked', '--release', '-p', 'rustfs-ecstore', '--lib', '--no-run', '--message-format=json']
 REVIEWED_CANDIDATES = {
     CANDIDATE: {'sourceTree': '8071fb0a9e5353eb7d3fa58c8a58c8622473f2bd',
-        'sourceFiles': {SOURCE: SOURCE_SHA}, 'regressions': REGRESSIONS},
+        'cargoLockSha256': CARGO_LOCK_SHA, 'sourceFiles': {SOURCE: SOURCE_SHA}, 'regressions': REGRESSIONS},
     INCARNATION_CANDIDATE: {'sourceTree': 'd57bcda8b1551727ced7073ddd09f8c97c13485f',
+        'cargoLockSha256': CARGO_LOCK_SHA,
         'sourceFiles': {
             SOURCE: 'a375fbf105d2491e1582c65c417509ac3eff23db826db788eb0aeb629e07f6b8',
             'crates/ecstore/src/store/heal.rs': '5ecf643f43f6f61f5b13f777f68faafba37e58a98eecb8355254f2ea75a1e9b1',
@@ -116,18 +137,25 @@ REVIEWED_CANDIDATES = {
             'crates/ecstore/src/store/peer.rs': '85636a2536efc9e14fef0e1fe3d11de53093c45df44951b8fd08e4ed1edbf251',
             'crates/ecstore/src/set_disk/mod.rs': 'd4280fb89752f6198cb5641ea8ed23f5a41a4c87688e10bfce80a548e302e14f'},
         'regressions': {**REGRESSIONS, **INCARNATION_REGRESSIONS}},
+    DELETE_RECEIPT_CANDIDATE: {'sourceTree': '1b4652d4553a2c4345ea0fc76c79e299708ec2d3',
+        'cargoLockSha256': 'e2a303d49f04d367b3975a63f98d004a6b64943ee2788491b5b6b2558c079c0f',
+        'sourceFiles': {
+            DELETE_RECEIPT_SOURCE: 'ac6200499dfd3931c57dbb8258d4508c9277b92159516b55df433b0f959e99ca',
+            'crates/ecstore/src/disk/local.rs': '05a84add35042d906d1da57acd3e1f8edebec5a710a7a9d3277b63a52806b7e8',
+            'crates/ecstore/src/disk/os.rs': '0b0ee005eb6652a9ecda0d36637983bd8d1003e21c4dfca1cbe8b5abef27ea9b'},
+        'regressions': DELETE_RECEIPT_REGRESSIONS},
 }
 
 
 def runtime_environment(commit):
     # Match the candidate's nextest ecstore stack setup for real storage tests.
-    return {'RUST_MIN_STACK': '33554432'} if commit == INCARNATION_CANDIDATE else {}
+    return {'RUST_MIN_STACK': '33554432'} if commit in (INCARNATION_CANDIDATE, DELETE_RECEIPT_CANDIDATE) else {}
 
 
 def exact_command(binary, name, commit):
     # Captured output keeps libtest's result line intact while retaining every
     # successful test milestone; nocapture interleaves the first milestone.
-    output_flag = '--show-output' if commit == INCARNATION_CANDIDATE else '--nocapture'
+    output_flag = '--show-output' if commit in (INCARNATION_CANDIDATE, DELETE_RECEIPT_CANDIDATE) else '--nocapture'
     return [str(binary), name, '--exact', output_flag, '--test-threads=1']
 
 
@@ -180,7 +208,7 @@ def verify_manifest(directory):
     contract = REVIEWED_CANDIDATES.get(manifest.get('candidateCommit'))
     require(contract is not None and manifest.get('schemaVersion') == 1
             and manifest.get('candidateSourceTree') == contract['sourceTree']
-            and manifest.get('candidateCargoLockSha256') == CARGO_LOCK_SHA
+            and manifest.get('candidateCargoLockSha256') == contract['cargoLockSha256']
             and manifest.get('sourceFiles') == contract['sourceFiles']
             and manifest.get('regressions') == contract['regressions'] and manifest.get('sourceUnmodified') is True
             and manifest.get('optimized') is True and manifest.get('buildEnvironment') == BUILD_ENV
@@ -205,7 +233,7 @@ def build(source, commit, out):
     require(not subprocess.check_output(['git', '-C', str(source), 'ls-files', '--others', '--exclude-standard'], text=True).strip(),
             "native candidate checkout has untracked source/configuration")
     require(subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD^{tree}'], text=True).strip() == contract['sourceTree']
-            and sha(source / 'Cargo.lock') == CARGO_LOCK_SHA
+            and sha(source / 'Cargo.lock') == contract['cargoLockSha256']
             and all(sha(source / path) == digest for path, digest in contract['sourceFiles'].items()),
             "native source/tree/lock differs from its reviewed fence assertions")
     require(not out.exists() and shutil.disk_usage(source).free >= 12 * 1024**3,

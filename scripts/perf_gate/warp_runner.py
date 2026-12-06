@@ -98,7 +98,11 @@ _SIZE_UNITS: dict[str, int] = {
 _SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*$")
 _DURATION_PART_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|μs|ms|s|m|h)")
 _ERROR_LINE_RE = re.compile(
-    r"(<error>|serviceunavailable|the service is unavailable|errors:\s*[1-9][0-9]*)",
+    r"(<error>|serviceunavailable|the service is unavailable|slowdown|slowdownread|503 service unavailable|errors:\s*[1-9][0-9]*)",
+    re.IGNORECASE,
+)
+_HTTP_503_TOKEN_RE = re.compile(
+    r"(503|serviceunavailable|the service is unavailable|slowdown|slowdownread|reduce your request rate|write concurrency limit reached|disk read concurrency limit reached)",
     re.IGNORECASE,
 )
 
@@ -382,8 +386,14 @@ def _extract_sample_duration_ms(row: Mapping[str, Any]) -> float | None:
     )
     if explicit is not None:
         return explicit
-    start_ns = _coerce_finite_nonneg_float(row.get("start_ns"), field_name="start_ns")
-    end_ns = _coerce_finite_nonneg_float(row.get("end_ns"), field_name="end_ns")
+    start_ns = _coerce_finite_nonneg_float(
+        row.get("start_ns") if row.get("start_ns") not in (None, "") else row.get("start"),
+        field_name="start_ns",
+    )
+    end_ns = _coerce_finite_nonneg_float(
+        row.get("end_ns") if row.get("end_ns") not in (None, "") else row.get("end"),
+        field_name="end_ns",
+    )
     if start_ns is not None and end_ns is not None:
         if end_ns < start_ns:
             raise ValueError(f"end_ns ({end_ns}) preceded start_ns ({start_ns})")
@@ -457,9 +467,17 @@ def _summarize_raw_samples(
         if _is_error_sample(row):
             errors += 1
         code = row.get("http_status") or row.get("status_code")
-        if str(code) == "503":
+        err_text = str(row.get("error") or row.get("err") or "")
+        if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
             status_503 += 1
-        for ts_field, scale in (("start_ns", 1e-9), ("end_ns", 1e-9), ("timestamp_ms", 1e-3), ("timestamp_s", 1.0)):
+        for ts_field, scale in (
+            ("start_ns", 1e-9),
+            ("end_ns", 1e-9),
+            ("start", 1e-9),
+            ("end", 1e-9),
+            ("timestamp_ms", 1e-3),
+            ("timestamp_s", 1.0),
+        ):
             ts_val = _coerce_finite_nonneg_float(row.get(ts_field), field_name=ts_field)
             if ts_val is not None:
                 timestamps_s.append(ts_val * scale)
@@ -551,9 +569,15 @@ def parse_warp_csv_samples(
     concurrency: int = 64,
     duration_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Parse raw warp CSV sample records into exact P50/P90/P95/P99/P99.9 metrics."""
+    """Parse raw warp CSV or tab-delimited benchdata sample records into exact P50/P90/P95/P99/P99.9 metrics."""
 
-    reader = csv.DictReader(io.StringIO(raw_text))
+    non_comment_lines = [
+        line for line in raw_text.splitlines() if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not non_comment_lines:
+        raise ValueError("warp CSV sample file has no header")
+    delimiter = "\t" if "\t" in non_comment_lines[0] and "," not in non_comment_lines[0] else ","
+    reader = csv.DictReader(io.StringIO("\n".join(non_comment_lines)), delimiter=delimiter)
     if not reader.fieldnames:
         raise ValueError("warp CSV sample file has no header")
     records = [row for row in reader if any(val not in (None, "") for val in row.values())]
@@ -581,10 +605,13 @@ def parse_warp_text_report(
     reqs_line = None
     ttfb_line = None
     error_lines = 0
+    http_503_lines = 0
 
     for line in text.splitlines():
         if _ERROR_LINE_RE.search(line):
             error_lines += 1
+            if _HTTP_503_TOKEN_RE.search(line):
+                http_503_lines += 1
         if line.startswith("Report: "):
             current = line.split()[1].rstrip(".")
             continue
@@ -655,7 +682,7 @@ def parse_warp_text_report(
         "concurrency": concurrency,
         "sample_count": 0,
         "error_count": error_lines,
-        "http_503_count": 0,
+        "http_503_count": http_503_lines,
         "error_rate": 1.0 if error_lines > 0 else 0.0,
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,

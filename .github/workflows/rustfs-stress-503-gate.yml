@@ -1,0 +1,106 @@
+name: RustFS High-Concurrency 503 Stress Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Stress profile (pr-smoke or release-gate)"
+        required: false
+        default: "release-gate"
+      rustfs_ref:
+        description: "rustfs/rustfs git ref to build and stress-test"
+        required: false
+        default: "main"
+      external_endpoints:
+        description: "Optional external cluster endpoints (comma-separated); leave empty for 4x4 spawn-local"
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - "tools/rustfs-stress/**"
+      - "configs/stress_503_gate.toml"
+      - "rustfs-stress-503-gate.sh"
+      - "test_stress_503_gate.py"
+      - "scripts/perf_gate/warp_runner.py"
+      - ".github/workflows/rustfs-stress-503-gate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-gate-contract:
+    name: Stress Engine Unit & Contract Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run rustfs-stress cargo test, clippy, & release build
+        run: |
+          cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml
+          cargo clippy --locked --manifest-path tools/rustfs-stress/Cargo.toml --all-targets -- -D warnings
+          cargo build --release --locked --manifest-path tools/rustfs-stress/Cargo.toml
+      - name: Validate shell & Python gate tests
+        run: |
+          bash -n rustfs-stress-503-gate.sh
+          python3 -B -m unittest test_stress_503_gate.py test_perf_gate.py
+
+  distributed-4x4-stress-gate:
+    name: 4x4 High-Concurrency 503 Stress Simulation
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout auto-testing
+        uses: actions/checkout@v4
+        with:
+          path: auto-testing
+
+      - name: Checkout rustfs/rustfs
+        if: ${{ inputs.external_endpoints == '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ inputs.rustfs_ref || 'main' }}
+          path: rustfs-src
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install protoc for rustfs build
+        if: ${{ inputs.external_endpoints == '' }}
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Build rustfs server binary
+        if: ${{ inputs.external_endpoints == '' }}
+        working-directory: rustfs-src
+        run: cargo build --release --locked -p rustfs --bin rustfs
+
+      - name: Run High-Concurrency 503 Stress Gate
+        working-directory: auto-testing
+        run: |
+          chmod +x ./rustfs-stress-503-gate.sh
+          if [[ -n "${{ inputs.external_endpoints }}" ]]; then
+            ./rustfs-stress-503-gate.sh \
+              --mode gate \
+              --profile "${{ inputs.profile || 'release-gate' }}" \
+              --cluster-mode external \
+              --endpoints "${{ inputs.external_endpoints }}" \
+              --out-dir ./stress-gate-artifacts
+          else
+            ./rustfs-stress-503-gate.sh \
+              --mode gate \
+              --profile "${{ inputs.profile || 'release-gate' }}" \
+              --cluster-mode spawn-local \
+              --rustfs-bin "${GITHUB_WORKSPACE}/rustfs-src/target/release/rustfs" \
+              --out-dir ./stress-gate-artifacts
+          fi
+
+      - name: Upload 503 Attribution Report & Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustfs-stress-503-artifacts
+          path: auto-testing/stress-gate-artifacts/

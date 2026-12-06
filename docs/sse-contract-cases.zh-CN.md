@@ -29,7 +29,7 @@
 | `ENC-207` | SseCMultipartExact | SSE-C 多段上传的 CreateMultipartUpload 与 CompleteMultipartUpload 响应恰好只带客户头，带密钥读回字节一致，不带密钥被拒绝。 |
 | `ENC-208` | SseCPartKeyMismatch | UploadPart 不带密钥、带另一把密钥、或对明文上传带密钥，均以 400 InvalidRequest 拒绝；之后这次 SSE-C 上传仍能完成。 |
 | `ENC-209` | SseReadHeaderMismatch | 六种读请求头与对象落盘方式不符的 GET，各以确切的错误码拒绝，且不返回对象字节。 |
-| `ENC-210` | ListingEtagNotPlaintextMd5 | ListObjectsV2、ListObjects、ListObjectVersions 都不会把明文的 MD5 作为 SSE-S3 或 SSE-C 对象的 ETag，以一个明文对象作对照。 |
+| `ENC-210` | ListingEtagByEncryptionScheme | ListObjectsV2、ListObjects 与 ListObjectVersions 对新建单段 SSE-S3 与明文对象返回内容 MD5；SSE-C 对象的 ETag 存在且为不透明值。 |
 
 ## `rustfs-kms-test.sh` 里的用例
 
@@ -45,7 +45,7 @@
 | `KMS-606` | MultipartSseKmsExact | 三段的 SSE-KMS 上传在创建、完成、GET、HEAD 上恰好带该密钥的 SSE-KMS 响应头，长度完整，ETag 为三段形式。 |
 | `KMS-607` | SsePutHeaderNegatives | 十种畸形的 SSE 请求头组合以 400 InvalidArgument 拒绝，不存在的 KMS 密钥以 400 KMS.NotFoundException 拒绝；每个键的 HEAD 返回 404。 |
 | `KMS-608` | SseReadHeaderMismatch | 七种读请求头与对象落盘方式不符的 GET（含一个 SSE-KMS 对象），各以确切的错误码拒绝，且不返回对象字节。 |
-| `KMS-609` | ContextAndEtagNotEchoed | 带加密上下文写入的对象，其 PUT、GET、HEAD 响应不回显上下文；任何列举都不把明文 MD5 作为加密对象的 ETag。 |
+| `KMS-609` | ContextAndEtagNotEchoed | PUT、GET 与 HEAD 不回显 KMS 加密上下文；列举结果对新建单段 SSE-S3 与明文对象返回内容 MD5，对 SSE-KMS 与 SSE-C 对象返回不透明 ETag。 |
 
 ## 单独运行一条
 

@@ -131,6 +131,72 @@ Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rust
 
 The S3 script tests run the same live case when `RUSTFS_BIN` points to a candidate binary. Without a binary, CI runs the completion matching and error response tests.
 
+## Mixed site and bucket replication
+
+Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
+
+## Site replication warp dual-write network partition
+
+Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:
+
+```bash
+python3 scripts/site_replication_warp_partition.py \
+  --site1-endpoint http://10.128.16.1:9000 \
+  --site2-endpoint http://10.128.16.2:9000 \
+  --site1-ssh rdma1 --site2-ssh rdma2 \
+  --configure-site-replication \
+  --partition-cmd "ssh rdma2 'iptables -I INPUT -s 10.128.16.1 -j DROP && iptables -I OUTPUT -d 10.128.16.1 -j DROP'" \
+  --restore-cmd "ssh rdma2 'iptables -D INPUT -s 10.128.16.1 -j DROP && iptables -D OUTPUT -d 10.128.16.1 -j DROP'"
+```
+
+## LIST admission during a slow GET
+
+Case `s3.listing-budget.slow-get` runs a candidate image on a disposable single-drive Docker server. During a rate-limited GET, it checks that the primary GET slot is full, ListObjectsV2 returns the seeded key, and the cluster snapshot reports capacity in the independent LIST budget. It runs over HTTP/1.1 and HTTP/2 and checks that the GET slot reopens after disconnect.
+
+```bash
+scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
+```
+
+Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
+
+## Retention admission under concurrent updates
+
+Case `s3.retention-admission.cross-bucket-put` enables a one-request retention budget on a disposable single-drive candidate. A burst of retention updates must include successes and `503 SlowDown` rejections with `Retry-After: 1`. A normal PUT to another bucket must succeed and preserve its bytes. The case reads back an accepted retention, verifies that a rejected request published no retention, then retries it after the burst and reads it back.
+
+```bash
+scripts/validation_retention/retention_admission.sh <rustfs-candidate-image>
+```
+
+The case requires Docker, OpenSSL, and a curl version with AWS SigV4 support. The PR Smoke Gate runs it when dispatched with a candidate image.
+
+## Inter-node HTTP/2 during distributed startup
+
+Case `s3.http2-peer-bootstrap` starts three RustFS containers with four fresh volumes each and configures peer endpoints using Docker DNS. As soon as all nodes are ready, six concurrent workers issue signed S3 PUTs and ListObjectsV2 requests on different coordinators. The case checks that another node lists each acknowledged key and returns the original bytes. It also checks the fresh startup logs from all nodes for `ENHANCE_YOUR_CALM`.
+
+```bash
+scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS candidate image>
+```
+
+Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
+
+## Multipart cancellation after a member rejoins
+
+The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.
+
+```bash
+RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
+  --lib mpu_abort_after_member_rejoin -- --ignored
+```
+
+## Conditional writes with an offline preferred voter
+
+Case `offline_preferred_voter_serializes_conditional_writes` stops the first configured voter on a four-node, sixteen-drive cluster. Once each survivor reports four unavailable drives and write quorum, twelve concurrent writes target one existing object with the same original `If-Match` ETag. It requires exactly one success, eleven precondition failures, and the winning bytes from every survivor while the voter remains offline.
+
+```bash
+RUSTFS_BINARY=/absolute/path/to/rustfs cargo test --locked --manifest-path tools/rustfs-stress/Cargo.toml \
+  --lib offline_preferred_voter_serializes_conditional_writes -- --ignored
+```
+
 ## MRF long-root refresh compatibility
 
 Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The `admin.mrf-long-root-refresh` case starts a four-disk instance with a 257-byte root access key, seeds a committed unbound MRF snapshot, verifies that `POST /rustfs/admin/v4/heal/mrf/responsibilities/actions` `refresh` returns 200 `refreshed`, and checks that `acceptUnverifiedRisk` still caps persisted operator identities at 256 bytes.
@@ -157,6 +223,12 @@ RUSTFS_ACCESS_KEY=... RUSTFS_SECRET_KEY=... \
 It exits 0 when the case holds and 1 when it does not, an unreachable endpoint included; a wrong command line exits 64, never 2, which the suites read as UNSUPPORTED. See [the case contracts](docs/sse-contract-cases.md) ([中文](docs/sse-contract-cases.zh-CN.md)).
 
 `python3 -B -m unittest -v test_sse_contract_cases.py` runs every case against an in-memory S3 that behaves as required, then again with one behavior wrong at a time and requires the matching case to fail. This validates the oracles and the suite wiring, not RustFS.
+
+## Encrypted versions, cold tiers and OIDC rotation
+
+`KMS-204` in `rustfs-kms-test.sh` checks a versioned object across rotation of its KMS key. `TIER-108` in `rustfs-tier-test.sh` checks the encrypted noncurrent version after transition and the current version on the hot tier. Both cases retain the version IDs returned by PUT and check the exact payload and byte range read back for each version.
+
+The standalone OIDC regression runs three RustFS processes with a local Keycloak issuer. It checks STS at every node during a provider outage and after signing-key rotation, then uses the issued credentials for S3 operations. [Run the OIDC regression](docs/oidc-jwks-rotation.md).
 
 ## Bulk-delete regressions
 
@@ -201,10 +273,7 @@ cases use single-disk
 deployment. The scanner case uses the storage suite's single-node four-disk
 deployment, waits for a post-upload successful scanner cycle, and requires a
 complete usage snapshot with exactly 20 objects and 20,690 logical bytes.
-The separate `scanner-usage-regressions` module adds USAGE-01 through USAGE-20
-without changing that strict smoke test or the 158 source catalog cases.
-Run it explicitly with `rustfs-scanner-usage-test.sh` against existing endpoints;
-see [the usage regression contracts and evidence requirements](docs/scanner-usage-validation.md).
+The `scanner-usage-regressions` module includes endpoint probes, native scanner tests and USAGE-22, which checks Helm checkpoint recovery in a disposable Kubernetes namespace. Select a case with `rustfs-scanner-usage-test.sh`. [Scanner usage cases and prerequisites](docs/scanner-usage-validation.md).
 Public observations cannot prove internal ACK ordering or cross-cycle races,
 so missing candidate-native hooks remain BLOCKED or UNSUPPORTED.
 The endpoint-only usage runner records operator-supplied candidate and binary
@@ -249,6 +318,8 @@ The legacy S3 topology suite also checks historical regressions: fresh bucket cr
 Run `python3 -m unittest test_rustfs_s3_regressions.py` to exercise the assertions
 with mutated responses without a cluster. This validates the test oracles and
 cleanup logic, not live RustFS behavior.
+
+`S3C-306` signs 5 MiB UploadPart requests against an upload that declares SHA256. It checks the exact client errors for missing, different, and incorrect checksums, verifies an empty ListParts after the rejections, and checks the checksum echoed by a successful retry. The validation catalog selects it as `s3.compatibility.s3c-306`.
 
 ## Deep WORM / Object Lock
 
@@ -314,6 +385,40 @@ Recovery phases poll the probe endpoint's `/minio/health/cluster` and require HT
 ```bash
 bash -n rustfs-fault-tolerance-test.sh
 python3 -B -m unittest -v test_rustfs_fault_tolerance.py
+```
+
+## 4x4 all-volumes-full restart gate
+
+`4x4-all-volumes-full-and-restart-while-full` is a live-cluster admission gate. It fills a real 4-node by 4-volume cluster through S3, records the client error and the health snapshot once large PUTs fail, cold-restarts while the volumes are still full, and rewrites a tiny object and a 16 MiB object after S3 deletes. The full procedure is [the admission document](docs/4x4-all-volumes-full-and-restart-while-full.md).
+
+### 1. Background
+
+A 2026-12-04 on-demand 4x4 run (EC 12+4, one xl set, 5 GiB volumes partitioned from larger cloud disks) filled about 57.478 GiB, stayed up, and returned HTTP 503 `ServiceUnavailable` rather than a client-visible ENOSPC. Health still reported `ready=true`, `writeQuorum=true`, and `degradedReasons=[]`. Existing objects matched their latest SHA-256. A cold restart succeeded without deleting data. After 40 S3 deletes, 80-byte and 16 MiB PUT/GET succeeded even while `df` Avail stayed 0. DST S5 `scanner-delete-recovery-and-enospc` / `DriveEnospc` are simulation only. Jepsen `disk-full` is a bounded single-drive balloon. `bounded-volume-enospc` is a heal fixture. Current fuzz targets do not cover ENOSPC. None of those can replace this gate.
+
+### 2. Approach / handling plan
+
+Supply four SSH nodes and four endpoints yourself. The runner does not launch instances. Billing must be on-demand. Default mounts are `/data/disk01` through `/data/disk04`. Filesystems of 1–8 GiB are already bounded. Larger dedicated data disks can be partitioned to exactly 5 GiB with `--allow-partition --yes`; the root disk is refused. Fill uses 32 MiB objects and stops after 12 consecutive observable HTTP failures. Restart is stop-all then start-all via systemd, or an explicit argv, with SIGTERM then SIGKILL. It does not use `pkill -f`. Reclaim is S3 `DeleteObject` only.
+
+### 3. Test cases
+
+0. Topology admission for a 4x4 one-set cluster. 1. Fill until large PUTs fail. 2. Record the HTTP status and S3 code; do not fail only because the code is 503. 3. The process stays up. 4. Capture `/ready` and `/health`, including `ready`, `writeQuorum`, and `degradedReasons`, and record a writable claim while PUTs are failing instead of requiring `writeQuorum=false`. 5. Reads match the latest SHA-256. 6. Cold restart while full, without deleting user data. 7. After S3 delete, tiny and 16 MiB PUT/GET match.
+
+### 4. Gate / admission requirements
+
+The live combination is mandatory. Reviewers must not waive it by pointing at DST, Jepsen, fuzz, or `bounded-volume-enospc`. The manual workflow fails unless the dispatch acknowledges that and selects on-demand capacity outside `smoke-testing` and `pf-testing`. Harness unit tests and `--check-config` do not set `live_gate_pass`. A missing environment is exit 2, blocked, and is not a pass.
+
+### 5. Test objectives
+
+A pass means this cluster stayed up while every data volume filled, client errors and the health snapshot were recorded, committed objects still matched their latest digest, a full-disk cold restart reached ready without deleting data or skipping a disk, and S3 reclaim allowed a tiny and a 16 MiB rewrite.
+
+### 6. Failure situations
+
+Failures include a process crash during fill, no observable client error, a missing health snapshot, an unreadable object or a SHA mismatch against the latest digest, a cluster that cannot become ready after the full-disk restart, a skipped disk or a changed format, user data deleted before that restart, a filesystem wipe used instead of S3 delete, and a failed tiny or 16 MiB rewrite. Spot billing and a non-4x4 target also fail. HTTP 503 alone, `writeQuorum=true` while full, and `df` Avail remaining 0 after a successful delete do not fail the gate.
+
+```bash
+bash -n rustfs-4x4-all-volumes-full-restart.sh
+python3 -B -m unittest -v test_4x4_all_volumes_full_restart.py
+python3 -B scripts/live_cluster_diskfull.py --check-config
 ```
 
 ## XFS node replacement regression

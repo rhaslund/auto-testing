@@ -626,13 +626,145 @@ heal_progress_field() {
     | if $p == null then "null" else (($p[$c] // $p[$s] // null) | if . == null then "null" else tostring end) end'
 }
 
-# Sample data verification after heal: list the test bucket and GET a sample of
-# objects. Every GET must return 200 — this is the end-to-end proof that the
-# cluster can still reconstruct the data after repair.
+# Sample data verification after heal: list the test bucket, HEAD + GET a sample
+# of objects, and verify every downloaded object's byte length, ETag consistency,
+# and MD5 checksum (for single-part objects) rather than discarding to /dev/null.
+verify_object_checksum() {
+  local bucket="$1" key="$2"
+  local amz_date date_stamp host_port
+  local canonical_headers signed_headers canonical_request string_to_sign
+  local scope k_date k_region k_service k_signing signature auth url
+  local head_hdr get_hdr body_file head_code get_code
+  local head_len head_etag get_etag actual_len actual_md5 actual_sha256
+
+  host_port="${API_ENDPOINT#*://}"
+  host_port="${host_port%%/*}"
+  url="http://${host_port}/${bucket}/${key}"
+  head_hdr="$(mktemp)"
+  get_hdr="$(mktemp)"
+  body_file="$(mktemp)"
+
+  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
+  date_stamp="${amz_date:0:8}"
+  canonical_headers="host:${host_port}
+x-amz-content-sha256:UNSIGNED-PAYLOAD
+x-amz-date:${amz_date}
+"
+  signed_headers="host;x-amz-content-sha256;x-amz-date"
+  scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
+  k_date="$(hmac_sha256_hex "$(hex_of_ascii "AWS4${SECRET_KEY}")" "${date_stamp}")"
+  k_region="$(hmac_sha256_hex "${k_date}" "${SIGV4_REGION}")"
+  k_service="$(hmac_sha256_hex "${k_region}" "${SIGV4_SERVICE}")"
+  k_signing="$(hmac_sha256_hex "${k_service}" "aws4_request")"
+
+  # 1) HEAD object for authoritative Content-Length + ETag
+  canonical_request="HEAD
+/${bucket}/${key}
+
+${canonical_headers}
+${signed_headers}
+UNSIGNED-PAYLOAD"
+  string_to_sign="AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+$(sha256_hex "${canonical_request}")"
+  signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
+  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+  head_code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -I -D "${head_hdr}" -o /dev/null -w '%{http_code}' \
+    -H "Host: ${host_port}" \
+    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-date: ${amz_date}" \
+    -H "Authorization: ${auth}" \
+    -X HEAD "${url}")" || head_code="000"
+  if [ "${head_code}" != "200" ]; then
+    printf '\033[1;31m[ERROR]\033[0m HEAD %s failed (HTTP %s)\n' "${key}" "${head_code}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+
+  # 2) GET full object body + headers
+  canonical_request="GET
+/${bucket}/${key}
+
+${canonical_headers}
+${signed_headers}
+UNSIGNED-PAYLOAD"
+  string_to_sign="AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+$(sha256_hex "${canonical_request}")"
+  signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
+  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+  get_code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -D "${get_hdr}" -o "${body_file}" -w '%{http_code}' \
+    -H "Host: ${host_port}" \
+    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-date: ${amz_date}" \
+    -H "Authorization: ${auth}" \
+    -X GET "${url}")" || get_code="000"
+  if [ "${get_code}" != "200" ]; then
+    printf '\033[1;31m[ERROR]\033[0m GET %s failed (HTTP %s)\n' "${key}" "${get_code}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+
+  head_len="$(awk 'tolower($1)=="content-length:" {gsub(/\r/, "", $2); print $2}' "${head_hdr}" | tail -n 1)"
+  head_etag="$(awk 'tolower($1)=="etag:" {gsub(/[\r"]/, "", $2); print tolower($2)}' "${head_hdr}" | tail -n 1)"
+  get_etag="$(awk 'tolower($1)=="etag:" {gsub(/[\r"]/, "", $2); print tolower($2)}' "${get_hdr}" | tail -n 1)"
+  actual_len="$(wc -c < "${body_file}" | tr -d ' ')"
+
+  if [ -z "${actual_len}" ] || [ "${actual_len}" -le 0 ]; then
+    printf '\033[1;31m[ERROR]\033[0m GET %s returned empty payload (len=%s)\n' "${key}" "${actual_len:-0}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+  if [ -n "${head_len}" ] && [ "${actual_len}" != "${head_len}" ]; then
+    printf '\033[1;31m[ERROR]\033[0m GET %s size mismatch: got %s bytes, HEAD Content-Length=%s\n' "${key}" "${actual_len}" "${head_len}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+  if [ -n "${head_etag}" ] && [ -n "${get_etag}" ] && [ "${head_etag}" != "${get_etag}" ]; then
+    printf '\033[1;31m[ERROR]\033[0m GET %s ETag mismatch: GET=%s HEAD=%s\n' "${key}" "${get_etag}" "${head_etag}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+
+  if command -v md5sum >/dev/null 2>&1; then
+    actual_md5="$(md5sum "${body_file}" | awk '{print tolower($1)}')"
+  elif command -v md5 >/dev/null 2>&1; then
+    actual_md5="$(md5 -q "${body_file}" | tr '[:upper:]' '[:lower:]')"
+  else
+    actual_md5="$(openssl dgst -md5 -hex "${body_file}" 2>/dev/null | awk '{print tolower($NF)}')"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha256="$(sha256sum "${body_file}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sha256="$(shasum -a 256 "${body_file}" | awk '{print $1}')"
+  else
+    actual_sha256="$(openssl dgst -sha256 -hex "${body_file}" 2>/dev/null | awk '{print $NF}')"
+  fi
+
+  # For single-part objects (standard 32-hex MD5 ETag), require exact byte MD5 match.
+  if [[ "${head_etag}" =~ ^[0-9a-f]{32}$ ]]; then
+    if [ "${actual_md5}" != "${head_etag}" ]; then
+      printf '\033[1;31m[ERROR]\033[0m GET %s MD5 corruption: downloaded=%s expected_etag=%s sha256=%s\n' \
+        "${key}" "${actual_md5}" "${head_etag}" "${actual_sha256}" >&2
+      rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+      return 1
+    fi
+  elif [ -z "${head_etag}" ] || ! [[ "${head_etag}" =~ ^[0-9a-f]{32}-[0-9]+$ ]]; then
+    printf '\033[1;31m[ERROR]\033[0m GET %s missing/unrecognized ETag=%s\n' "${key}" "${head_etag:-<empty>}" >&2
+    rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+    return 1
+  fi
+
+  rm -f "${head_hdr}" "${get_hdr}" "${body_file}"
+  return 0
+}
+
 verify_data_readable() {
-  local list body code keys key count checked ok
+  local list code keys key count checked ok
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: S3 read-back verification of ${WARP_BUCKET}"
+    log "DRY-RUN: S3 read-back integrity verification of ${WARP_BUCKET}"
     return 0
   fi
   list="$(admin_api GET "/${WARP_BUCKET}" "list-type=2&max-keys=1000")"
@@ -645,20 +777,16 @@ verify_data_readable() {
   # early and SIGPIPEs grep/sed under pipefail).
   keys="$(printf '%s' "${list}" | grep -oE '<Key>[^<]+</Key>' | sed 's#</\?Key>##g' | sed -n '1,20p')"
   count="$(printf '%s\n' "${keys}" | sed '/^$/d' | wc -l | tr -d ' ')"
-  log "data verification: ${count} object(s) sampled from the bucket; reading each (status-code check)..."
+  log "data verification: ${count} object(s) sampled from the bucket; verifying size/ETag/MD5 checksums..."
   checked=0; ok=0
   while IFS= read -r key; do
     [ -z "${key}" ] && continue
-    admin_api GET "/${WARP_BUCKET}/${key}" "" "" discard
-    code="$(admin_api_code)"
     checked=$((checked + 1))
-    if [ "${code}" = "200" ]; then
+    if verify_object_checksum "${WARP_BUCKET}" "${key}"; then
       ok=$((ok + 1))
-    else
-      printf '\033[1;31m[ERROR]\033[0m GET %s failed (HTTP %s)\n' "${key}" "${code}" >&2
     fi
   done <<<"${keys}"
-  log "data verification: ${ok}/${checked} objects read successfully"
+  log "data verification: ${ok}/${checked} objects verified bit-exact"
   [ "${checked}" -gt 0 ] && [ "${ok}" -eq "${checked}" ]
 }
 
@@ -1037,8 +1165,8 @@ step6_monitor_heal() {
       warn "heal progress is null while the task is running (server-side reporting gap; see rustfs/backlog#2035)"
     fi
 
-    if [ "${failed_n}" -gt 0 ] || printf '%s' "${summary}" | grep -qiE 'fail|error'; then
-      printf '\033[1;31m[ERROR]\033[0m heal reported failed objects (%s)\n' "${failed_n}" >&2
+    if [ "${failed_n}" -gt 0 ] || printf '%s' "${summary}" | grep -qiE 'fail|error|stopped|cancel'; then
+      printf '\033[1;31m[ERROR]\033[0m heal reported failed/stopped status (summary=%s, objects_failed=%s)\n' "${summary}" "${failed_n}" >&2
       printf '%s\n' "--- full heal status JSON ---" >&2
       printf '%s\n' "${body}" >&2
       # Keep the status snapshot and the per-object entries with the other
@@ -1057,10 +1185,10 @@ step6_monitor_heal() {
 
     # Success only for a real terminal summary; "running"/"notFound"/"" mean
     # the task is still going (or lives on another node) — keep polling.
-    if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done|stopped)$'; then
+    if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done)$'; then
       log "heal done: summary=${summary} failed=0 (server verdict)"
       if [ "${vm002_used}" -le "${pre_outage_used}" ]; then
-        warn "heal finished but ${NODES[${OUTAGE_NODE_INDEX}]} usage did not grow (${pre_outage_used}GB -> ${vm002_used}GB); the repair may not have landed on its disks"
+        die "heal finished but ${NODES[${OUTAGE_NODE_INDEX}]} usage did not grow (${pre_outage_used}GB -> ${vm002_used}GB); the repair did not land on its disks"
       fi
       final_status_file="$(mktemp "${TMPDIR:-/tmp}/rustfs-heal-final-status.XXXXXX.json" 2>/dev/null \
         || printf '%s' "${TMPDIR:-/tmp}/rustfs-heal-final-status.$$.json")"
@@ -1118,7 +1246,7 @@ step7_analyze_results() {
     die "heal test FAILED: data read-back verification failed (see errors above)"
   fi
 
-  if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done|stopped)$' \
+  if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done)$' \
     && [ "${failed_n}" -eq 0 ]; then
     log "heal test PASSED: cluster heal complete, 0 failed, data read-back OK, ${NODES[${OUTAGE_NODE_INDEX}]}_used=${outage_used}GB"
 
@@ -1129,25 +1257,28 @@ step7_analyze_results() {
     # full heal-status body, not in the summary status string; `|| true`
     # keeps an empty grep from tripping the ERR trap under pipefail — that
     # regression turned a PASSED heal into a step-7 FAIL (run 40303804842).
-    local mrf_leak
+    local mrf_leak heal_endpoint="${ENDPOINT:-${API_ENDPOINT}}"
     mrf_leak="$(printf '%s' "${body}" | grep -oE '"bucket":"[^"]*"' | sort -u | while read -r bq; do
       bq_name=$(printf '%s' "${bq}" | sed 's/"bucket":"//;s/"//')
-      if ! aws s3api head-bucket --bucket "${bq_name}" 2>/dev/null; then
+      if ! AWS_ACCESS_KEY_ID="${ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${SECRET_KEY}" \
+        AWS_DEFAULT_REGION="${SIGV4_REGION}" AWS_EC2_METADATA_DISABLED=true \
+        aws --endpoint-url "${heal_endpoint}" s3api head-bucket --bucket "${bq_name}" 2>/dev/null; then
         printf 'MRF intent references deleted bucket: %s\n' "${bq_name}"
       fi
     done || true)"
     if [ -n "${mrf_leak}" ]; then
-      log "HEAL-STEP 8 MRF intent leak: ${mrf_leak}"
+      die "HEAL-STEP 8 MRF intent leak: ${mrf_leak}"
     fi
 
-    # HEAL-STEP 9: inline-object heal rollback backups must not be stranded
-    # (rustfs#8608). A leftover rustfs_inline_rb/xl.meta.bkp under a live
-    # object keeps the durable MRF repair retrying that object with SlowDown
-    # forever; after a completed heal no such residue may remain.
+    # HEAL-STEP 9: inline-object heal rollback backups and overwrite-abort
+    # receipts must not be stranded (rustfs#8608, rustfs#9892). A leftover
+    # rustfs_inline_rb/xl.meta.bkp or xl.meta.overwrite-aborted under a live
+    # object keeps durable MRF repair retrying or strands rollback witnesses;
+    # after a completed heal no such residue may remain.
     local bkp_residue="" node_residue
     for node in "${NODES[@]}"; do
       node_residue="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
-        "find /data/rustfs* -name '.rustfs.sys' -prune -o \\( -name 'xl.meta.bkp' -o -type d -name 'rustfs_inline_rb' \\) -print 2>/dev/null" || true)"
+        "find /data/rustfs* -name '.rustfs.sys' -prune -o \\( -name 'xl.meta.bkp' -o -name 'xl.meta.overwrite-aborted' -o -type d -name 'rustfs_inline_rb' \\) -print 2>/dev/null" || true)"
       if [ -n "${node_residue}" ]; then
         bkp_residue="${bkp_residue}
 ${node}:
@@ -1155,7 +1286,7 @@ ${node_residue}"
       fi
     done
     if [ -n "${bkp_residue}" ]; then
-      warn "HEAL-STEP 9 rollback-backup residue after heal (rustfs#8608):
+      die "HEAL-STEP 9 rollback-backup residue after heal (rustfs#8608):
 ${bkp_residue}"
     else
       log "HEAL-STEP 9: no rollback-backup residue on any drive"

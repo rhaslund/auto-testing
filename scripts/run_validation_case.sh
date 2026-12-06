@@ -38,7 +38,7 @@ case "${CASE_ID}" in
   source-procedure.table.*)
     SUITE=rustfs-table-test.sh; EXTRA_ARGS=() ;;
   source-procedure.upgrade.*)
-    SUITE=rustfs-upgrade-test.sh; EXTRA_ARGS=(--topology single-single --backends local) ;;
+    SUITE=rustfs-upgrade-test.sh; EXTRA_ARGS=(--topology single-multi --backends local) ;;
   scanner.usage-convergence|scanner.status-readiness|ilm.*)
     SUITE=rustfs-storage-test.sh; EXTRA_ARGS=() ;;
   kms.sse-kms-round-trip)

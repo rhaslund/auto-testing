@@ -27,6 +27,7 @@ try:
     from .shards import files, map_target, validate_fault, validate_repaired_physical
     from .versions import public_version_id
     from .stop import idle_fleet
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
     from heal_workload import Recorder, verify_seed
@@ -37,6 +38,7 @@ except ImportError:
     from shards import files, map_target, validate_fault, validate_repaired_physical
     from versions import public_version_id
     from stop import idle_fleet
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.admin-scope-isolation"
@@ -211,7 +213,10 @@ def run_branch(args, topology, nodes, branch):
     buckets = [bucket, bucket + "-other"]
     fleet.snapshot_buckets = buckets
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] == REFERENCE["candidateCommit"], "scope/nullable selector contract is not reviewed for this candidate")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (REFERENCE["candidateCommit"],),
+        "scope/nullable selector contract is not reviewed for this candidate",
+    )
     access, secret = secrets.token_hex(16), secrets.token_hex(24)
     os.environ.update(HEAL_ACCESS_KEY=access, HEAL_SECRET_KEY=secret)
     binding = {"schemaVersion": 1, "runId": run_id, "jumpHostOnly": True, "exclusiveHealService": True,
@@ -221,7 +226,11 @@ def run_branch(args, topology, nodes, branch):
         "candidatePackageSha256": candidate["package_sha256"], "candidateBinarySha256": args.binary_sha,
         "rcBinarySha256": hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(), "maxInventoryObjects": 128,
         "maxInventoryBytes": 256 * 1024**2}
-    fleet.record("source-bound-scope-contract", REFERENCE)
+    scope_contract = (
+        REFERENCE if pin["reviewedCandidate"]
+        else {**REFERENCE, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("source-bound-scope-contract", scope_contract)
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
     fleet.record("binding", binding)
     probe, active = Probe(binding), []

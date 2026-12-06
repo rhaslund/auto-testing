@@ -9,11 +9,14 @@ reason when it cannot make a canonical PASS claim.
 from __future__ import annotations
 
 import os
-from typing import Mapping
+import re
+from typing import Iterable, Mapping
 
 
 ENABLE_ENV = "AUTO_TESTING_ENABLE_ENV_GATED_HEAL"
 CAPABILITIES_ENV = "VALIDATION_HEAL_ENVIRONMENT_CAPABILITIES"
+CONTINUOUS_MAIN_ENV = "VALIDATION_HEAL_ALLOW_CONTINUOUS_MAIN"
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _environment(
@@ -187,3 +190,42 @@ def policy_for(case_id: str) -> dict | None:
 def enabled(environ: Mapping[str, str] | None = None) -> bool:
     values = environ if environ is not None else os.environ
     return values.get(ENABLE_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def continuous_main_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    values = environ if environ is not None else os.environ
+    return values.get(CONTINUOUS_MAIN_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def require_reviewed_candidate_or_sweep(
+    candidate_sha: object,
+    allowed_shas: Iterable[str],
+    message: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict:
+    """Enforce reviewed SHA pins by default, or allow continuous-main sweeps.
+
+    When VALIDATION_HEAL_ALLOW_CONTINUOUS_MAIN is truthy and ``candidate_sha``
+    is a well-formed 40-char lowercase git commit SHA, returns metadata marking
+    ``candidatePinMode: "continuous-main"`` and the latest reviewed reference
+    commit as ``referenceCommit``. Otherwise raises ValueError(message).
+    """
+    ordered = tuple(allowed_shas)
+    if not isinstance(candidate_sha, str) or not _SHA40_RE.fullmatch(candidate_sha):
+        raise ValueError(message)
+    if candidate_sha in ordered:
+        return {
+            "candidatePinMode": "reviewed-pin",
+            "reviewedCandidate": True,
+            "candidateCommit": candidate_sha,
+            "referenceCommit": candidate_sha,
+        }
+    if continuous_main_enabled(environ):
+        return {
+            "candidatePinMode": "continuous-main",
+            "reviewedCandidate": False,
+            "candidateCommit": candidate_sha,
+            "referenceCommit": ordered[-1] if ordered else candidate_sha,
+        }
+    raise ValueError(message)

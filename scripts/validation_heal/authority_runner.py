@@ -27,6 +27,7 @@ try:
     from .shards import map_target
     from .stop import idle_fleet
     from .versions import validate_unrecoverable_get, verify_quorum_contract
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from authority import CASE_ID, BRANCHES, census, object_files, validate_split, validate_negative_task, verify_native
     from heal_probe import Probe, canonical, compare_inventories, payload, require, save
@@ -39,6 +40,7 @@ except ImportError:
     from shards import map_target
     from stop import idle_fleet
     from versions import validate_unrecoverable_get, verify_quorum_contract
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 SIZE = 1024**2 + 73
@@ -117,8 +119,13 @@ def run_branch(args, topology, nodes, branch):
     directory = args.evidence / topology / branch
     directory.mkdir(parents=True)
     candidate = json.loads(args.candidate.read_text())
-    require(candidate['source_sha'] == CANDIDATE, 'unreviewed C07 candidate authority policy')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), (CANDIDATE,),
+        'unreviewed C07 candidate authority policy',
+    )
     result = {'topology': topology, 'branch': branch, 'verdict': 'RUNNING', 'cleanup': 'PENDING'}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
     if branch == 'native-authority-fence':
         try:
             require(args.native_directory is not None, 'C07 requires immutable separately collected native evidence')

@@ -19,6 +19,7 @@ from uuid import UUID
 from .client import Client, Evidence, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
 from .contracts import CASES, assertion_id, select_cases
 from .cycle import CycleTracker
+from . import helm_checkpoint
 from .native import run_native
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -332,19 +333,53 @@ class PublicProbe:
         self.wait_usage(bucket, values)
         baseline = self.sample(bucket)
         require(baseline.get("metadata_available"), "Candidate lacks per-bucket value metadata", "UNSUPPORTED")
-        self.fixture.put(bucket, "range-0/nested/key-000000", 8291)
+        require(baseline["state"] == "certified" and baseline["certificate"] is not None,
+                "Could not establish the initial per-bucket certificate", "BLOCKED")
+        initial_cycle = self.observed[-1]["scanner_cycle"]
+        reference = baseline
+        reference_cycle = initial_cycle
+        sampled_cycles = set()
         carried_or_observed = []
-        for _ in range(self.options.freshness_samples):
+        deadline = time.monotonic() + self.options.convergence_timeout
+        writes = 0
+        while len(sampled_cycles) < self.options.freshness_samples and time.monotonic() < deadline:
+            # Keep the bucket changing while a budgeted walk is in flight. Repeated
+            # reads of one published cycle cannot exhaust the observation window.
+            self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
+                             endpoint_index=writes % len(self.options.endpoints))
+            writes += 1
             view = self.sample(bucket)
+            cycle = self.observed[-1]["scanner_cycle"]
+            if cycle is not None and cycle != initial_cycle:
+                sampled_cycles.add(cycle)
+            if view["state"] == "certified":
+                reference = view
+                reference_cycle = cycle
             if view["state"] == "carried":
-                require(view["certificate"] == baseline["certificate"], "Carried value replaced its original certificate")
+                certificate = view["certificate"]
+                if certificate != reference["certificate"]:
+                    # A cached Admin read can jump over the publication that certified this value.
+                    if (certificate is not None and certificate["epoch"] == self.observed[-1]["scanner_epoch"]
+                            and reference_cycle is not None and cycle is not None
+                            and reference_cycle < certificate["cycle"] < cycle
+                            and certificate["cycle"] not in sampled_cycles):
+                        raise ProbeError(f"Carried certificate cycle {certificate['cycle']} was not sampled "
+                                         f"between publications {reference_cycle} and {cycle}", "BLOCKED")
+                    raise ProbeError("Carried value replaced its original certificate", "FAIL")
+                require((view["count"], view["size"]) == (reference["count"], reference["size"]),
+                        "Carried counters changed without a new certificate")
                 carried_or_observed.append(view)
             if view["state"] == "observed":
                 require(view["certificate"] is None, "Observed value inherited a certificate")
                 carried_or_observed.append(view)
-            time.sleep(self.options.poll_interval)
+            time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
         require(carried_or_observed, "No carried or observed value was exposed during this public sampling window", "BLOCKED")
-        self.check(0, {"baseline": baseline, "carried_or_observed": carried_or_observed})
+        require(len(sampled_cycles) == self.options.freshness_samples,
+                f"Observed {len(sampled_cycles)} of {self.options.freshness_samples} distinct post-mutation publications", "BLOCKED")
+        values, oracle = self.fixture.oracle(bucket)
+        settled = self.wait_usage(bucket, values)
+        self.check(0, {"baseline": baseline, "writes": writes, "published_cycles": sorted(sampled_cycles),
+                       "carried_or_observed": carried_or_observed, "final_inventory": oracle, "convergence": settled})
 
     def recreation(self):
         bucket = self.fixture.create("recreated")
@@ -412,7 +447,19 @@ def execute_case(case, directory, options, provenance, native_manifest=None, cli
               "verdict": "RUNNING", "started_at": utc_now(), "cleanup_status": "PENDING",
               "provenance": provenance, "assertions": [], "capabilities": {}, "hit_count": 0}
     records, errors = {}, []
+    helm_cleanup = {}
     try:
+        if case.assertions[0][0] == "helm":
+            identifier = assertion_id(case, 0)
+            try:
+                path = helm_checkpoint.run(options, provenance, evidence, helm_cleanup)
+            except (OSError, ValueError, KeyError, ProbeError) as exc:
+                failure = exc if isinstance(exc, ProbeError) else ProbeError(str(exc))
+                path = evidence.save("helm-checkpoint-error", {"reason": str(failure)})
+                records[identifier] = {"status": failure.verdict, "reason": str(failure), "evidence": [path]}
+                raise failure
+            records[identifier] = {"status": "PASS", "evidence": [path]}
+            result["provenance"] = {**provenance, "binary_identity_source": "SHA-256 verified inside the RustFS pod"}
         if case.scenario and options.execution != "native":
             require(options.endpoints, "Explicit --endpoint is required for public probes", "BLOCKED")
             client = client_factory(options.endpoints, options.admin_endpoints, evidence,
@@ -467,13 +514,16 @@ def execute_case(case, directory, options, provenance, native_manifest=None, cli
     finally:
         if fixture:
             cleanup, cleanup_path = fixture.cleanup()
+        elif helm_cleanup:
+            cleanup = helm_cleanup["status"]
+            cleanup_path = evidence.save("namespace-cleanup", helm_cleanup)
         else:
             cleanup = "PASS"
             cleanup_path = evidence.save("cleanup", {"status": "PASS", "owned_buckets": [], "reason": "no public fixture created"})
         result["cleanup_status"] = cleanup
         if any(error.cleanup_status == "FAIL" for error in errors):
             result["cleanup_status"] = "FAIL"
-        if cleanup != "PASS":
+        if fixture and cleanup != "PASS":
             errors.append(ProbeError("Fixture cleanup failed; retain owned-buckets.json for scoped recovery"))
         for index, (_, text) in enumerate(case.assertions):
             identifier = assertion_id(case, index)
@@ -525,6 +575,8 @@ def main(argv=None):
     parser.add_argument("--validation-case", help="one canonical validation ID")
     parser.add_argument("--endpoint", action="append", default=[])
     parser.add_argument("--admin-endpoint", action="append", default=[])
+    parser.add_argument("--helm-chart", type=Path, default=os.environ.get("RUSTFS_USAGE_HELM_CHART"), help="Packaged RustFS chart for USAGE-22")
+    parser.add_argument("--kube-context", default=os.environ.get("RUSTFS_USAGE_KUBE_CONTEXT"), help="Disposable Kubernetes context for USAGE-22")
     parser.add_argument("--artifacts-dir", "--validation-artifacts-dir", dest="artifacts", type=Path, required=True)
     parser.add_argument("--candidate-manifest", type=Path, required=True)
     parser.add_argument("--testing-commit")
@@ -538,7 +590,8 @@ def main(argv=None):
     parser.add_argument("--native-timeout", type=float, default=900)
     parser.add_argument("--poll-interval", type=float, default=5)
     parser.add_argument("--objects", type=int, default=32)
-    parser.add_argument("--freshness-samples", type=int, default=6)
+    parser.add_argument("--freshness-samples", type=int, default=6,
+                        help="Diagnostic sample count. USAGE-09 counts distinct post-mutation publications.")
     parser.add_argument("--load-seconds", type=float, default=0, help="USAGE-17 requires at least 3600; disabled by default")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("-y", "--yes", action="store_true", help="accepted for the canonical runner; no node changes are performed")
@@ -553,7 +606,8 @@ def main(argv=None):
                                            args.poll_interval, args.freshness_samples)), "Timeouts and sample counts must be positive", "INFRA_ERROR")
         require(2 <= args.objects <= 100000 and math.isfinite(args.load_seconds) and args.load_seconds >= 0, "Fixture counts or load duration are outside the supported bounds", "INFRA_ERROR")
         if args.dry_run:
-            print(json.dumps({"cases": [case.id for case in selected], "mutations": "suite-owned buckets only",
+            mutations = "suite-owned buckets and an isolated USAGE-22 namespace" if any(case.number == 22 for case in selected) else "suite-owned buckets only"
+            print(json.dumps({"cases": [case.id for case in selected], "mutations": mutations,
                               "node_actions": [], "native_capability_required": [case.id for case in selected
                                if any(kind == "native" for kind, _ in case.assertions)]}, indent=2))
             return 0
@@ -571,7 +625,7 @@ def main(argv=None):
         provenance = {"candidate_url": candidate["package_url"], "candidate_sha256": candidate["package_sha256"],
                       "binary_sha256": candidate["binary_sha256"], "source_commit": candidate["source_sha"],
                       "testing_commit": actual_commit, "rc_path": str(Path(rc_path).resolve()), "rc_sha256": sha256(rc_path),
-                      "binary_identity_source": "operator-supplied candidate manifest; suite does not deploy or inspect host binaries"}
+                      "binary_identity_source": "operator-supplied candidate manifest"}
         native = json.loads(args.native_manifest.read_text()) if args.native_manifest else None
         args.artifacts.mkdir(parents=True)
         (args.artifacts / "run-configuration.json").write_text(json.dumps({

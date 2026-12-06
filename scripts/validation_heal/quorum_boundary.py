@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 import copy
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
+UTC = timezone.utc
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ try:
     from .shards import files, map_target, run_task, validate_fault, validate_repaired_physical, verify_cohort
     from .versions import (validate_version_receipts, validate_unrecoverable_get,
                            verify_quorum_contract, verify_version_s3)
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, payload, require, save
     from heal_workload import Recorder, verify_seed
@@ -35,6 +37,7 @@ except ImportError:
     from shards import files, map_target, run_task, validate_fault, validate_repaired_physical, verify_cohort
     from versions import (validate_version_receipts, validate_unrecoverable_get,
                           verify_quorum_contract, verify_version_s3)
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.read-quorum-boundary"
@@ -91,9 +94,15 @@ LOCK_REFERENCES['1a3f038c90704f9ad9693eddcf7d861c9530f13c'] = {
 
 
 def lock_reference(candidate_commit):
-    require(isinstance(candidate_commit, str) and candidate_commit in LOCK_REFERENCES,
-            "lock policy is not reviewed for this candidate")
-    return copy.deepcopy(LOCK_REFERENCES[candidate_commit])
+    pin = require_reviewed_candidate_or_sweep(
+        candidate_commit, tuple(LOCK_REFERENCES),
+        "lock policy is not reviewed for this candidate",
+    )
+    result = copy.deepcopy(LOCK_REFERENCES[pin["referenceCommit"]])
+    if not pin["reviewedCandidate"]:
+        result["candidateCommit"] = candidate_commit
+        result["candidatePinMode"] = pin["candidatePinMode"]
+    return result
 
 
 def seed_fixtures(recorder, bucket):

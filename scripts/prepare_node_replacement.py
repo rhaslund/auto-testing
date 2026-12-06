@@ -12,9 +12,13 @@ import zipfile
 
 def prepare(release, platform, output, tag):
     architecture = {'linux/amd64': 'x86_64', 'linux/arm64': 'aarch64'}[platform]
-    metadata = json.loads(subprocess.check_output(['gh', 'release', 'view', release,
-        '--repo', 'rustfs/rustfs', '--json', 'tagName,assets'], text=True))
-    name = f'rustfs-linux-{architecture}-gnu-v{release.removeprefix("v")}.zip'
+    gh_cmd = ['gh', 'release', 'view']
+    if release and release != 'latest':
+        gh_cmd.append(release)
+    gh_cmd.extend(['--repo', 'rustfs/rustfs', '--json', 'tagName,assets'])
+    metadata = json.loads(subprocess.check_output(gh_cmd, text=True))
+    resolved_release = metadata['tagName']
+    name = f'rustfs-linux-{architecture}-gnu-v{resolved_release.removeprefix("v")}.zip'
     asset = next(row for row in metadata['assets'] if row['name'] == name)
     expected = asset.get('digest', '').removeprefix('sha256:')
     if len(expected) != 64:
@@ -47,7 +51,7 @@ def prepare(release, platform, output, tag):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--release', default='1.0.5')
+    parser.add_argument('--release', default='latest')
     parser.add_argument('--platform', choices=('linux/amd64', 'linux/arm64'), default='linux/amd64')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--tag', default='rustfs-node-replacement-xfs:local')

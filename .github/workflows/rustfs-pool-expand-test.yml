@@ -21,6 +21,14 @@ on:
         description: 'Direct .deb URL (nightly/R2/dev). Overrides rustfs_version.'
         required: false
         type: string
+      package_sha256:
+        description: SHA-256 of the supplied package for the paired expansion gate
+        required: false
+        type: string
+      source_sha:
+        description: RustFS source commit of the supplied package for the paired expansion gate
+        required: false
+        type: string
       pools:
         description: 'Number of pools to expand to (2 = first rebalance only)'
         type: choice
@@ -79,7 +87,7 @@ env:
   RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
   RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
   RUSTFS_API_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || vars.RUSTFS_RC_ENDPOINT }}
-  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002' }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
   RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
   # Package used by the nightly run (workflow_dispatch inputs are empty for
@@ -87,13 +95,24 @@ env:
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
 
 jobs:
+  # Direct dispatch with a candidate identity. A chain call passes only chain_manifest,
+  # so this job stays off the fleet qualification path.
+  expansion-contract:
+    name: Hot and cold expansion contract
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.chain_manifest == '' && (inputs.package_sha256 != '' || inputs.source_sha != '') }}
+    uses: ./.github/workflows/rustfs-pool-expansion-contract.yml
+    with:
+      package_url: ${{ inputs.package_url }}
+      package_sha256: ${{ inputs.package_sha256 }}
+      source_sha: ${{ inputs.source_sha }}
+
   # Pool expansion owns an independent reusable suite.
   pool-expansion-test:
     name: Pool expansion / decommission test
     runs-on: smoke-testing
     # Leave setup and finalizer headroom beyond the default 240-minute test.
     timeout-minutes: 360
-    if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ inputs.chain_manifest != '' || (github.event_name == 'workflow_dispatch' && inputs.package_sha256 == '' && inputs.source_sha == '') }}
     env:
       RUSTFS_POOL_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_POOL_ADMIN_ENDPOINT || vars.RUSTFS_POOL_ADMIN_ENDPOINT || 'http://rustfs-node1:9000' }}
       RUSTFS_POOL_PROXY_ENDPOINT: http://127.0.0.1:19000
@@ -153,7 +172,7 @@ jobs:
         if: ${{ inputs.cleanup_before != 'false' }}
         run: |
           set -euo pipefail
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           for node in "${NODES[@]}"; do
             ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${SSH_USER}@${node}" '
@@ -217,7 +236,7 @@ jobs:
         run: |
           set -uo pipefail
           BASELINE_FILE="${POOL_ARTIFACT_DIR}/pool-baseline.log"
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           read -r -a DIRECT_ENDPOINTS <<< "${RUSTFS_POOL_NODE_ENDPOINTS}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           failed=0
@@ -366,7 +385,7 @@ jobs:
           "${SUDO[@]}" journalctl -u nginx --no-pager -n 5000 2>&1 | redact \
             > "${ARTIFACT_DIR}/nginx-journal-redacted.log" || true
 
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           for node in "${NODES[@]}"; do
             safe_node="${node//[^A-Za-z0-9_.-]/_}"
@@ -542,7 +561,7 @@ jobs:
           require_available "${POOL_ARTIFACT_DIR}/nginx-rustfs-pool-test-error-redacted.log"
           require_nonempty "${POOL_ARTIFACT_DIR}/endpoint-ready-probes.log"
 
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           if grep -Fq 'baseline collection failed' "${POOL_ARTIFACT_DIR}/pool-baseline.log" 2>/dev/null; then
             echo "one or more node baselines could not be collected" >&2
             failed=1
@@ -705,7 +724,7 @@ jobs:
         if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}
         run: |
           set -euo pipefail
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           for node in "${NODES[@]}"; do
             ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${SSH_USER}@${node}" '

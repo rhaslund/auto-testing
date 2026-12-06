@@ -80,10 +80,20 @@ run_validation() {
   python3 "${ROOT}/scripts/validation_result.py" --case-id "${case_id}" \
     --profile replication-2site --result-file "${artifacts}/cases/${case_id}.json" \
     --verdict RUNNING --cleanup-status PENDING
-  (setup_environment) > "${evidence}/setup.log" 2>&1 || setup_rc=$?
+  # A conditional subshell disables errexit inside every setup function.
+  set +e
+  (set -e; setup_environment) > "${evidence}/setup.log" 2>&1
+  setup_rc=$?
+  set -e
   if [ "${setup_rc}" -ne 0 ]; then
     cat "${evidence}/setup.log"
-    (env_teardown) > "${evidence}/teardown.log" 2>&1 || true
+    local setup_cleanup=PASS
+    (env_teardown) > "${evidence}/teardown.log" 2>&1 || setup_cleanup=FAIL
+    python3 "${ROOT}/scripts/validation_result.py" --case-id "${case_id}" \
+      --profile replication-2site --result-file "${artifacts}/cases/${case_id}.json" \
+      --verdict INFRA_ERROR --cleanup-status "${setup_cleanup}" --reason "Replication environment setup failed" \
+      --candidate-manifest "${candidate}" --rc-bin "$(command -v rc)" --testing-commit "${testing_commit}" \
+      --evidence "evidence/${case_id}/setup.log" --evidence "evidence/${case_id}/teardown.log"
     return 1
   fi
   local binary_sha

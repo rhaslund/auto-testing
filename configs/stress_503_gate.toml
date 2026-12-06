@@ -1,0 +1,70 @@
+profile_name = "release-gate"
+description = "Pre-release high-concurrency zero-retry S3 stress & HTTP 503 root-cause gate"
+
+[gate_policy]
+safe_concurrency_ceiling = 128
+max_safe_step_503_rate = 0.002
+# Count measured first attempts before interpreting a step error rate.
+min_step_attempts = 100
+max_http_500_count = 0
+max_false_readiness_503_count = 0
+require_subcause_header = false
+
+[gate_policy.scenario_max_503_rate]
+# Only explicit namespace lock timeouts on hot writes qualify for this extra allowance.
+hot-key-contention = 0.25
+
+[[scenarios]]
+kind = "small-put-storm"
+enabled = true
+concurrency_steps = [64, 128, 256, 512]
+step_duration_secs = 5
+small_object_bytes = 16384
+seed_objects = 256
+
+[[scenarios]]
+kind = "hot-key-contention"
+enabled = true
+concurrency_steps = [32, 64, 128, 256]
+step_duration_secs = 5
+small_object_bytes = 4096
+hot_key_count = 4
+seed_objects = 16
+enable_versioning = true
+
+[[scenarios]]
+kind = "multipart-blitz"
+enabled = true
+concurrency_steps = [32, 64, 128, 192]
+step_duration_secs = 6
+large_object_bytes = 33554432
+multipart_part_bytes = 5242880
+multipart_parts_count = 3
+seed_objects = 64
+
+[[scenarios]]
+kind = "read-list-saturation"
+enabled = true
+concurrency_steps = [64, 128, 256, 512]
+step_duration_secs = 5
+small_object_bytes = 32768
+seed_objects = 300
+
+[[scenarios]]
+kind = "mixed-release-gate"
+enabled = true
+concurrency_steps = [64, 128, 256, 512]
+step_duration_secs = 5
+small_object_bytes = 8192
+large_object_bytes = 33554432
+multipart_part_bytes = 5242880
+multipart_parts_count = 2
+seed_objects = 200
+
+[[scenarios]]
+kind = "readiness-recovery"
+enabled = true
+concurrency_steps = [64]
+step_duration_secs = 10
+small_object_bytes = 4096
+seed_objects = 64

@@ -13,13 +13,14 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
 import unittest
 from uuid import NAMESPACE_DNS, uuid5
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.validation_catalog import catalog_modules, validate_snapshot
 from scripts.validation_report import check_result
@@ -27,8 +28,9 @@ from scripts.select_validation_cases import select_validation_cases, sweepable_c
 from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError, bucket_view, endpoint_url, run_command, sha256
 from scripts.validation_scanner_usage.contracts import CASES, assertion_id, catalog_module, select_cases
 from scripts.validation_scanner_usage.cycle import CycleTracker
+from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
 from scripts.validation_scanner_usage.native import run_native
-from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, render_report
+from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, PublicProbe, render_report
 
 ROOT = Path(__file__).resolve().parent
 
@@ -52,7 +54,7 @@ def options(**changes):
     value = dict(endpoints=["http://example.invalid:9000"], admin_endpoints=[],
                  execution="combined", aws_bin="aws", region="us-east-1", request_timeout=1,
                  convergence_timeout=0.002, native_timeout=2, poll_interval=0.001,
-                 objects=3, freshness_samples=2, load_seconds=0)
+                 objects=3, freshness_samples=2, load_seconds=0, helm_chart=None, kube_context=None)
     value.update(changes)
     return SimpleNamespace(**value)
 
@@ -291,6 +293,82 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(check_result(catalog_module()["cases"][0], result, gate=True,
                                      artifacts_root=self.directory, target_environments=["configured-endpoint"]))
         self.assertIn("USAGE-01-A03", render_report([result]))
+
+    def test_freshness_samples_new_publications_and_checks_carried_counters(self):
+        for carried_size in (48, 47):
+            with self.subTest(carried_size=carried_size):
+                fixture, evidence = Mock(), Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"size": 48}, "listed")
+                probe = PublicProbe(Mock(), fixture, evidence, options(
+                    endpoints=["node0", "node1"], convergence_timeout=10, poll_interval=0, freshness_samples=2))
+                frames = iter([(8, "certified", 32, 1)] * 4 + [(9, "certified", 48, 2), (10, "carried", carried_size, 2)])
+
+                def sample(_bucket):
+                    cycle, state, size, certificate = next(frames)
+                    probe.observed.append({"scanner_cycle": cycle})
+                    return {"state": state, "size": size, "count": 1, "certificate": certificate, "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle, patch.object(probe, "sample", sample):
+                    if carried_size != 48:
+                        with self.assertRaisesRegex(ProbeError, "Carried counters changed"):
+                            probe.freshness()
+                        continue
+                    probe.freshness()
+                self.assertEqual(evidence.save.call_args.args[1]["published_cycles"], [9, 10])
+                self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
+                self.assertEqual(settle.call_count, 2)
+
+    def test_freshness_distinguishes_an_unsampled_certificate_from_a_replacement(self):
+        original = certificate(94)
+        changed_time = {**original, "certified_at": {**original["certified_at"], "nanos_since_epoch": 1}}
+        cases = [
+            (certificate(95), "BLOCKED"),
+            (changed_time, "FAIL"),
+            (certificate(93), "FAIL"),
+            (certificate(101), "FAIL"),
+            (certificate(102), "FAIL"),
+            ({**certificate(95), "epoch": 2}, "FAIL"),
+            (None, "FAIL"),
+        ]
+        for carried, verdict in cases:
+            with self.subTest(carried=carried):
+                fixture = Mock()
+                fixture.create.return_value = "bucket"
+                fixture.oracle.return_value = ({"count": 64, "size": 67552}, "listed")
+                probe = PublicProbe(Mock(), fixture, Mock(), options(poll_interval=0, freshness_samples=1))
+                frames = iter([(94, "certified", original), (101, "carried", carried)])
+
+                def sample(_bucket):
+                    cycle, state, cert = next(frames)
+                    probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+                    return {"state": state, "certificate": cert, "count": 64, "size": 67552,
+                            "metadata_available": True}
+
+                with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+                    with self.assertRaises(ProbeError) as error:
+                        probe.freshness()
+                self.assertEqual(error.exception.verdict, verdict)
+                self.assertFalse(probe.passed)
+
+    def test_freshness_requires_the_requested_number_of_distinct_publications(self):
+        fixture = Mock()
+        fixture.create.return_value = "bucket"
+        fixture.oracle.return_value = ({"count": 1, "size": 8}, "listed")
+        probe = PublicProbe(Mock(), fixture, Mock(), options(convergence_timeout=10, freshness_samples=2))
+        frames = iter([(94, "certified", certificate(94)), (95, "observed", None)])
+
+        def sample(_bucket):
+            cycle, state, cert = next(frames)
+            probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+            return {"state": state, "certificate": cert, "count": 1, "size": 8, "metadata_available": True}
+
+        with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+            with patch("scripts.validation_scanner_usage.runner.time.monotonic", side_effect=[0, 0, 0, 20]):
+                with self.assertRaisesRegex(ProbeError, "1 of 2") as error:
+                    probe.freshness()
+        self.assertEqual(error.exception.verdict, "BLOCKED")
+        self.assertFalse(probe.passed)
 
     def test_versioned_scenario_preserves_historical_payloads_and_marker_counts(self):
         result = self.run_case(CASES[19])
@@ -690,6 +768,18 @@ class NativeTests(unittest.TestCase):
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
 
+    def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
+        for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
+            with self.subTest(inherited=inherited), patch.dict(os.environ):
+                os.environ.pop("RUST_MIN_STACK", None)
+                if inherited is not None:
+                    os.environ["RUST_MIN_STACK"] = inherited
+                with patch("scripts.validation_scanner_usage.native.run_command", wraps=run_command) as run:
+                    self.run_native(self.manifest())
+                command = run.call_args
+                self.assertEqual(command.args[2]["RUST_MIN_STACK"], expected)
+                self.assertEqual(os.environ.get("RUST_MIN_STACK"), inherited)
+
     def test_native_identity_and_capability_fail_closed(self):
         with self.assertRaises(ProbeError) as error:
             self.run_native(None)
@@ -864,6 +954,33 @@ class NativeTests(unittest.TestCase):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_helm_checkpoint_seed_has_no_published_usage_snapshot(self):
+        self.assertEqual(sha256(FIXTURE), FIXTURE_SHA256)
+        with tarfile.open(FIXTURE) as archive:
+            files = {member.name for member in archive if member.isfile()}
+        self.assertIn("bucket/item/xl.meta", files)
+        self.assertIn(".rustfs.sys/buckets/bucket/.usage-cache.bin/xl.meta", files)
+        self.assertTrue(any(name.startswith(".rustfs.sys/buckets/bucket/.usage-cache.bin.pages/") for name in files))
+        system = {".rustfs.sys/format.json", ".rustfs.sys/pool.bin/xl.meta", ".rustfs.sys/pool.bin.identity/xl.meta"}
+        self.assertEqual({name for name in files if not name.startswith(("bucket/item/", ".rustfs.sys/buckets/bucket/"))}, system)
+
+    def test_helm_checkpoint_requires_explicit_cluster_and_chart(self):
+        case, = select_cases("USAGE-22")
+        with tempfile.TemporaryDirectory() as directory, patch("scripts.validation_scanner_usage.helm_checkpoint.command") as command:
+            result = execute_case(case, directory, options(), PROVENANCE)
+        command.assert_not_called()
+        self.assertEqual((result["verdict"], result["hit_count"]), ("BLOCKED", 0))
+
+    def test_helm_checkpoint_requires_converged_bucket_and_cluster_totals(self):
+        sample = {"last_update": {"secs_since_epoch": 1, "nanos_since_epoch": 0}, "scanner_cycle": 1,
+                  "usage_snapshot_complete": True, "usage_snapshot_converged": True,
+                  "buckets_usage": {"bucket": {"objects_count": 1, "size": 16}}, "objects_total_count": 1, "objects_total_size": 16}
+        self.assertTrue(check_snapshot(sample))
+        for change in ({"last_update": None}, {"scanner_cycle": None}, {"usage_snapshot_pending_buckets": ["bucket"]},
+                       {"objects_total_size": 15}, {"buckets_usage": {"bucket": {"objects_count": 4096, "size": 8390656}}}):
+            with self.subTest(change=change):
+                self.assertFalse(check_snapshot({**sample, **change}))
+
     def test_cli_rejects_endpoint_secrets_before_artifacts_in_every_mode(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             artifacts = Path(directory) / "must-not-exist"
@@ -896,18 +1013,18 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(config["endpoints"], ["http://host:9000"])
             self.assertEqual(config["admin_endpoints"], ["http://host:9001"])
 
-    def test_twenty_native_rows_without_capabilities_remain_blocked(self):
+    def test_all_rows_without_capabilities_remain_blocked_in_native_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch("scripts.validation_scanner_usage.runner.Client", side_effect=AssertionError("no endpoint access")) as client:
                 results = [execute_case(case, directory, options(execution="native", endpoints=[]), PROVENANCE, client_factory=client)
                            for case in select_cases("all")]
                 client.assert_not_called()
-            self.assertEqual(len(results), 21)
+            self.assertEqual(len(results), 23)
             self.assertTrue(all(result["verdict"] == "BLOCKED" for result in results))
             self.assertTrue(all(result["profile"] == "native-test" and result["hit_count"] == 0 for result in results))
             self.assertTrue(all(result["cleanup_status"] == "PASS" for result in results))
             self.assertTrue(all(assertion["status"] == "BLOCKED" for result in results for assertion in result["assertions"]))
-            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 21)
+            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 23)
 
     def test_usage_rows_are_registered_without_rewriting_source_counts(self):
         catalog = json.loads((ROOT / "validation-cases.json").read_text())
@@ -925,7 +1042,7 @@ class RegistrationTests(unittest.TestCase):
             [case["id"] for module in catalog_modules(catalog) for case in module["cases"]],
             source_and_local_ids,
         )
-        self.assertEqual(len(select_cases("all")), 21)
+        self.assertEqual(len(select_cases("all")), 23)
         self.assertEqual([case.number for case in select_cases("blackbox")], [1, 20])
         self.assertNotIn(CASES[0].id, [case for case, _ in sweepable_cases(catalog)])
         self.assertEqual(select_validation_cases(catalog, case=CASES[0].id), [(CASES[0].id, "scanner-usage-regressions")])
@@ -948,7 +1065,7 @@ class RegistrationTests(unittest.TestCase):
                                   "--cases", "all", "--artifacts-dir", str(destination),
                                   "--candidate-manifest", str(Path(directory) / "not-a-manifest")], 10)
             self.assertEqual(result["exit_code"], 0, result)
-            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 21)
+            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 23)
             self.assertFalse(destination.exists())
 
 

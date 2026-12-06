@@ -48,19 +48,7 @@ def http(url: str, data: dict | None = None) -> tuple[int, bytes]:
         return response.code, response.read(2 * 1024 * 1024)
 
 
-def setup(directory: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("0.0.0.0", 0))
-        port = sock.getsockname()[1]
-    origin = f"http://{os.environ.get('RUSTFS_HEAL_IP', '10.0.0.4')}:{port}"
-    issuer = origin + "/realms/rustfs-validation"
-    state = {"container": "rustfs-validation-oidc-" + secrets.token_hex(8),
-             "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
-             "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
-             "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
-    state_path = directory / "oidc-state.json"
-    save(state_path, state)
-    state_path.chmod(0o600)
+def realm_fixture(state: dict) -> dict:
     fixture = {"realm": "rustfs-validation", "enabled": True, "sslRequired": "none",
                "accessTokenLifespan": 300, "clients": [],
                "users": [{"id": state["subject"], "username": "validation-user", "enabled": True,
@@ -71,10 +59,30 @@ def setup(directory: Path) -> None:
         fixture["clients"].append({"clientId": client_id, "secret": state[secret_name], "enabled": True,
                                    "protocol": "openid-connect", "publicClient": False,
                                    "standardFlowEnabled": False, "directAccessGrantsEnabled": True})
+    return fixture
+
+
+def setup(directory: Path) -> None:
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", 0))
+        port = sock.getsockname()[1]
+    origin = f"http://{os.environ.get('RUSTFS_HEAL_IP', '10.0.0.4')}:{port}"
+    issuer = origin + "/realms/rustfs-validation"
+    state = {"container": "rustfs-validation-oidc-" + secrets.token_hex(8),
+             "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
+             "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
+             "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
+    state["network"] = state["container"] + "-net"
+    state_path = directory / "oidc-state.json"
+    save(state_path, state)
+    state_path.chmod(0o600)
     fixture_path = directory / "oidc-realm.json"
-    save(fixture_path, fixture)
+    save(fixture_path, realm_fixture(state))
     fixture_path.chmod(0o644)
+    owner_label = "rustfs.validation.oidc.owner=" + state["container"]
+    docker("network", "create", "--driver", "bridge", "--label", owner_label, state["network"])
     docker("run", "--detach", "--rm", "--name", state["container"], "--memory", "1g",
+           "--network", state["network"], "--label", owner_label,
            "--publish", f"0.0.0.0:{port}:8080", "--env", f"KC_HOSTNAME={origin}",
            "--volume", f"{fixture_path}:/opt/keycloak/data/import/realm.json:ro",
            KEYCLOAK_IMAGE, "start-dev", "--import-realm")
@@ -118,11 +126,19 @@ def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
 
 
 def sts(endpoint: str, identity_token: str, subject: str, policy: dict | None = None) -> tuple[dict, dict]:
+    status, body = exchange(endpoint, identity_token, policy)
+    return session_result(status, body, subject)
+
+
+def exchange(endpoint: str, identity_token: str, policy: dict | None = None) -> tuple[int, bytes]:
     data = {"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15",
             "DurationSeconds": "900", "WebIdentityToken": identity_token}
     if policy is not None:
         data["Policy"] = json.dumps(policy, separators=(",", ":"))
-    status, body = http(endpoint.rstrip("/") + "/", data)
+    return http(endpoint.rstrip("/") + "/", data)
+
+
+def session_result(status: int, body: bytes, subject: str) -> tuple[dict, dict]:
     values = xml_values(body)
     if status != 200:
         raise RuntimeError(f"valid OIDC identity failed STS (HTTP {status}, code {values.get('Code', 'missing')})")
@@ -204,14 +220,12 @@ def test(directory: Path, endpoint: str) -> None:
         if outside_code != "AccessDenied":
             raise RuntimeError("session policy boundary did not return AccessDenied")
         observations["checks"]["session_outside_denied"] = outside_code
-        # RustFS auth::check_session_token returns InvalidRequest for absent or
-        # mismatched temporary tokens. Authorization denials above must still
-        # return AccessDenied; a generic request error cannot prove that policy.
+        # Gateway uses the same credential refusal for missing and mismatched session tokens.
         for name, altered in (("missing_session_token", {key: value for key, value in session.items() if key != "AWS_SESSION_TOKEN"}),
                               ("invalid_session_token", {**session, "AWS_SESSION_TOKEN": "invalid-session-token"})):
             observations["checks"][name] = aws(endpoint, altered, "get-object", "--bucket", buckets[0], "--key", "object.bin",
                                                 str(directory / "oidc-invalid.bin"), denied=True,
-                                                rejection_codes=frozenset({"InvalidRequest"}))
+                                                rejection_codes=frozenset({"InvalidAccessKeyId"}))
         parts = encoded.split(".")
         parts[2] = ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
         wrong_token, _ = token(state, "wrong-audience", "wrong_client_secret")
@@ -251,11 +265,18 @@ def teardown(directory: Path) -> None:
     if not state_path.exists():
         return
     state = json.loads(state_path.read_text())
-    containers = docker("ps", "--all", "--format", "{{.Names}}").splitlines()
+    owner = ["--filter", "label=rustfs.validation.oidc.owner=" + state["container"]] if "network" in state else []
+    containers = docker("ps", "--all", *owner, "--format", "{{.Names}}").splitlines()
     if state["container"] in containers:
         docker("rm", "--force", state["container"])
-    if state["container"] in docker("ps", "--all", "--format", "{{.Names}}").splitlines():
+    if state["container"] in docker("ps", "--all", *owner, "--format", "{{.Names}}").splitlines():
         raise RuntimeError("run-owned Keycloak container remains after cleanup")
+    if "network" in state:
+        networks = docker("network", "ls", *owner, "--format", "{{.Name}}").splitlines()
+        if state["network"] in networks:
+            docker("network", "rm", state["network"])
+        if state["network"] in docker("network", "ls", *owner, "--format", "{{.Name}}").splitlines():
+            raise RuntimeError("run-owned Keycloak network remains after cleanup")
 
 
 def main() -> None:

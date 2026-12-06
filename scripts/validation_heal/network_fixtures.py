@@ -6,12 +6,14 @@ try:
     from .heal_workload import seed, verify_seed
     from .shards import map_target
     from .versions import map_inline_target, verify_proof
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from boundaries import boundary_sizes, verify_size_contract, verify_boundary_ranges
     from heal_probe import require
     from heal_workload import seed, verify_seed
     from shards import map_target
     from versions import map_inline_target, verify_proof
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 DB_COUNT = 128
@@ -27,18 +29,28 @@ MPU_SOURCE = {
 
 def db_parameters(manifest, candidate, calibration, processes):
     contract = verify_size_contract(manifest, candidate)
-    require(candidate['source_sha'] in MPU_SOURCE
-            and contract['sourceFiles']['crates/ecstore/src/set_disk/mod.rs'] == MPU_SOURCE[candidate['source_sha']],
-            'network DB multipart boundary is not bound to the exact reviewed candidate source')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), tuple(MPU_SOURCE),
+        'network DB multipart boundary is not bound to the exact reviewed candidate source',
+    )
+    if pin['reviewedCandidate']:
+        require(contract['sourceFiles']['crates/ecstore/src/set_disk/mod.rs'] == MPU_SOURCE[candidate['source_sha']],
+                'network DB multipart boundary is not bound to the exact reviewed candidate source')
+        boundary_sha = MPU_SOURCE[candidate['source_sha']]
+    else:
+        boundary_sha = contract['sourceFiles']['crates/ecstore/src/set_disk/mod.rs']
     parameters = boundary_sizes(contract, calibration, processes, standard_class='EC:8')
     parameters['groups']['multipart-minimum-minus-exact-plus'] = [MPU_MINIMUM - 1, MPU_MINIMUM, MPU_MINIMUM + 1]
     sizes = [size for group in parameters['groups'].values() for size in group]
     require(len(sizes) <= DB_COUNT and max(sizes) <= 64 * 1024**2, 'DB boundary plan exceeds its fixed count or body cap')
-    return {**parameters, 'objectCount': DB_COUNT, 'sizeCycle': sizes,
-        'payloadBytes': sum(sizes[index % len(sizes)] for index in range(DB_COUNT)),
-        'multipartMinimumPartBytes': MPU_MINIMUM, 'multipartBoundarySourceSha256': MPU_SOURCE[candidate['source_sha']],
-        'multipartBoundaryIsObjectSizeControl': True,
-        'completedMultipartProtocolClaimed': False}
+    result = {**parameters, 'objectCount': DB_COUNT, 'sizeCycle': sizes,
+              'payloadBytes': sum(sizes[index % len(sizes)] for index in range(DB_COUNT)),
+              'multipartMinimumPartBytes': MPU_MINIMUM, 'multipartBoundarySourceSha256': boundary_sha,
+              'multipartBoundaryIsObjectSizeControl': True,
+              'completedMultipartProtocolClaimed': False}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
+    return result
 
 
 def seed_db(recorder, bucket, parameters):

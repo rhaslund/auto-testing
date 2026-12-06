@@ -23,6 +23,7 @@ try:
     from .bucket_records import bucket_path, IAM_SENSITIVE_SUBTREES
     from .versions import validate_version_receipts
     from .stop import idle_fleet
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
     from heal_workload import Recorder, verify_seed
@@ -32,6 +33,7 @@ except ImportError:
     from bucket_records import bucket_path, IAM_SENSITIVE_SUBTREES
     from versions import validate_version_receipts
     from stop import idle_fleet
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.bucket-metadata-integrity"
@@ -184,7 +186,10 @@ def run_branch(args, topology, nodes, branch):
     buckets = [bucket, bucket + "-control"]
     fleet.snapshot_buckets = buckets
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] == REFERENCE["candidateCommit"], "bucket-config schema contract is unreviewed for this candidate")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (REFERENCE["candidateCommit"],),
+        "bucket-config schema contract is unreviewed for this candidate",
+    )
     access, secret = secrets.token_hex(16), secrets.token_hex(24)
     os.environ.update(HEAL_ACCESS_KEY=access, HEAL_SECRET_KEY=secret)
     binding = {"schemaVersion": 1, "runId": run_id, "jumpHostOnly": True, "exclusiveHealService": True,
@@ -194,7 +199,11 @@ def run_branch(args, topology, nodes, branch):
         "candidatePackageSha256": candidate["package_sha256"], "candidateBinarySha256": args.binary_sha,
         "rcBinarySha256": hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(), "maxInventoryObjects": 32,
         "maxInventoryBytes": 64 * 1024**2}
-    fleet.record("source-bound-system-record-contract", REFERENCE)
+    system_contract = (
+        REFERENCE if pin["reviewedCandidate"]
+        else {**REFERENCE, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("source-bound-system-record-contract", system_contract)
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
     fleet.record("binding", binding)
     probe, active = Probe(binding), []

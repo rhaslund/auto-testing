@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from scripts.validation_scanner_usage.client import endpoint_url
 
 DEFAULT_NODES: tuple[str, ...] = ("vm000", "vm001", "vm002", "vm003")
+NON_INLINE_OBJECT_BYTES = 4 * 1024 * 1024
 
 # Full six-responsibility production configuration. Every scanner responsibility
 # (usage, lifecycle, bucket replication, site replication, bitrot, heal/MRF) is
@@ -31,8 +32,13 @@ DEFAULT_ALL_IN_ONE_ENV: dict[str, str] = {
     "RUSTFS_HEAL_MRF_ENABLE": "true",
     "RUSTFS_SCANNER_CYCLE": "5",
     "RUSTFS_SCANNER_BITROT_CYCLE_SECS": "0",
+    # Exercise the young-object normal path and revisit the same fixture in deep mode within the next cycles.
+    "RUSTFS_HEAL_OBJECT_SELECT_PROB": "1",
+    "RUSTFS_SCANNER_DEEP_VERIFY_COOLDOWN_SECS": "3",
+    "RUSTFS_OBS_LOGGER_LEVEL": "info,rustfs::scanner::folder=debug,rustfs::heal::channel=debug,rustfs::heal::manager=debug,rustfs::heal::task=debug",
     "RUSTFS_ILM_DEBUG_DAY_SECS": "10",
     "RUSTFS_SCANNER_SPEED": "default",
+    "RUSTFS_OBS_LOG_STDOUT_ENABLED": "true",
 }
 
 REQUIRED_TRUE_FLAGS: tuple[str, ...] = (
@@ -43,6 +49,12 @@ REQUIRED_TRUE_FLAGS: tuple[str, ...] = (
     "RUSTFS_HEAL_AUTO_HEAL_ENABLE",
     "RUSTFS_HEAL_MRF_ENABLE",
 )
+
+# A wide bucket must checkpoint mid-sweep before a rolling restart can exercise resumption.
+RESTART_CHECKPOINT_ENV = {
+    "RUSTFS_SCANNER_BUCKET_QUANTUM_OBJECTS": "8",
+    "RUSTFS_OBS_LOGGER_LEVEL": DEFAULT_ALL_IN_ONE_ENV["RUSTFS_OBS_LOGGER_LEVEL"] + ",rustfs::scanner::data_usage=debug",
+}
 
 PROFILE_ALIASES: dict[str, str] = {
     "full": "all-in-one-4x4-rep2-tier",
@@ -225,7 +237,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=200 if seed_objects is None else seed_objects,
             parity_shards=2,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=False,
         )
     elif canonical == "configured-endpoint":
@@ -278,7 +290,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=200 if seed_objects is None else seed_objects,
             parity_shards=2,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=False,
         )
     else:
@@ -342,7 +354,7 @@ def build_topology(
             ssh_user=ssh_user,
             seed_objects=1000 if seed_objects is None else seed_objects,
             parity_shards=4,
-            non_inline_bytes=160 * 1024,
+            non_inline_bytes=NON_INLINE_OBJECT_BYTES,
             use_fleet_lease=True,
         )
 
@@ -390,8 +402,10 @@ def validate_topology_spec(spec: TopologySpec) -> None:
         raise ValueError("seed_objects must be positive")
     if spec.parity_shards <= 0:
         raise ValueError("parity_shards must be positive")
-    if spec.non_inline_bytes < 131072:
-        raise ValueError("non_inline_bytes must exceed the 128 KiB inline object threshold")
+    data_shards = max(1, len(spec.site_a.nodes) * spec.site_a.disks_per_node - spec.parity_shards)
+    # Versioned data is inlined according to the size of each erasure shard.
+    if spec.non_inline_bytes <= data_shards * (16 * 1024):
+        raise ValueError("non_inline_bytes must exceed the versioned inline threshold per data shard")
 
 
 def render_systemd_env(env: Mapping[str, str]) -> str:

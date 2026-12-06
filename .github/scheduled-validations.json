@@ -412,6 +412,51 @@
       "origin": "baseline"
     },
     {
+      "workflow": ".github/workflows/rustfs-validation-heal-sweep.yml",
+      "name": "RustFS Validation Heal Sweep",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "0 7 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "rustfs-validation-heal-sweep.yml",
+      "disposition": "Nightly full-catalog Heal validation sweep on the shared fleet",
+      "failure_owner": "watchdog",
+      "origin": "baseline"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-node-replacement-test.yml",
+      "name": "RustFS XFS Node Replacement Test",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rustfs-node-replacement-test.yml",
+      "disposition": "Manual XFS node-replacement verification on GitHub-hosted runners",
+      "monitor_reason": "Operator-triggered XFS node-replacement check has no periodic freshness obligation.",
+      "origin": "baseline"
+    },
+    {
       "workflow": ".github/workflows/functional-chain-health.yml",
       "name": "Functional chain health",
       "roles": [
@@ -786,6 +831,26 @@
       "disposition": "Weekly speed-budget sweep + 6h soak + restart recovery and monthly 24h release soak gate",
       "failure_owner": "watchdog",
       "origin": "scanner-performance-gates"
+    },
+    {
+      "workflow": ".github/workflows/rustfs-4x4-all-volumes-full-restart.yml",
+      "name": "RustFS 4x4 All Volumes Full Restart Gate",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rustfs-4x4-all-volumes-full-restart.yml",
+      "disposition": "Manual on-demand 4x4 live admission. Not a nightly shared-fleet suite. DST, Jepsen disk-full, fuzz, and bounded-volume-enospc do not satisfy it.",
+      "monitor_reason": "Operator-dispatched live-cluster admission on a dedicated on-demand 4x4. A missing run is not a pass, and no periodic suite is accepted as a substitute.",
+      "origin": "4x4-all-volumes-full-and-restart-while-full"
     }
   ]
 }

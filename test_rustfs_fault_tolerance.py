@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -514,6 +515,16 @@ class FaultToleranceHarnessTests(unittest.TestCase):
                     for name, contents in retained.items():
                         self.assertEqual((evidence / name).read_text(), contents)
 
+    def test_full_matrix_workflow_accepts_the_registered_topologies(self) -> None:
+        result = self.run_bash('printf "%s\\n" "${MATRIX_TOPOS[@]}"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        topologies = [tuple(map(int, spec.split("x"))) for spec in result.stdout.splitlines()]
+        total = sum((nodes * disks // 2) * 2 * (nodes + 1) for nodes, disks in topologies)
+        workflow = (ROOT / ".github/workflows/rustfs-fault-tolerance-matrix.yml").read_text()
+        limit = re.search(r"^\s*EXPECTED_TOTAL=(\d+)$", workflow, flags=re.MULTILINE)
+        self.assertIsNotNone(limit)
+        self.assertEqual(total, int(limit.group(1)))
+
     def test_matrix_topologies_are_single_pool_expressions(self) -> None:
         # Space-separated per-node ellipses would make each node its own
         # server pool (rustfs/backlog#2618); one expression keeps one pool.
@@ -629,6 +640,33 @@ class FaultToleranceHarnessTests(unittest.TestCase):
                 os.close(lease)
         self.assertNotEqual(probe.returncode, 0)
         self.assertIn("Permission denied", probe.stderr)
+
+    def test_degraded_olock_bulk_delete_preserves_access_denied_and_rejects_clobber(self) -> None:
+        # Per-entry AccessDenied passes; ServiceUnavailable / ErasureWriteQuorum / accidental delete fail UNEXPECTED.
+        for label, rc, code, body, expected_verdict in (
+            ("entry-access-denied", 0, "", '{"Deleted":[],"Errors":[{"Key":"locked.bin","VersionId":"v1","Code":"AccessDenied"}]}', "pass"),
+            ("top-access-denied", 254, "AccessDenied", "", "pass"),
+            ("entry-service-unavailable", 0, "", '{"Deleted":[],"Errors":[{"Key":"locked.bin","VersionId":"v1","Code":"ServiceUnavailable"}]}', "UNEXPECTED"),
+            ("entry-erasure-write-quorum", 0, "", '{"Deleted":[],"Errors":[{"Key":"locked.bin","VersionId":"v1","Code":"ErasureWriteQuorum"}]}', "UNEXPECTED"),
+            ("top-service-unavailable", 254, "ServiceUnavailable", "", "UNEXPECTED"),
+            ("deleted-locked-object", 0, "", '{"Deleted":[{"Key":"locked.bin","VersionId":"v1"}],"Errors":[]}', "UNEXPECTED"),
+        ):
+            with self.subTest(label=label):
+                result = self.run_bash(
+                    f"""
+                    register_scenarios G
+                    s3op() {{
+                      S3_RC={rc}
+                      S3_CODE={shlex.quote(code)}
+                      S3_OUT="${{EVIDENCE}}/olock.stdout"
+                      printf '%s' {shlex.quote(body)} > "${{S3_OUT}}"
+                    }}
+                    expect_degraded_olock_bulk_delete G1/olock-bulk-delete http://example.invalid ft-olock locked.bin v1
+                    jq -r '.verdict' "${{RESULT_ROWS}}"
+                    """
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], expected_verdict)
 
 
 if __name__ == "__main__":

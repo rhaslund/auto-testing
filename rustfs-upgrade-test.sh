@@ -161,6 +161,11 @@ GOLDEN_FILE="${TEST_TMP}/golden.tsv"
 DRY_RUN=0
 ASSUME_YES=0
 KEEP_ENV=0
+UPGRADE_MODE="in-place"
+WITH_ROLLBACK=0
+EXPECT_INCOMPATIBLE_DOWNGRADE=0
+ROLLING_LB_ENDPOINT="${RUSTFS_ROLLING_LB_ENDPOINT:-}"
+ROLLING_ROLLBACK_RAN=0
 SELECTED_TOPOLOGIES=()
 BACKENDS=()
 KMS_BACKEND="local"
@@ -729,11 +734,143 @@ upgrade_in_place() {
   NEW_VERSION_ACTUAL="$(node_rustfs_version "${nodes[0]}")"
   log "NEW version in place: ${NEW_VERSION_ACTUAL}"
   if [ "${OLD_VERSION_ACTUAL}" = "${NEW_VERSION_ACTUAL}" ]; then
-    warn "version reported by rustfs --version did not change across the upgrade (${OLD_VERSION_ACTUAL})"
+    if [ "${ALLOW_SAME_VERSION_UPGRADE:-0}" = "1" ]; then
+      warn "version reported by rustfs --version did not change across the upgrade (${OLD_VERSION_ACTUAL}); allowed by ALLOW_SAME_VERSION_UPGRADE=1"
+    else
+      die "version reported by rustfs --version did not change across the upgrade (${OLD_VERSION_ACTUAL}); set ALLOW_SAME_VERSION_UPGRADE=1 to override"
+    fi
   fi
   printf '\n=== UPGRADE MATRIX ===\n'
   printf 'old_version: %s\n' "${OLD_VERSION_ACTUAL}"
   printf 'new_version: %s\n' "${NEW_VERSION_ACTUAL}"
+}
+
+effective_topo_mode() {
+  local topo="${1:-}"
+  if [ "${topo}" != "${TOPO_MULTI_MULTI}" ]; then
+    printf 'in-place'
+  elif [ "${UPGRADE_MODE}" = "rolling-ha-with-rollback" ] || [ "${WITH_ROLLBACK}" -eq 1 ]; then
+    printf 'rolling-ha-with-rollback'
+  elif [ "${UPGRADE_MODE}" = "rolling-ha" ]; then
+    printf 'rolling-ha'
+  else
+    printf 'in-place'
+  fi
+}
+
+rolling_node_endpoints_csv() {
+  local count="$1" i parts=()
+  for ((i=1; i<=count; i++)); do
+    parts+=("http://rustfs-node${i}:9000")
+  done
+  (IFS=,; printf '%s' "${parts[*]}")
+}
+
+sanitize_rolling_artifacts() {
+  local out_dir="$1"
+  if [ -f "${out_dir}/rolling-upgrade-verdict.json" ]; then
+    sanitize_upgrade_log "${out_dir}/rolling-upgrade-verdict.json" "${GROUP_DIR}/rolling-upgrade-verdict.json"
+  fi
+  if [ -f "${out_dir}/rolling-upgrade-report.md" ]; then
+    sanitize_upgrade_log "${out_dir}/rolling-upgrade-report.md" "${GROUP_DIR}/rolling-upgrade-report.md"
+  fi
+}
+
+upgrade_rolling_ha() {
+  local topo="$1" eff_mode from_url to_url endpoints_csv nodes_csv rolling_out
+  eff_mode="$(effective_topo_mode "${topo}")"
+  read -r -a nodes <<<"$(topology_nodes "${topo}")"
+  from_url="$(resolve_from_url)"
+  to_url="$(resolve_to_url)"
+  nodes_csv="$(IFS=,; printf '%s' "${nodes[*]}")"
+  endpoints_csv="$(rolling_node_endpoints_csv "${#nodes[@]}")"
+  rolling_out="${TEST_TMP}/rolling-out"
+  rm -rf "${rolling_out}"
+  mkdir -p "${rolling_out}"
+
+  local -a r_args=(
+    --cluster-mode ssh
+    --phase upgrade-to-new
+    --state-file "${TEST_TMP}/rolling-state.json"
+    --output-dir "${rolling_out}"
+    --nodes "${nodes_csv}"
+    --endpoints "${endpoints_csv}"
+    --ssh-user "${SSH_USER}"
+    --ssh-port "${SSH_PORT}"
+    --service "${RUSTFS_SERVICE}"
+    --old-deb-url "${from_url}"
+    --new-deb-url "${to_url}"
+    --region "${REGION}"
+    --enable-kms
+    --kms-key-id "${KMS_DEFAULT_KEY_ID}"
+  )
+  [ -n "${FROM_SHA256}" ] && r_args+=(--old-sha256 "${FROM_SHA256}")
+  [ -n "${TO_SHA256}" ] && r_args+=(--new-sha256 "${TO_SHA256}")
+  [ -n "${ROLLING_LB_ENDPOINT}" ] && r_args+=(--lb-endpoint "${ROLLING_LB_ENDPOINT}")
+  [ "${eff_mode}" = "rolling-ha" ] && r_args+=(--skip-rollback)
+  [ "${EXPECT_INCOMPATIBLE_DOWNGRADE}" -eq 1 ] && r_args+=(--expect-incompatible-downgrade)
+  [ "${ALLOW_SAME_VERSION_UPGRADE:-0}" = "1" ] && r_args+=(--allow-same-version)
+
+  log "executing rolling HA mixed-version upgrade + crash recovery (${eff_mode}) on ${nodes[*]}"
+  local r_rc=0
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
+    "${UPGRADE_PYTHON}" "${SCRIPT_DIR}/scripts/rolling_upgrade_rollback.py" "${r_args[@]}" || r_rc=$?
+  sanitize_rolling_artifacts "${rolling_out}"
+  [ -f "${GROUP_DIR}/rolling-upgrade-verdict.json" ] \
+    || die "rolling HA upgrade did not produce rolling-upgrade-verdict.json (exit ${r_rc})"
+
+  wait_cluster_ready "${nodes[@]}" || die "NEW cluster ${ENDPOINT} not ready after rolling HA upgrade"
+  NEW_VERSION_ACTUAL="$(node_rustfs_version "${nodes[0]}")"
+  log "NEW version in place after rolling upgrade: ${NEW_VERSION_ACTUAL}"
+  if [ "${OLD_VERSION_ACTUAL}" = "${NEW_VERSION_ACTUAL}" ]; then
+    if [ "${ALLOW_SAME_VERSION_UPGRADE:-0}" = "1" ]; then
+      warn "version reported by rustfs --version did not change across rolling upgrade (${OLD_VERSION_ACTUAL}); allowed by ALLOW_SAME_VERSION_UPGRADE=1"
+    else
+      die "version reported by rustfs --version did not change across rolling upgrade (${OLD_VERSION_ACTUAL}); set ALLOW_SAME_VERSION_UPGRADE=1 to override"
+    fi
+  fi
+  printf '\n=== UPGRADE MATRIX ===\n'
+  printf 'old_version: %s\n' "${OLD_VERSION_ACTUAL}"
+  printf 'new_version: %s\n' "${NEW_VERSION_ACTUAL}"
+}
+
+run_rolling_rollback_phase() {
+  [ "${ROLLING_ROLLBACK_RAN}" -eq 0 ] || return 0
+  ROLLING_ROLLBACK_RAN=1
+  local nodes=() from_url to_url nodes_csv endpoints_csv rolling_out
+  read -r -a nodes <<<"$(topology_nodes "${CURRENT_TOPO}")"
+  from_url="$(resolve_from_url)"
+  to_url="$(resolve_to_url)"
+  nodes_csv="$(IFS=,; printf '%s' "${nodes[*]}")"
+  endpoints_csv="$(rolling_node_endpoints_csv "${#nodes[@]}")"
+  rolling_out="${TEST_TMP}/rolling-out"
+  mkdir -p "${rolling_out}"
+
+  local -a r_args=(
+    --cluster-mode ssh
+    --phase rollback-to-old
+    --state-file "${TEST_TMP}/rolling-state.json"
+    --output-dir "${rolling_out}"
+    --nodes "${nodes_csv}"
+    --endpoints "${endpoints_csv}"
+    --ssh-user "${SSH_USER}"
+    --ssh-port "${SSH_PORT}"
+    --service "${RUSTFS_SERVICE}"
+    --old-deb-url "${from_url}"
+    --new-deb-url "${to_url}"
+    --region "${REGION}"
+    --enable-kms
+    --kms-key-id "${KMS_DEFAULT_KEY_ID}"
+  )
+  [ -n "${FROM_SHA256}" ] && r_args+=(--old-sha256 "${FROM_SHA256}")
+  [ -n "${TO_SHA256}" ] && r_args+=(--new-sha256 "${TO_SHA256}")
+  [ -n "${ROLLING_LB_ENDPOINT}" ] && r_args+=(--lb-endpoint "${ROLLING_LB_ENDPOINT}")
+  [ "${EXPECT_INCOMPATIBLE_DOWNGRADE}" -eq 1 ] && r_args+=(--expect-incompatible-downgrade)
+  [ "${ALLOW_SAME_VERSION_UPGRADE:-0}" = "1" ] && r_args+=(--allow-same-version)
+
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
+    "${UPGRADE_PYTHON}" "${SCRIPT_DIR}/scripts/rolling_upgrade_rollback.py" "${r_args[@]}" || true
+  sanitize_rolling_artifacts "${rolling_out}"
 }
 
 env_teardown() {
@@ -836,13 +973,14 @@ finish_upgrade_group() {
 }
 
 emit_unrun_cases() {
-  local i
-  for i in "${!UPGRADE_IDS[@]}"; do
-    if [[ "${CURRENT_DONE}" != *" ${UPGRADE_IDS[i]} "* ]]; then
-      if [[ "${CURRENT_STARTED}" != *" ${UPGRADE_IDS[i]} "* ]]; then
-        evidence_line "--- ${UPGRADE_IDS[i]} ${UPGRADE_NAMES[i]} ---"
+  local topo="${1:-${CURRENT_TOPO:-}}" i
+  populate_topo_cases "${topo}"
+  for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
+    if [[ "${CURRENT_DONE}" != *" ${ACTIVE_UPGRADE_IDS[i]} "* ]]; then
+      if [[ "${CURRENT_STARTED}" != *" ${ACTIVE_UPGRADE_IDS[i]} "* ]]; then
+        evidence_line "--- ${ACTIVE_UPGRADE_IDS[i]} ${ACTIVE_UPGRADE_NAMES[i]} ---"
       fi
-      evidence_line "[NOT_RUN] ${UPGRADE_IDS[i]} ${UPGRADE_NAMES[i]}"
+      evidence_line "[NOT_RUN] ${ACTIVE_UPGRADE_IDS[i]} ${ACTIVE_UPGRADE_NAMES[i]}"
     fi
   done
 }
@@ -856,7 +994,7 @@ upgrade_exit() {
     if [ "${GROUP_ACTIVE}" -eq 1 ]; then
       if [ "${rc}" -eq 130 ] || [ "${rc}" -eq 143 ]; then CURRENT_RESULT=INTERRUPTED; fi
       [ -n "${CURRENT_RESULT}" ] || CURRENT_RESULT="${CURRENT_PHASE}_FAILED"
-      emit_unrun_cases
+      emit_unrun_cases "${CURRENT_TOPO}"
       finish_upgrade_group || rc=1
       GROUP_INDEX=$((GROUP_INDEX+1))
     fi
@@ -865,7 +1003,7 @@ upgrade_exit() {
       evidence_line "[INFO] == topology: ${topo}  kms-backend: ${backend} =="
       CURRENT_DONE=" "
       CURRENT_STARTED=" "
-      emit_unrun_cases
+      emit_unrun_cases "${topo}"
       evidence_line "[UPG-CLEANUP] ${topo} ${backend} NOT_TOUCHED"
       evidence_line "[UPG-DIAGNOSTICS] ${topo} ${backend} NOT_RUN"
       local unrun_state=NOT_RUN
@@ -1225,7 +1363,10 @@ seed_golden() {
   [ -n "${vid2}" ] || die "seed: no version id for v2: ${AWS_OUT}"
   aws_run s3api delete-object --bucket upg-versioned --key obj
   assert_aws_ok || die "seed: delete marker"
-  golden_set "versions:upg-versioned:obj" "${vid1}|${vid2}"
+  local dm_vid
+  dm_vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty' 2>/dev/null || true)"
+  [ -n "${dm_vid}" ] || die "seed: no delete marker VersionId: ${AWS_OUT}"
+  golden_set "versions:upg-versioned:obj" "${vid1}|${vid2}|${dm_vid}"
   log "seeded versioned object"
 
   # UPG-103 multipart (5MiB frame-aligned parts + small tail).
@@ -1310,21 +1451,74 @@ seed_golden() {
 
   # UPG-203 STS credentials.
   aws_run sts assume-role --role-arn arn:aws:iam::123456789012:role/test \
-    --role-session-name upgsts --duration-seconds 900
-  if [ "${AWS_CODE}" -eq 0 ]; then
-    local sts_ak sts_sk sts_tok
-    sts_ak="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.AccessKeyId')"
-    sts_sk="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SecretAccessKey')"
-    sts_tok="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SessionToken')"
-    golden_set "creds:sts" "${sts_ak}|${sts_sk}|${sts_tok}"
-    log "seeded STS credentials"
-  fi
+    --role-session-name upgsts --duration-seconds 3600
+  assert_aws_ok || die "seed: sts assume-role failed: ${AWS_OUT}"
+  local sts_ak sts_sk sts_tok
+  sts_ak="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.AccessKeyId // empty')"
+  sts_sk="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SecretAccessKey // empty')"
+  sts_tok="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SessionToken // empty')"
+  [ -n "${sts_ak}" ] && [ -n "${sts_sk}" ] && [ -n "${sts_tok}" ] \
+    || die "seed: sts assume-role returned incomplete credentials: ${AWS_OUT}"
+  golden_set "creds:sts" "${sts_ak}|${sts_sk}|${sts_tok}"
+  log "seeded STS credentials"
 
   # UPG-303 bucket default encryption.
   aws_run s3api put-bucket-encryption --bucket upg-def \
     --server-side-encryption-configuration "{\"Rules\":[{\"ApplyServerSideEncryptionByDefault\":{\"SSEAlgorithm\":\"aws:kms\",\"KMSMasterKeyID\":\"${upg_kid:-upg-key}\"}}]}"
   assert_aws_ok || die "seed: bucket default encryption"
   log "seeded bucket default encryption"
+
+  # UPG-111 WORM Object Lock (COMPLIANCE, GOVERNANCE, LegalHold=ON).
+  aws_run s3api create-bucket --bucket upg-worm --object-lock-enabled-for-bucket
+  assert_aws_ok || die "seed: upg-worm create"
+  make_test_file "${TEST_TMP}/worm.bin" 8192
+  aws_run s3api put-object --bucket upg-worm --key compliance --body "${TEST_TMP}/worm.bin"
+  assert_aws_ok || die "seed: worm compliance put"
+  local comp_vid gov_vid lh_vid
+  comp_vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty' 2>/dev/null || true)"
+  [ -n "${comp_vid}" ] || die "seed: worm compliance missing VersionId: ${AWS_OUT}"
+  aws_run s3api put-object-retention --bucket upg-worm --key compliance --version-id "${comp_vid}" \
+    --retention 'Mode=COMPLIANCE,RetainUntilDate=2099-01-01T00:00:00Z'
+  assert_aws_ok || die "seed: worm compliance retention"
+
+  aws_run s3api put-object --bucket upg-worm --key governance --body "${TEST_TMP}/worm.bin"
+  assert_aws_ok || die "seed: worm governance put"
+  gov_vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty' 2>/dev/null || true)"
+  [ -n "${gov_vid}" ] || die "seed: worm governance missing VersionId: ${AWS_OUT}"
+  aws_run s3api put-object-retention --bucket upg-worm --key governance --version-id "${gov_vid}" \
+    --retention 'Mode=GOVERNANCE,RetainUntilDate=2099-01-01T00:00:00Z'
+  assert_aws_ok || die "seed: worm governance retention"
+
+  aws_run s3api put-object --bucket upg-worm --key legalhold --body "${TEST_TMP}/worm.bin"
+  assert_aws_ok || die "seed: worm legalhold put"
+  lh_vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty' 2>/dev/null || true)"
+  [ -n "${lh_vid}" ] || die "seed: worm legalhold missing VersionId: ${AWS_OUT}"
+  aws_run s3api put-object-legal-hold --bucket upg-worm --key legalhold --version-id "${lh_vid}" \
+    --legal-hold Status=ON
+  assert_aws_ok || die "seed: worm legal hold ON"
+  golden_set "worm:upg-worm" "${comp_vid}|${gov_vid}|${lh_vid}"
+  log "seeded WORM Object Lock state"
+
+  # UPG-304 bucket policy, bucket/object tagging, lifecycle ILM, and Admin v3 quota.
+  new_bucket upg-ctrl || die "seed: upg-ctrl"
+  aws_run s3api put-bucket-policy --bucket upg-ctrl \
+    --policy '{"Version":"2012-10-17","Statement":[{"Sid":"AllowPublicPrefixRead","Effect":"Allow","Principal":"*","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::upg-ctrl/public/*"]}]}'
+  assert_aws_ok || die "seed: upg-ctrl policy"
+  aws_run s3api put-bucket-tagging --bucket upg-ctrl \
+    --tagging 'TagSet=[{Key=env,Value=prod-upgrade},{Key=owner,Value=storage-ha}]'
+  assert_aws_ok || die "seed: upg-ctrl bucket tagging"
+  make_test_file "${TEST_TMP}/ctrl-obj.bin" 4096
+  aws_run s3api put-object --bucket upg-ctrl --key tagged-obj --body "${TEST_TMP}/ctrl-obj.bin"
+  assert_aws_ok || die "seed: upg-ctrl tagged-obj put"
+  aws_run s3api put-object-tagging --bucket upg-ctrl --key tagged-obj \
+    --tagging 'TagSet=[{Key=stage,Value=golden-old},{Key=tier,Value=critical}]'
+  assert_aws_ok || die "seed: upg-ctrl object tagging"
+  aws_run s3api put-bucket-lifecycle-configuration --bucket upg-ctrl \
+    --lifecycle-configuration '{"Rules":[{"ID":"expire-logs-365d","Filter":{"Prefix":"logs/"},"Status":"Enabled","Expiration":{"Days":365}}]}'
+  assert_aws_ok || die "seed: upg-ctrl lifecycle"
+  out="$(admin_api PUT /rustfs/admin/v3/quota/upg-ctrl "" '{"quota":1073741824,"quota_type":"HARD"}')"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || die "seed: upg-ctrl quota: ${out}"
+  log "seeded bucket control-plane state (policy, tags, lifecycle, quota)"
 
   log "golden state seeded (${GOLDEN_FILE})"
 }
@@ -1333,12 +1527,6 @@ seed_golden() {
 
 run_test() {
   local id="$1" name="$2" fn="$3" case_failed=0
-  if [ -n "${SELECTED_CASES:-}" ]; then
-    case ",${SELECTED_CASES:-}," in
-      *",${id},"*) ;;
-      *) return 0 ;;
-    esac
-  fi
   if [ "${DRY_RUN}" -eq 1 ]; then
     printf '  [DRY-RUN] %s %s\n' "${id}" "${name}"
     return 0
@@ -1367,15 +1555,31 @@ verify_plain() {
 }
 
 verify_versioned() {
-  local versions vid1 vid2
+  local versions vid1 vid2 dm_vid=""
   versions="$(golden_get "versions:upg-versioned:obj")"
-  vid1="${versions%%|*}"; vid2="${versions#*|}"
+  IFS='|' read -r vid1 vid2 dm_vid <<<"${versions}"
+  [ -n "${vid1}" ] && [ -n "${vid2}" ] || { echo "missing golden version IDs: ${versions}"; return 1; }
   aws_run s3api get-object --bucket upg-versioned --key obj --version-id "${vid1}" "${TEST_TMP}/v1-dl.bin"
   assert_aws_ok || return 1
   cmp -s "${TEST_TMP}/v1-dl.bin" "${TEST_TMP}/v1.bin" || { echo "version v1 mismatch"; return 1; }
   aws_run s3api get-object --bucket upg-versioned --key obj --version-id "${vid2}" "${TEST_TMP}/v2-dl.bin"
   assert_aws_ok || return 1
   cmp -s "${TEST_TMP}/v2-dl.bin" "${TEST_TMP}/v2.bin" || { echo "version v2 mismatch"; return 1; }
+  # Delete marker must survive the upgrade: bare GET returns 404/NoSuchKey AND
+  # list-object-versions still reports the latest delete marker.
+  aws_run s3api get-object --bucket upg-versioned --key obj "${TEST_TMP}/obj-bare-dl.bin"
+  if [ "${AWS_CODE}" -eq 0 ]; then
+    echo "bare GET unexpectedly succeeded despite delete marker"
+    return 1
+  fi
+  printf '%s' "${AWS_OUT}" | grep -qiE '404|NoSuchKey' \
+    || { echo "bare GET on delete-marked object returned unexpected error: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-object-versions --bucket upg-versioned --prefix obj
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e --arg dm "${dm_vid}" '
+    (.DeleteMarkers // [])
+    | any(.Key == "obj" and .IsLatest == true and ($dm == "" or .VersionId == $dm))
+  ' >/dev/null || { echo "delete marker missing or not latest after upgrade: ${AWS_OUT}"; return 1; }
 }
 
 verify_multipart() {
@@ -1450,14 +1654,29 @@ verify_identity_sa() {
 verify_identity_sts() {
   local creds
   creds="$(golden_get "creds:sts")"
-  [ -n "${creds}" ] || { echo "no STS creds seeded; skipping"; return 0; }
+  [ -n "${creds}" ] || { echo "no STS creds seeded (UPG-203 prerequisite missing)"; return 1; }
   local sts_ak sts_sk sts_tok
   sts_ak="${creds%%|*}"; creds="${creds#*|}"
   sts_sk="${creds%%|*}"; sts_tok="${creds#*|}"
+  [ -n "${sts_ak}" ] && [ -n "${sts_sk}" ] && [ -n "${sts_tok}" ] \
+    || { echo "incomplete STS creds in golden state"; return 1; }
   aws_run_as "${sts_ak}" "${sts_sk}" "${sts_tok}" -- s3 ls
   if [ "${AWS_CODE}" -ne 0 ]; then
-    printf '%s' "${AWS_OUT}" | grep -qiE 'AccessDenied|ExpiredToken|InvalidToken' \
-      || { echo "STS credential failure after upgrade is unclear: ${AWS_OUT}"; return 1; }
+    # Only a genuine token expiration (if upgrade exceeded duration) is acceptable;
+    # 5xx, AccessDenied, InvalidToken, or broken STS auth must fail.
+    if printf '%s' "${AWS_OUT}" | grep -qiE 'ExpiredToken'; then
+      aws_run sts assume-role --role-arn arn:aws:iam::123456789012:role/test \
+        --role-session-name upgsts-post --duration-seconds 900
+      assert_aws_ok || { echo "post-upgrade STS assume-role failed after token expiry: ${AWS_OUT}"; return 1; }
+      sts_ak="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.AccessKeyId // empty')"
+      sts_sk="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SecretAccessKey // empty')"
+      sts_tok="$(printf '%s' "${AWS_OUT}" | jq -r '.Credentials.SessionToken // empty')"
+      aws_run_as "${sts_ak}" "${sts_sk}" "${sts_tok}" -- s3 ls
+      assert_aws_ok || { echo "fresh post-upgrade STS credentials failed: ${AWS_OUT}"; return 1; }
+    else
+      echo "pre-upgrade STS credential failed after upgrade: ${AWS_OUT}"
+      return 1
+    fi
   fi
 }
 
@@ -1552,20 +1771,144 @@ verify_warp_1kib()  { verify_warp_bucket "upg-warp-1kib"; }
 verify_warp_1mib()  { verify_warp_bucket "upg-warp-1mib"; }
 verify_warp_100mib() { verify_warp_bucket "upg-warp-100mib"; }
 
+verify_worm_lock() {
+  local worm_meta comp_vid gov_vid lh_vid
+  worm_meta="$(golden_get "worm:upg-worm")"
+  IFS='|' read -r comp_vid gov_vid lh_vid <<<"${worm_meta}"
+  [ -n "${comp_vid}" ] && [ -n "${gov_vid}" ] && [ -n "${lh_vid}" ] \
+    || { echo "missing golden WORM version IDs: ${worm_meta}"; return 1; }
+
+  local key vid
+  for pair in "compliance:${comp_vid}" "governance:${gov_vid}" "legalhold:${lh_vid}"; do
+    key="${pair%%:*}"; vid="${pair#*:}"
+    aws_run s3api get-object --bucket upg-worm --key "${key}" --version-id "${vid}" "${TEST_TMP}/worm-${key}-dl.bin"
+    assert_aws_ok || { echo "WORM ${key} GET failed after upgrade"; return 1; }
+    cmp -s "${TEST_TMP}/worm-${key}-dl.bin" "${TEST_TMP}/worm.bin" \
+      || { echo "WORM ${key} payload mismatch after upgrade"; return 1; }
+  done
+
+  aws_run s3api get-object-retention --bucket upg-worm --key compliance --version-id "${comp_vid}"
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | grep -q '"COMPLIANCE"' || { echo "COMPLIANCE retention mode lost: ${AWS_OUT}"; return 1; }
+  aws_run s3api delete-object --bucket upg-worm --key compliance --version-id "${comp_vid}"
+  assert_aws_fails || { echo "COMPLIANCE locked version allowed bare delete"; return 1; }
+  aws_run s3api delete-object --bucket upg-worm --key compliance --version-id "${comp_vid}" --bypass-governance-retention
+  assert_aws_fails || { echo "COMPLIANCE locked version allowed bypass-governance delete"; return 1; }
+
+  aws_run s3api get-object-retention --bucket upg-worm --key governance --version-id "${gov_vid}"
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | grep -q '"GOVERNANCE"' || { echo "GOVERNANCE retention mode lost: ${AWS_OUT}"; return 1; }
+  aws_run s3api delete-object --bucket upg-worm --key governance --version-id "${gov_vid}"
+  assert_aws_fails || { echo "GOVERNANCE locked version allowed delete without bypass"; return 1; }
+
+  aws_run s3api get-object-legal-hold --bucket upg-worm --key legalhold --version-id "${lh_vid}"
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | grep -q '"ON"' || { echo "LegalHold Status=ON lost: ${AWS_OUT}"; return 1; }
+  aws_run s3api delete-object --bucket upg-worm --key legalhold --version-id "${lh_vid}"
+  assert_aws_fails || { echo "LegalHold=ON version allowed delete"; return 1; }
+
+  for pair in "compliance:${comp_vid}" "governance:${gov_vid}" "legalhold:${lh_vid}"; do
+    key="${pair%%:*}"; vid="${pair#*:}"
+    aws_run s3api head-object --bucket upg-worm --key "${key}" --version-id "${vid}"
+    assert_aws_ok || { echo "WORM ${key} version disappeared after rejected delete"; return 1; }
+  done
+}
+
+verify_bucket_control_plane() {
+  local out code
+  aws_run s3api get-bucket-policy --bucket upg-ctrl
+  assert_aws_ok || { echo "get-bucket-policy failed after upgrade: ${AWS_OUT}"; return 1; }
+  printf '%s' "${AWS_OUT}" | grep -q 'arn:aws:s3:::upg-ctrl/public/\*' \
+    || { echo "bucket policy statement missing after upgrade: ${AWS_OUT}"; return 1; }
+
+  aws_run s3api get-bucket-tagging --bucket upg-ctrl
+  assert_aws_ok || { echo "get-bucket-tagging failed after upgrade: ${AWS_OUT}"; return 1; }
+  printf '%s' "${AWS_OUT}" | grep -q 'prod-upgrade' \
+    || { echo "bucket tag prod-upgrade missing after upgrade: ${AWS_OUT}"; return 1; }
+
+  aws_run s3api get-object-tagging --bucket upg-ctrl --key tagged-obj
+  assert_aws_ok || { echo "get-object-tagging failed after upgrade: ${AWS_OUT}"; return 1; }
+  printf '%s' "${AWS_OUT}" | grep -q 'golden-old' \
+    || { echo "object tag golden-old missing after upgrade: ${AWS_OUT}"; return 1; }
+
+  aws_run s3api get-bucket-lifecycle-configuration --bucket upg-ctrl
+  assert_aws_ok || { echo "get-bucket-lifecycle-configuration failed after upgrade: ${AWS_OUT}"; return 1; }
+  printf '%s' "${AWS_OUT}" | jq -e '.Rules | any(.ID == "expire-logs-365d" and .Status == "Enabled" and .Expiration.Days == 365)' >/dev/null \
+    || { echo "bucket lifecycle rule expire-logs-365d missing after upgrade: ${AWS_OUT}"; return 1; }
+
+  out="$(admin_api GET /rustfs/admin/v3/quota/upg-ctrl "")"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || { echo "get-bucket-quota -> HTTP ${code}: ${out}"; return 1; }
+  printf '%s' "${out}" | grep -q '1073741824' \
+    || { echo "bucket quota 1073741824 missing after upgrade: ${out}"; return 1; }
+}
+
+verify_rolling_case() {
+  local cid="$1"
+  [ -f "${GROUP_DIR}/rolling-upgrade-verdict.json" ] \
+    || { echo "missing ${GROUP_DIR}/rolling-upgrade-verdict.json"; return 1; }
+  "${UPGRADE_PYTHON}" "${SCRIPT_DIR}/scripts/upgrade_evidence.py" check-rolling-verdict \
+    --verdict "${GROUP_DIR}/rolling-upgrade-verdict.json" --case "${cid}"
+}
+
+verify_rolling_upg_501() { verify_rolling_case "UPG-501"; }
+verify_rolling_upg_502() { verify_rolling_case "UPG-502"; }
+verify_rolling_upg_503() { verify_rolling_case "UPG-503"; }
+verify_rolling_upg_504() { run_rolling_rollback_phase && verify_rolling_case "UPG-504"; }
+verify_rolling_upg_505() { run_rolling_rollback_phase && verify_rolling_case "UPG-505"; }
+
 
 # ==================== Harness / runner ====================
 
 PASS=0; FAIL=0
 FAILED_TESTS=()
-UPGRADE_IDS=(UPG-101 UPG-102 UPG-103 UPG-104 UPG-105 UPG-106 UPG-107 UPG-201 UPG-202 UPG-203 UPG-301 UPG-302 UPG-303 UPG-401 UPG-402 UPG-108 UPG-109 UPG-110)
+UPGRADE_IDS=(UPG-101 UPG-102 UPG-103 UPG-104 UPG-105 UPG-106 UPG-107 UPG-201 UPG-202 UPG-203 UPG-301 UPG-302 UPG-303 UPG-401 UPG-402 UPG-108 UPG-109 UPG-110 UPG-111 UPG-304)
 UPGRADE_NAMES=("plain object preserved" "versioned object preserved" "multipart object preserved" "large object preserved"
   "SSE-S3 object preserved" "SSE-KMS object + key preserved" "encryption-context object" "IAM user + policy survive"
   "service account survives" "STS credential behavior" "node config persisted" "KMS config + keys persisted"
   "bucket default encryption" "post-upgrade S3 CRUD smoke" "post-upgrade SSE-KMS write"
-  "warp 1KiB objects readable" "warp 1MiB objects readable" "bounded 100MiB objects readable")
+  "warp 1KiB objects readable" "warp 1MiB objects readable" "bounded 100MiB objects readable"
+  "WORM Object Lock retention preserved" "bucket policy + tags + lifecycle + quota survive")
 UPGRADE_FUNCTIONS=(verify_plain verify_versioned verify_multipart verify_large verify_sse_s3 verify_sse_kms verify_context
   verify_identity_user verify_identity_sa verify_identity_sts verify_config_persisted verify_kms_config
-  verify_bucket_default_encryption verify_smoke_crud verify_smoke_kms_write verify_warp_1kib verify_warp_1mib verify_warp_100mib)
+  verify_bucket_default_encryption verify_smoke_crud verify_smoke_kms_write verify_warp_1kib verify_warp_1mib verify_warp_100mib
+  verify_worm_lock verify_bucket_control_plane)
+
+ROLLING_HA_IDS=(UPG-501 UPG-502 UPG-503)
+ROLLING_HA_NAMES=("rolling upgrade 50/50 mixed-version HA SLA" "50/50 mixed-version cross-node MPU + PeerDisk + CAS" "mid-upgrade SIGKILL crash recovery + 100% NEW integrity")
+ROLLING_HA_FUNCTIONS=(verify_rolling_upg_501 verify_rolling_upg_502 verify_rolling_upg_503)
+
+ROLLING_ROLLBACK_IDS=(UPG-504 UPG-505)
+ROLLING_ROLLBACK_NAMES=("NEW-era seed + live reverse rolling downgrade" "post-rollback 100% OLD SHA-256 + WORM + SSE + CRUD")
+ROLLING_ROLLBACK_FUNCTIONS=(verify_rolling_upg_504 verify_rolling_upg_505)
+
+ACTIVE_UPGRADE_IDS=()
+ACTIVE_UPGRADE_NAMES=()
+ACTIVE_UPGRADE_FUNCTIONS=()
+
+populate_topo_cases() {
+  local topo="${1:-}" eff_mode i
+  eff_mode="$(effective_topo_mode "${topo}")"
+  ACTIVE_UPGRADE_IDS=("${UPGRADE_IDS[@]}")
+  ACTIVE_UPGRADE_NAMES=("${UPGRADE_NAMES[@]}")
+  ACTIVE_UPGRADE_FUNCTIONS=("${UPGRADE_FUNCTIONS[@]}")
+  if [ "${eff_mode}" = "rolling-ha" ]; then
+    ACTIVE_UPGRADE_IDS+=("${ROLLING_HA_IDS[@]}")
+    ACTIVE_UPGRADE_NAMES+=("${ROLLING_HA_NAMES[@]}")
+    ACTIVE_UPGRADE_FUNCTIONS+=("${ROLLING_HA_FUNCTIONS[@]}")
+  elif [ "${eff_mode}" = "rolling-ha-with-rollback" ]; then
+    ACTIVE_UPGRADE_IDS+=("${ROLLING_HA_IDS[@]}" "${ROLLING_ROLLBACK_IDS[@]}")
+    ACTIVE_UPGRADE_NAMES+=("${ROLLING_HA_NAMES[@]}" "${ROLLING_ROLLBACK_NAMES[@]}")
+    ACTIVE_UPGRADE_FUNCTIONS+=("${ROLLING_HA_FUNCTIONS[@]}" "${ROLLING_ROLLBACK_FUNCTIONS[@]}")
+  fi
+  if [ -n "${SELECTED_CASES:-}" ]; then
+    for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
+      if [[ ",${SELECTED_CASES}," != *",${ACTIVE_UPGRADE_IDS[i]},"* ]]; then
+        unset 'ACTIVE_UPGRADE_IDS[i]' 'ACTIVE_UPGRADE_NAMES[i]' 'ACTIVE_UPGRADE_FUNCTIONS[i]'
+      fi
+    done
+    [ "${#ACTIVE_UPGRADE_IDS[@]}" -gt 0 ] || die "no selected upgrade case applies to ${topo}"
+  fi
+}
 
 emit_topo_result() {
   # Machine-readable line for the workflow report generator:
@@ -1587,8 +1930,11 @@ assert_rc_ok() {
 }
 
 run_verify_cases() {
-  local i
-  for i in "${!UPGRADE_IDS[@]}"; do run_test "${UPGRADE_IDS[i]}" "${UPGRADE_NAMES[i]}" "${UPGRADE_FUNCTIONS[i]}"; done
+  local topo="${1:-${CURRENT_TOPO:-}}" i
+  populate_topo_cases "${topo}"
+  for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
+    run_test "${ACTIVE_UPGRADE_IDS[i]}" "${ACTIVE_UPGRADE_NAMES[i]}" "${ACTIVE_UPGRADE_FUNCTIONS[i]}"
+  done
 }
 
 # Optional standalone rolling upgrade / rollback / package / MinIO adoption helper
@@ -1682,6 +2028,12 @@ Usage:
   --to-url <url>            NEW .deb URL (default: latest nightly deb)
   --sha256-from <hash>      Verify OLD .deb checksum
   --sha256-to <hash>        Verify NEW .deb checksum
+  --mode <mode>             Upgrade mode: in-place|rolling-ha|rolling-ha-with-rollback
+                            (default: in-place)
+  --with-rollback           Enable UPG-501..505 rolling HA + live downgrade rollback on multi-multi
+  --expect-incompatible-downgrade
+                            Assert clean fail-closed startup refusal on breaking downgrade
+  --lb-endpoint <url>       Optional HA load-balancer endpoint for rolling HA traffic prober
   --keep-env                Do not tear down the environment after the last run
   --ssh-user <user>         SSH user for the test nodes (default: azureuser)
   --log-file <path>         Tee output to a log file
@@ -1709,6 +2061,10 @@ main() {
       --sha256-from) FROM_SHA256="$1"; shift ;;
       --sha256-to) TO_SHA256="$1"; shift ;;
       --require-upgrade-availability) REQUIRE_UPGRADE_AVAILABILITY=1 ;;
+      --mode) UPGRADE_MODE="$1"; shift ;;
+      --with-rollback) WITH_ROLLBACK=1 ;;
+      --expect-incompatible-downgrade) EXPECT_INCOMPATIBLE_DOWNGRADE=1 ;;
+      --lb-endpoint) ROLLING_LB_ENDPOINT="$1"; shift ;;
       --keep-env) KEEP_ENV=1 ;;
       --ssh-user) SSH_USER="$1"; shift ;;
       --log-file) LOG_FILE="$1"; shift ;;
@@ -1749,7 +2105,14 @@ main() {
   if [ "${all}" -eq 1 ]; then
     SELECTED_TOPOLOGIES=("${TOPO_SINGLE_SINGLE}" "${TOPO_SINGLE_MULTI}" "${TOPO_MULTI_MULTI}")
   fi
+  case "${UPGRADE_MODE}" in
+    in-place|rolling-ha|rolling-ha-with-rollback) ;;
+    *) die "unknown upgrade mode: ${UPGRADE_MODE} (in-place|rolling-ha|rolling-ha-with-rollback)" ;;
+  esac
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
+  if [ -n "${VALIDATION_CASE}" ] && { [ "${#SELECTED_TOPOLOGIES[@]}" -ne 1 ] || [ "${SELECTED_TOPOLOGIES[0]}" != "${TOPO_SINGLE_MULTI}" ]; }; then
+    die "upgrade validation requires one node with four drives (--topology single-multi)"
+  fi
   IFS=',' read -r -a BACKENDS <<<"${backends_arg}"
   [ "${#BACKENDS[@]}" -gt 0 ] || die "no backends selected (--backends local,vault-kv2)"
 
@@ -1767,10 +2130,13 @@ main() {
     done
   done
   if [ "${DRY_RUN}" -eq 1 ]; then
-    local preview_group
+    local preview_group preview_topo preview_mode
     for preview_group in "${UPGRADE_GROUPS[@]}"; do
-      log "DRY-RUN: ${preview_group}: prepare old -> seed -> upgrade -> verify -> diagnostics -> cleanup"
-      run_verify_cases
+      preview_topo="${preview_group%/*}"
+      preview_mode="$(effective_topo_mode "${preview_topo}")"
+      log "DRY-RUN: ${preview_group} (mode=${preview_mode}): prepare old -> seed -> upgrade -> verify -> diagnostics -> cleanup"
+      CURRENT_TOPO="${preview_topo}"
+      run_verify_cases "${preview_topo}"
     done
     log "DRY-RUN: no environment or S3 commands executed"
     return 0
@@ -1781,9 +2147,11 @@ main() {
     mkdir -p "$(dirname "${ARTIFACTS_DIR}")"
     mkdir "${ARTIFACTS_DIR}" || die "artifacts directory must be new: ${ARTIFACTS_DIR}"
     : >"${ARTIFACTS_DIR}/events.log"
-    local planned_group
+    local planned_group planned_topo
     for planned_group in "${UPGRADE_GROUPS[@]}"; do
-      (IFS=,; printf '%s\t%s\t%s\n' "${planned_group%/*}" "${planned_group#*/}" "${UPGRADE_IDS[*]}")
+      planned_topo="${planned_group%/*}"
+      populate_topo_cases "${planned_topo}"
+      (IFS=,; printf '%s\t%s\t%s\n' "${planned_topo}" "${planned_group#*/}" "${ACTIVE_UPGRADE_IDS[*]}")
     done >"${ARTIFACTS_DIR}/plan.tsv.tmp"
     mv "${ARTIFACTS_DIR}/plan.tsv.tmp" "${ARTIFACTS_DIR}/plan.tsv"
     record_upgrade_cleanup NOT_TOUCHED
@@ -1825,8 +2193,10 @@ main() {
     for topo in "${SELECTED_TOPOLOGIES[@]}"; do
       CURRENT_TOPO="${topo}"; CURRENT_PHASE=PREPARE; CURRENT_RESULT=""
       CURRENT_DONE=" "; CURRENT_STARTED=" "; DIAGNOSTICS_DONE=0; DIAGNOSTICS_STATUS=NOT_RUN
+      ROLLING_ROLLBACK_RAN=0
       OLD_VERSION_ACTUAL=unknown; NEW_VERSION_ACTUAL=unknown
-      rm -f "${TEST_TMP}"/warp-put-*.log
+      rm -f "${TEST_TMP}"/warp-put-*.log "${TEST_TMP}/rolling-state.json"
+      populate_topo_cases "${topo}"
       GROUP_DIR="${ARTIFACTS_DIR}/${topo}-${backend}"
       if [ "${ARTIFACTS_READY}" -eq 1 ]; then
         mkdir "${GROUP_DIR}"
@@ -1844,14 +2214,23 @@ main() {
       env_setup_old "${topo}"
       seed_golden
       CURRENT_PHASE=UPGRADE
-      upgrade_in_place "${topo}"
+      if [ "$(effective_topo_mode "${topo}")" = "in-place" ]; then
+        upgrade_in_place "${topo}"
+      else
+        upgrade_rolling_ha "${topo}"
+      fi
       if [ -n "${VALIDATION_CASE}" ]; then
-        VALIDATION_BINARY_SHA256="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" 'sha256sum /usr/bin/rustfs' | awk '{print $1}')"
+        VALIDATION_BINARY_SHA256="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe' | awk '{print $1}')"
         [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed binary SHA-256 unavailable"
+        if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+          RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+            --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+            --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+        fi
       fi
       CURRENT_PHASE=VERIFY
       PASS=0; FAIL=0; FAILED_TESTS=()
-      run_verify_cases
+      run_verify_cases "${topo}"
       results_summary
       record_topology_result "${topo}/${KMS_BACKEND}"
       emit_topo_result "${topo}" "${KMS_BACKEND}"

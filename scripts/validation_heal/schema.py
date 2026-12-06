@@ -26,6 +26,7 @@ try:
     from .disk_loss import member_state
     from .cursor import verify_part_manifest
     from .heal_fault import bounded_fault_id
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, require, save
     from heal_workload import Recorder, seed, verify_seed
@@ -38,6 +39,7 @@ except ImportError:
     from disk_loss import member_state
     from cursor import verify_part_manifest
     from heal_fault import bounded_fault_id
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.foreign-format-and-unknown-schema"
@@ -118,8 +120,15 @@ def run_branch(args, topology, nodes, branch, donor):
     fleet = Fleet(nodes, directory, run_id, args.tool_directory, runtime_profile="schema-refusal")
     candidate = json.loads(args.candidate.read_text())
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
-    require(candidate["source_sha"] == CONTRACT["candidateCommit"], "unreviewed C09 parser/refusal contract")
-    fleet.record("candidate-schema-contract", CONTRACT)
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (CONTRACT["candidateCommit"],),
+        "unreviewed C09 parser/refusal contract",
+    )
+    schema_contract = (
+        CONTRACT if pin["reviewedCandidate"]
+        else {**CONTRACT, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("candidate-schema-contract", schema_contract)
     bucket = "rv-heal-" + hashlib.sha256(run_id.encode()).hexdigest()[:16]
     access, secret = secrets.token_hex(16), secrets.token_hex(24)
     os.environ.update(HEAL_ACCESS_KEY=access, HEAL_SECRET_KEY=secret)

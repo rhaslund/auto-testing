@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "rustfs-aws-s3-rfc-v1",
+  "description": "Semantic-filtered AWS S3 RFC conformance profile for RustFS across Ceph s3-tests and MinIO mint, excluding vendor-proprietary Ceph RGW and MinIO/KES extensions.",
+  "ceph-s3-tests": {
+    "pytest_marker_expression": "not ceph and not radosgw and not keystone and not swift and not tenant and not rgw_admin and not sse_kms",
+    "selected_rfc_capabilities": [
+      "bucket_crud",
+      "list_objects_v1_v2",
+      "multipart_upload",
+      "range_requests",
+      "conditional_headers",
+      "object_tagging",
+      "bucket_versioning",
+      "object_lock",
+      "checksums",
+      "cors",
+      "presigned_urls"
+    ],
+    "selected_modules": [
+      "s3tests_boto3/functional/test_s3.py",
+      "s3tests_boto3/functional/test_headers.py"
+    ],
+    "include_patterns": [
+      "(?i)(bucket|list_objects|multipart|range|if_match|if_none_match|if_modified_since|if_unmodified_since|tagging|versioning|object_lock|retention|legal_hold|checksum|cors|presign|post_object|put_object|get_object|head_object|delete_object|copy_object)"
+    ],
+    "exclude_markers": [
+      "ceph",
+      "radosgw",
+      "rgw",
+      "rgw_admin",
+      "keystone",
+      "swift",
+      "tenant",
+      "sse_kms"
+    ],
+    "exclude_patterns": [
+      "(?i)(^|[/_.:\\-])(ceph|radosgw|rgw|rgw_admin|keystone|swift)([/_.:\\-]|$)",
+      "(?i)(tenant\\$|multi[_-]?tenan|tenant[_-]?bucket|colon[_-]?tenant|test_bucket_create_naming_good_tenant)",
+      "(?i)(sse[_-]?kms|rgw[_-]?kms|barbican|vault[_-]?rgw)",
+      "(?i)(x[_-]rgw[_-]|rados[_-]?pool|placement[_-]?rule|zonegroup|multisite[_-]?sync|rgw[_-]?pubsub)",
+      "(?i)(append[_-]?object|rgw[_-]?torrent|rgw[_-]?compression)"
+    ]
+  },
+  "minio-mint": {
+    "allowed_targets": [
+      "aws-sdk-go",
+      "aws-sdk-java",
+      "aws-sdk-php",
+      "aws-sdk-ruby",
+      "awscli",
+      "s3cmd"
+    ],
+    "excluded_targets": [
+      "mc",
+      "kes",
+      "minio-go-kes",
+      "minio-js-admin",
+      "iam-minio",
+      "sts-ldap"
+    ],
+    "exclude_patterns": [
+      "(?i)\\b(kes|minio-go-kes|minio-js-admin|iam-minio|sts-ldap|madmin)\\b",
+      "(?i)(x-minio-[a-z0-9_-]+)",
+      "(?i)(sse[_-]?kms[_-]?kes|kes[_-]?key|minio[_-]?kes)",
+      "(?i)(\\bmc\\s+admin\\b|minio[_-]?admin[_-]?api)"
+    ]
+  },
+  "baseline": {
+    "zero_regression_policy": true,
+    "passing_baseline_cases": [
+      "s3tests_boto3.functional.test_s3::test_bucket_list_empty",
+      "s3tests_boto3.functional.test_s3::test_bucket_create_delete",
+      "s3tests_boto3.functional.test_s3::test_bucket_listv2_maxkeys",
+      "s3tests_boto3.functional.test_s3::test_multipart_upload_small",
+      "s3tests_boto3.functional.test_s3::test_ranged_request_response_code",
+      "s3tests_boto3.functional.test_s3::test_put_object_if_match_good",
+      "s3tests_boto3.functional.test_s3::test_object_tagging_put_get_delete",
+      "s3tests_boto3.functional.test_s3::test_versioning_obj_create_read_remove",
+      "s3tests_boto3.functional.test_s3::test_object_lock_put_obj_lock_retention",
+      "s3tests_boto3.functional.test_s3::test_checksum_sha256_roundtrip",
+      "s3tests_boto3.functional.test_s3::test_set_cors_origin_wildcard",
+      "s3tests_boto3.functional.test_s3::test_presigned_url_get_put",
+      "aws-sdk-go::PutObject",
+      "aws-sdk-java::MultipartUpload",
+      "awscli::s3api_copy_object",
+      "s3cmd::sync_roundtrip"
+    ],
+    "known_unsupported": [
+      {
+        "id": "s3tests_boto3.functional.test_s3::test_object_acl_xml_grant_email",
+        "suite": "ceph-s3-tests",
+        "pattern": "(?i)test_.*acl.*(grant_email|canonical_user_acl_xml)",
+        "reason": "RustFS enforces BucketOwnerEnforced IAM policy access control and does not implement legacy AWS email-grantee XML ACL grants."
+      },
+      {
+        "id": "s3tests_boto3.functional.test_s3::test_bucket_website_redirect_all",
+        "suite": "ceph-s3-tests",
+        "pattern": "(?i)test_bucket_website_.*",
+        "reason": "Static S3 Website redirect routing rules (?website) are outside core object storage scope in RustFS."
+      },
+      {
+        "id": "s3tests_boto3.functional.test_s3::test_object_request_payer_requester",
+        "suite": "ceph-s3-tests",
+        "pattern": "(?i)test_.*request_payer.*",
+        "reason": "AWS public-cloud Requester Pays billing headers (?requestPayment) do not apply to self-hosted RustFS deployments."
+      },
+      {
+        "id": "aws-sdk-ruby::PutBucketAclGrantEmail",
+        "suite": "minio-mint",
+        "pattern": "(?i)(PutBucketAclGrantEmail|GetObjectTorrent)",
+        "reason": "Deprecated S3 BitTorrent (?torrent) and email ACL grants are intentionally unsupported."
+      }
+    ]
+  }
+}

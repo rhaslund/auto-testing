@@ -206,7 +206,7 @@ wait_service_active() {
 }
 
 rustfs_config_body() {
-  local volumes="$1"
+  local volumes="$1" required=""
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -245,6 +245,13 @@ RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
   if [ -n "${KMS_EXTRA_ENV}" ]; then
     printf '%s\n' "${KMS_EXTRA_ENV}"
+  fi
+  case "${VALIDATION_SOURCE_CASE_ID}" in
+    KMS-318) required=RUSTFS_ENCRYPTION_FRAME_V2 ;;
+    KMS-401|KMS-402) required=RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY ;;
+  esac
+  if [ -n "${required}" ] && ! grep -q "^${required}=" <<<"${KMS_EXTRA_ENV}"; then
+    printf '%s=true\n' "${required}"
   fi
 }
 
@@ -736,8 +743,10 @@ validation_write_evidence() {
 
 validation_write_result() {
   local verdict="$1" reason="$2" cleanup_status="$3" item
+  local profile=single-1disk
+  if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then profile=configured-endpoint; fi
   local args=("${SCRIPT_DIR}/scripts/validation_result.py"
-    --case-id "${VALIDATION_CASE}" --profile single-1disk
+    --case-id "${VALIDATION_CASE}" --profile "${profile}"
     --result-file "${VALIDATION_ARTIFACTS_DIR}/cases/${VALIDATION_CASE}.json"
     --verdict "${verdict}" --cleanup-status "${cleanup_status}")
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
@@ -1099,30 +1108,77 @@ test_kms203() {
   rm_bucket kms203-b1
 }
 
-test_kms204() {
-  kms_create_key "k204" "env=ci" || return 1
-  local kid="${KMS_KEY_ID}" body code
-  new_bucket "kms204-b1" || return 1
-  make_test_file ${TEST_TMP}/kms-f1 65536
-  kms_sse_put kms204-b1 old ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
+kms204_key_generation() {
+  local kid="$1" body code query marker="" gen="" truncated="" next_marker=""
+  while :; do
+    query="limit=100"
+    [ -z "${marker}" ] || query="${query}&marker=$(jq -rn --arg m "${marker}" '$m | @uri')"
+    body="$(admin_api GET /rustfs/admin/v3/kms/keys "${query}")"; code="$(admin_api_code)"
+    [ "${code}" = 200 ] || { echo "could not list KMS keys: HTTP ${code}" >&2; return 1; }
+    gen="$(jq -er --arg kid "${kid}" '
+      [.keys[]? | select(.key_id == $kid) | .version] |
+      select(length == 1) | .[0] | select(type == "number" and . > 0)' <<< "${body}" 2>/dev/null || true)"
+    if [ -n "${gen}" ]; then
+      printf '%s\n' "${gen}"
+      return 0
+    fi
+    truncated="$(jq -r '.truncated // false' <<< "${body}")"
+    next_marker="$(jq -r '.next_marker // empty' <<< "${body}")"
+    if [ "${truncated}" != "true" ] || [ -z "${next_marker}" ] || [ "${next_marker}" = "${marker}" ]; then
+      echo "KMS key ${kid} not found in paginated key listing" >&2
+      return 1
+    fi
+    marker="${next_marker}"
+  done
+}
 
+kms204_version_roundtrip() {
+  local bucket="$1" kid="$2" old_version new_version before after body code
+  local -a probe=(python3 "${SCRIPT_DIR}/scripts/encrypted_version_reads.py")
+  aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+  assert_aws_ok || return 1
+  old_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v1)" || return 1
+  before="$(kms204_key_generation "${kid}")" || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rotate "" "{\"key_id\":\"${kid}\"}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
-    if printf '%s' "${body}" | grep -qiE "UnsupportedCapability|not supported|unsupported"; then
-      echo "note: rotate unsupported on ${KMS_BACKEND} (expected for this backend)"
-      rm_bucket kms204-b1
+    if [ "${KMS_BACKEND}" = local ] && grep -qiE 'UnsupportedCapability|not supported|unsupported' <<< "${body}"; then
+      echo "key rotation unsupported on ${KMS_BACKEND}"
       return 2
     fi
     echo "rotate -> HTTP ${code}: ${body}"; return 1
   fi
-  # old object still decryptable, new object encryptable
-  kms_sse_get kms204-b1 old ${TEST_TMP}/kms-dl1 "${kid}"
-  assert_aws_ok || return 1
-  [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "old object MD5 mismatch after rotation"; return 1; }
-  kms_sse_put kms204-b1 new ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
-  rm_bucket kms204-b1
+  jq -e --arg kid "${kid}" '.success == true and .key_id == $kid' <<< "${body}" >/dev/null || return 1
+  after="$(kms204_key_generation "${kid}")" || return 1
+  [ "${after}" -gt "${before}" ] || { echo "rotate acknowledged but generation stayed at ${before}"; return 1; }
+  new_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v2)" || return 1
+  [ "${old_version}" != "${new_version}" ] || { echo "overwrite reused VersionId"; return 1; }
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v1 --version "${old_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" --latest || return 1
+  echo "key ${kid} rotated from ${before} to ${after}"
+}
+
+test_kms204() {
+  local bucket="kms204-${RANDOM}-$$" objects result=0 cleanup_rc=0
+  kms_create_key "k204" "env=ci" || return 1
+  new_bucket "${bucket}" || return 1
+  kms204_version_roundtrip "${bucket}" "${KMS_KEY_ID}" || result=$?
+  # Include an acknowledged write whose response metadata failed its assertions.
+  aws_run s3api list-object-versions --bucket "${bucket}" --output json
+  if assert_aws_ok && objects="$(jq -ce '{Objects: [(.Versions[]?, .DeleteMarkers[]?) | {Key, VersionId}]}' <<< "${AWS_OUT}")"; then
+    if jq -e '.Objects | length > 0' <<< "${objects}" >/dev/null; then
+      aws_run s3api delete-objects --bucket "${bucket}" --delete "${objects}"
+      (assert_aws_ok && jq -e '(.Errors // []) | length == 0' <<< "${AWS_OUT}" >/dev/null) || cleanup_rc=1
+    fi
+    aws_run s3api delete-bucket --bucket "${bucket}"
+    assert_aws_ok || cleanup_rc=1
+  else
+    cleanup_rc=1
+  fi
+  if [ "${result}" -ne 0 ]; then
+    return "${result}"
+  fi
+  return "${cleanup_rc}"
 }
 
 test_kms205() {
@@ -1571,15 +1627,28 @@ test_kms106() {
 }
 
 test_kms107() {
-  # Requires RUSTFS_KMS_CONFIG_SECRET in the node env (passed via --extra-env).
-  local node="${NODES[0]}"
-  if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -q RUSTFS_KMS_CONFIG_SECRET /etc/default/rustfs' 2>/dev/null; then
-    echo "note: RUSTFS_KMS_CONFIG_SECRET not configured; sealing check skipped"
-    return 2
-  fi
-  local sealed
-  sealed="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -rl "RUSTFS-KMS-ENC\[v1\]" /var/lib/rustfs/kms 2>/dev/null | head -1' 2>/dev/null || true)"
-  [ -n "${sealed}" ] || { echo "no sealed config file found under /var/lib/rustfs/kms"; return 1; }
+  local node="${NODES[0]}" host matched=0
+  local -a workers=()
+  read -r -a workers <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
+  # Persist an explicit configuration even when KMS-107 runs by itself.
+  test_kms102 || return 1
+  for host in "${workers[@]}"; do
+    if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG'
+for config in /data/rustfs{1..4}/mnmd/.rustfs.sys/config/kms_config.json; do
+  for shard in "$config/xl.meta" "$config"/*/part.*; do
+    [ -f "$shard" ] && grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
+  done
+done
+exit 1
+CHECK_CONFIG
+    then matched=1; break; fi
+  done
+  [ "${matched}" -eq 1 ] || { echo "sealed field missing from the persisted KMS configuration"; return 1; }
+  new_bucket kms107-sealed || return 1
+  make_test_file "${TEST_TMP}/kms107-original" 4096
+  aws_run s3api put-object --bucket kms107-sealed --key probe --body "${TEST_TMP}/kms107-original" \
+    --server-side-encryption aws:kms --ssekms-key-id "${KMS_DEFAULT_KEY_ID}"
+  assert_aws_ok || return 1
   service_action restart "${node}" || return 1
   wait_endpoint_ready || { echo "endpoint not ready after restart"; return 1; }
   local waited=0 out code
@@ -1589,6 +1658,12 @@ test_kms107() {
     sleep 3; waited=$((waited+3))
   done
   [ "${waited}" -lt 90 ] || { echo "KMS not running after sealed-config restart: HTTP ${code}: ${out}"; return 1; }
+  aws_run s3api get-object --bucket kms107-sealed --key probe "${TEST_TMP}/kms107-restored"
+  assert_aws_ok && cmp -s "${TEST_TMP}/kms107-original" "${TEST_TMP}/kms107-restored" || return 1
+  aws_run s3api delete-object --bucket kms107-sealed --key probe
+  assert_aws_ok || return 1
+  aws_run s3api delete-bucket --bucket kms107-sealed
+  assert_aws_ok
 }
 
 test_kms108() {
@@ -2084,9 +2159,15 @@ test_kms317() {
   rm_bucket kms317-b1
 }
 
+kms_flag_enabled_on_node() {
+  local node="$1" flag="$2"
+  ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+    "pid=\$(systemctl show -p MainPID --value rustfs) && test \"\$pid\" -gt 0 && sudo -n grep -zFxq -- '${flag}=true' /proc/\$pid/environ" 2>/dev/null
+}
+
 test_kms318() {
   local node="${NODES[0]}"
-  if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -q RUSTFS_ENCRYPTION_FRAME_V2 /etc/default/rustfs' 2>/dev/null; then
+  if ! kms_flag_enabled_on_node "${node}" RUSTFS_ENCRYPTION_FRAME_V2; then
     echo "note: RUSTFS_ENCRYPTION_FRAME_V2 not configured; frame compatibility run skipped (enable via --extra-env)"
     return 2
   fi
@@ -2099,31 +2180,67 @@ test_kms318() {
   kms_sse_get kms318-b1 f1 ${TEST_TMP}/kms-dl1 "${kid}"
   assert_aws_ok || { rm_bucket kms318-b1; return 1; }
   [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "frame-v2 object mismatch"; rm_bucket kms318-b1; return 1; }
+  if [ "${VALIDATION_SOURCE_CASE_ID}" = KMS-318 ]; then
+    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+      "sudo -n grep -aiFq -- 'encrypted-frame-layout-fixed8k-v1' '${VOLUMES_SINGLE_SINGLE}/kms318-b1/f1/xl.meta'" \
+      || { echo "the object is missing its fixed-frame disk marker"; return 1; }
+  fi
+  aws_run s3api get-object --bucket kms318-b1 --key f1 --range bytes=8188-8207 "${TEST_TMP}/kms318-range"
+  assert_aws_ok || return 1
+  dd if="${TEST_TMP}/kms-f1" bs=1 skip=8188 count=20 2>/dev/null | cmp - "${TEST_TMP}/kms318-range" || return 1
+  echo "verified the 5 MiB object and bytes 8188-8207 across its first frame boundary"
+  aws_run s3api delete-object --bucket kms318-b1 --key f1
+  assert_aws_ok || return 1
   rm_bucket kms318-b1
 }
 
 test_kms401() {
-  local node="${NODES[0]}"
-  if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -q RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY=true /etc/default/rustfs' 2>/dev/null; then
+  local node="${NODES[0]}" object
+  if ! kms_flag_enabled_on_node "${node}" RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY; then
     echo "note: RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY not enabled; per-key authorization matrix skipped"
     return 2
   fi
   kms_create_key "k401" "env=ci" || return 1
-  local kid="${KMS_KEY_ID}"
+  local kid="${KMS_KEY_ID}" allowed policy
+  kms_create_key "k401-allowed" "env=ci" || return 1
+  allowed="${KMS_KEY_ID}"
+  [ "${allowed}" != "${kid}" ] || return 1
   kms_admin_user_add "k401u" "k401secret" || return 1
   new_bucket "kms401-b1" || return 1
+  policy="$(jq -nc --arg key "arn:aws:kms:::key/${allowed}" \
+    '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:["s3:PutObject"],Resource:["arn:aws:s3:::kms401-b1/*"]},{Effect:"Allow",Action:["kms:GenerateDataKey"],Resource:[$key]}]}')"
+  admin_api PUT '/rustfs/admin/v3/add-canned-policy?name=k401-one-key' "" "${policy}" >/dev/null
+  [ "$(admin_api_code)" = 200 ] || { echo "could not create KMS-401 policy"; return 1; }
+  admin_api POST /rustfs/admin/v3/idp/builtin/policy/attach "" '{"policies":["k401-one-key"],"user":"k401u"}' >/dev/null
+  [ "$(admin_api_code)" = 200 ] || { echo "could not attach KMS-401 policy"; return 1; }
   make_test_file ${TEST_TMP}/kms-f1 65536
   aws_run_as "k401u" "k401secret" -- s3api put-object --bucket kms401-b1 --key denied --body ${TEST_TMP}/kms-f1 \
+    --server-side-encryption aws:kms --ssekms-key-id "${allowed}"
+  assert_aws_ok || { echo "the same principal could not write with its granted key"; return 1; }
+  aws_run_as "k401u" "k401secret" -- s3api put-object --bucket kms401-b1 --key denied --body ${TEST_TMP}/kms-f1 \
     --server-side-encryption aws:kms --ssekms-key-id "${kid}"
-  assert_aws_fails || { echo "SSE-KMS put without key permission unexpectedly allowed"; rm_bucket kms401-b1; return 1; }
+  if [ "${AWS_CODE}" -eq 0 ] || [[ "${AWS_OUT}" != *"(AccessDenied)"* ]]; then
+    echo "expected AccessDenied when only the KMS key changed"; return 1
+  fi
   kms_sse_put kms401-b1 allowed ${TEST_TMP}/kms-f1 "${kid}"
   assert_aws_ok || { echo "root SSE-KMS put blocked under enforcement"; rm_bucket kms401-b1; return 1; }
+  echo "the granted key succeeded and the other key returned AccessDenied for the same principal and object"
+  for object in denied allowed; do
+    aws_run s3api delete-object --bucket kms401-b1 --key "${object}"
+    assert_aws_ok || return 1
+  done
+  admin_api POST /rustfs/admin/v3/idp/builtin/policy/detach "" '{"policies":["k401-one-key"],"user":"k401u"}' >/dev/null
+  [ "$(admin_api_code)" = 200 ] || return 1
+  admin_api DELETE '/rustfs/admin/v3/remove-canned-policy?name=k401-one-key' "" >/dev/null
+  [ "$(admin_api_code)" = 200 ] || return 1
+  admin_api DELETE '/rustfs/admin/v3/remove-user?accessKey=k401u' "" >/dev/null
+  [ "$(admin_api_code)" = 200 ] || return 1
   rm_bucket kms401-b1
 }
 
 test_kms402() {
-  local node="${NODES[0]}"
-  if ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" 'grep -q RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY=true /etc/default/rustfs' 2>/dev/null; then
+  local node="${NODES[0]}" object
+  if ! kms_flag_enabled_on_node "${node}" RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY; then
     echo "note: RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY not enabled; anonymous enforcement skipped"
     return 2
   fi
@@ -2133,11 +2250,23 @@ test_kms402() {
   make_test_file ${TEST_TMP}/kms-f1 65536
   kms_sse_put kms402-b1 obj ${TEST_TMP}/kms-f1 "${kid}"
   assert_aws_ok || { rm_bucket kms402-b1; return 1; }
-  aws_run s3api put-object-acl --bucket kms402-b1 --key obj --acl public-read
-  assert_aws_ok || { rm_bucket kms402-b1; return 1; }
+  aws_run s3api put-object --bucket kms402-b1 --key control --body "${TEST_TMP}/kms-f1"
+  assert_aws_ok || return 1
+  aws_run s3api put-bucket-policy --bucket kms402-b1 \
+    --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":["arn:aws:s3:::kms402-b1/control","arn:aws:s3:::kms402-b1/obj"]}]}'
+  assert_aws_ok || return 1
   local code
-  code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' "${ENDPOINT}/kms402-b1/obj")"
-  [ "${code}" = "403" ] || { echo "anonymous SSE-KMS read returned ${code}, expected 403 under enforcement"; rm_bucket kms402-b1; return 1; }
+  code="$(curl --noproxy '*' -sS -o "${TEST_TMP}/kms402-control" -w '%{http_code}' "${ENDPOINT}/kms402-b1/control")"
+  [ "${code}" = 200 ] && cmp -s "${TEST_TMP}/kms402-control" "${TEST_TMP}/kms-f1" || { echo "anonymous control read was unavailable"; return 1; }
+  code="$(curl --noproxy '*' -sS -o "${TEST_TMP}/kms402-response" -w '%{http_code}' "${ENDPOINT}/kms402-b1/obj")"
+  [ "${code}" = 403 ] && grep -Fq '<Code>AccessDenied</Code>' "${TEST_TMP}/kms402-response" || { echo "expected HTTP 403 AccessDenied for SSE-KMS"; return 1; }
+  echo "the anonymous control read matched the original bytes and the KMS object returned 403 AccessDenied"
+  aws_run s3api delete-bucket-policy --bucket kms402-b1
+  assert_aws_ok || return 1
+  for object in control obj; do
+    aws_run s3api delete-object --bucket kms402-b1 --key "${object}"
+    assert_aws_ok || return 1
+  done
   rm_bucket kms402-b1
 }
 
@@ -2351,7 +2480,10 @@ main() {
     [ "${#SELECTED_TOPOLOGIES[@]}" -eq 0 ] || die "--validation-case chooses its own topology"
     [ "${KEEP_ENV}" -eq 0 ] || die "--validation-case requires environment teardown"
     SELECTED_TOPOLOGIES=("${TOPO_SINGLE_SINGLE}")
-    backends_arg=local
+    case "${VALIDATION_SOURCE_CASE_ID:-}" in
+      KMS-204|KMS-211|KMS-307) backends_arg=vault-kv2 ;;
+      *) backends_arg=local ;;
+    esac
     if [ "${DRY_RUN}" -eq 0 ]; then
       [ -n "${VALIDATION_ARTIFACTS_DIR}" ] || die "--validation-case requires --validation-artifacts-dir"
       [ -n "${VALIDATION_CANDIDATE_MANIFEST}" ] || die "--validation-case requires --candidate-manifest"
@@ -2382,6 +2514,12 @@ main() {
   need_cmd jq "JSON processor"
   need_cmd curl "HTTP client"
   need_cmd openssl "OpenSSL (SigV4)"
+  if [ "${DRY_RUN}" -eq 0 ] && [[ -z "${SELECTED_CASES}" || ",${SELECTED_CASES}," == *,KMS-107,* ]] \
+      && ! grep -q '^RUSTFS_KMS_CONFIG_SECRET=' <<<"${KMS_EXTRA_ENV}"; then
+    local config_secret
+    config_secret="$(openssl rand -hex 32)" || die "could not generate the KMS test configuration secret"
+    KMS_EXTRA_ENV="${KMS_EXTRA_ENV:+${KMS_EXTRA_ENV}$'\n'}RUSTFS_KMS_CONFIG_SECRET=${config_secret}"
+  fi
   need_cmd python3 "Python 3 (SSE contract cases, validation result writer)"
   [ -f "${SCRIPT_DIR}/scripts/sse_contract_cases.py" ] || die "missing scripts/sse_contract_cases.py"
   log "nodes: ${NODES[*]}  package: $(resolve_package_url)"
@@ -2402,8 +2540,13 @@ main() {
       fi
       env_setup "${topo}"
       if [ -n "${VALIDATION_CASE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
-        VALIDATION_BINARY_SHA256="$(printf 'sha256sum /usr/bin/rustfs\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
+        VALIDATION_BINARY_SHA256="$(printf 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe\n' | run_remote "${NODES[0]}" | awk '{print $1}')"
         [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
+        if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
+          RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
+            --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+            --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
+        fi
       fi
       PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
       KMS_KEY_ID=""

@@ -113,9 +113,8 @@ jobs:
 
       - name: Cleanup environment (before)
         timeout-minutes: 5
-        continue-on-error: true
         run: |
-          set -uo pipefail
+          set -euo pipefail
           for node in ${RUSTFS_NODES}; do
             ssh -o BatchMode=yes -o ConnectTimeout=10 "${RUSTFS_SSH_USER}@${node}" '
               set -euo pipefail
@@ -126,7 +125,7 @@ jobs:
               fi
               for i in 1 2 3 4; do ${SUDO} rm -rf /data/rustfs${i}/mnmd; done
               ${SUDO} rm -rf /var/log/rustfs /var/lib/rustfs/kms /var/lib/rustfs/kms-backup
-            ' || echo "pre-cleanup failed on ${node} (continuing)"
+            '
           done
 
       - name: Stage verified candidate package
@@ -186,10 +185,10 @@ jobs:
 
           # Report harness completion here; the final verdict checks every
           # case result after diagnostics and cleanup have been retained.
-          CASES_TOTAL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| (PASS|FAIL|UNSUPPORTED|RUNNING) \|' "${CASE_TABLE}" 2>/dev/null || true)"
+          CASES_TOTAL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| (PASS|FAIL|SKIP|UNSUPPORTED|RUNNING) \|' "${CASE_TABLE}" 2>/dev/null || true)"
+          CASES_PASS="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| PASS \|' "${CASE_TABLE}" 2>/dev/null || true)"
           CASES_FAIL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| FAIL \|' "${CASE_TABLE}" 2>/dev/null || true)"
-          CASES_TOTAL=$(( ${CASES_TOTAL:-0} + 0 )); CASES_FAIL=$(( ${CASES_FAIL:-0} + 0 ))
-          CASES_PASS=$(( CASES_TOTAL - CASES_FAIL ))
+          CASES_TOTAL=$(( ${CASES_TOTAL:-0} + 0 )); CASES_PASS=$(( ${CASES_PASS:-0} + 0 )); CASES_FAIL=$(( ${CASES_FAIL:-0} + 0 ))
           HARNESS_OK=0
           if [ '${{ steps.test.outcome }}' = 'success' ]; then
             HARNESS_OK=1
@@ -284,9 +283,8 @@ jobs:
           if [ -n "${PACKAGE_URL}" ]; then PACKAGE_SOURCE="${PACKAGE_URL}"; fi
           python3 scripts/issue_manager.py handle \
             --repo rustfs/backlog \
-            --outcome "${{ steps.test.outcome }}" \
             --suite table --category table --suite-label "S3 Tables" \
-            --outcome '${{ steps.test.outcome }}' \
+            --outcome "${{ steps.test.outcome }}" \
             --report "${FUNCTIONAL_ARTIFACTS_DIR}/cases.md" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}#summary" \
             --run-id "${GITHUB_RUN_ID}" \

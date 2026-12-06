@@ -44,8 +44,18 @@ def canonical_uuid(value):
 
 
 def verify_reference(candidate):
-    require(candidate.get("source_sha") in {REFERENCE["candidateCommit"], "1aa9be87d18cf941e5020f19e8622c26ba4b10ac"}, "unsupported candidate MRF record/proof contract")
-    return REFERENCE
+    try:
+        from .execution_policy import require_reviewed_candidate_or_sweep
+    except ImportError:
+        from execution_policy import require_reviewed_candidate_or_sweep
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"),
+        (REFERENCE["candidateCommit"], "1aa9be87d18cf941e5020f19e8622c26ba4b10ac"),
+        "unsupported candidate MRF record/proof contract",
+    )
+    if pin["reviewedCandidate"]:
+        return REFERENCE
+    return {**REFERENCE, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
 
 
 def read_records(state, roots, owner, checked):

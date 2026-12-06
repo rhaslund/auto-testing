@@ -29,6 +29,7 @@ try:
     from .disk_loss import info_disks, member_state
     from .replacement import format_identity, physical_rebuild, automatic_completion
     from .shards import files, map_target
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, require, save
     from heal_workload import Recorder, seed, verify_seed
@@ -38,6 +39,7 @@ except ImportError:
     from disk_loss import info_disks, member_state
     from replacement import format_identity, physical_rebuild, automatic_completion
     from shards import files, map_target
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.disk-replacement-unformatted"
@@ -138,7 +140,12 @@ def run_branch(args, topology, nodes, branch, foreign):
     probe = Probe(lab)
     result = {"topology": topology, "branch": branch, "verdict": "RUNNING", "cleanup": "PENDING"}
     try:
-        require(candidate["source_sha"] == "072b57b37559fbe626aeda8abf61617fdcbdd926", "unsupported candidate initialization/refusal contract")
+        pin = require_reviewed_candidate_or_sweep(
+            candidate.get("source_sha"), ("072b57b37559fbe626aeda8abf61617fdcbdd926",),
+            "unsupported candidate initialization/refusal contract",
+        )
+        if not pin["reviewedCandidate"]:
+            fleet.record("candidate-pin-mode", pin)
         fleet.deploy(args.binary_sha, bucket, access, secret)
         recorder = Recorder(probe, directory / "fixture")
         expected = seed(recorder, bucket, "DB", 128, [SIZE])

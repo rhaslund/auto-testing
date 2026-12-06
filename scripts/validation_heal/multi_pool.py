@@ -25,6 +25,7 @@ try:
     from .stop import idle_fleet
     from .versions import public_version_id
     from .write_quorum import endpoint_refused, expected_reads
+    from .execution_policy import require_reviewed_candidate_or_sweep
     from ..validation_pool.pool_status import validate_pool_inventory
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
@@ -38,6 +39,7 @@ except ImportError:
     from stop import idle_fleet
     from versions import public_version_id
     from write_quorum import endpoint_refused, expected_reads
+    from execution_policy import require_reviewed_candidate_or_sweep
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'validation_pool'))
     from pool_status import validate_pool_inventory
 
@@ -343,7 +345,10 @@ def run_branch(args, nodes, branch):
     run_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-h5"
     fleet = Fleet(nodes, directory, run_id, args.tool_directory, runtime_profile='multi-pool')
     candidate = json.loads(args.candidate.read_text())
-    require(candidate['source_sha'] == REFERENCE['candidateCommit'], 'H06 selector/placement semantics are not reviewed for this candidate')
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get('source_sha'), (REFERENCE['candidateCommit'],),
+        'H06 selector/placement semantics are not reviewed for this candidate',
+    )
     bucket = 'rv-heal-' + hashlib.sha256(run_id.encode()).hexdigest()[:16]
     buckets = [bucket, bucket + '-dv']
     fleet.snapshot_buckets = buckets
@@ -357,7 +362,11 @@ def run_branch(args, nodes, branch):
         'rcBinarySha256': hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(), 'maxInventoryObjects': 256,
         'maxInventoryBytes': 512 * 1024**2}
     fleet.record('binding', binding)
-    fleet.record('multi-pool-source-contract', REFERENCE)
+    mp_contract = (
+        REFERENCE if pin['reviewedCandidate']
+        else {**REFERENCE, 'candidateCommit': candidate['source_sha'], 'candidatePinMode': pin['candidatePinMode']}
+    )
+    fleet.record('multi-pool-source-contract', mp_contract)
     fleet.record('inspector-build', verify_inspector(args.tool_directory, candidate))
     probe, active, ledger = Probe(binding), [], []
     result = {'topology': 'H5', 'branch': branch, 'verdict': 'RUNNING', 'cleanup': 'PENDING'}

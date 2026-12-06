@@ -7,6 +7,21 @@ on:
         description: Verified candidate and chain attempt from the chain driver
         type: string
         required: true
+      enforce_sse_key_policy:
+        description: 'Enable RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY (runs KMS-401/402)'
+        type: boolean
+        required: false
+        default: true
+      frame_v2:
+        description: 'Enable RUSTFS_ENCRYPTION_FRAME_V2 (runs KMS-318)'
+        type: boolean
+        required: false
+        default: true
+      config_secret:
+        description: 'Set RUSTFS_KMS_CONFIG_SECRET (runs KMS-107 config sealing)'
+        type: string
+        required: false
+        default: 'rustfs-kms-ci-config-secret-v1'
   workflow_dispatch:
     inputs:
       rustfs_version:
@@ -20,15 +35,16 @@ on:
       enforce_sse_key_policy:
         description: 'Enable RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY (runs KMS-401/402)'
         type: boolean
-        default: false
+        default: true
       frame_v2:
         description: 'Enable RUSTFS_ENCRYPTION_FRAME_V2 (runs KMS-318)'
         type: boolean
-        default: false
+        default: true
       config_secret:
         description: 'Set RUSTFS_KMS_CONFIG_SECRET (runs KMS-107 config sealing)'
         required: false
         type: string
+        default: 'rustfs-kms-ci-config-secret-v1'
 
 permissions:
   contents: read
@@ -100,7 +116,7 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           for node in "${NODES[@]}"; do
             ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${SSH_USER}@${node}" '
@@ -136,14 +152,15 @@ jobs:
           RUSTFS_VERSION='${{ inputs.rustfs_version }}'
           ARGS=(--all-topologies --backends "local,vault-kv2" -y --log-file "${LOG_FILE}")
           EXTRA_ENV=""
-          if [ "${{ inputs.enforce_sse_key_policy }}" = "true" ]; then
+          if [ "${{ inputs.enforce_sse_key_policy != false }}" = "true" ]; then
             EXTRA_ENV+="RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY=true"$'\n'
           fi
-          if [ "${{ inputs.frame_v2 }}" = "true" ]; then
+          if [ "${{ inputs.frame_v2 != false }}" = "true" ]; then
             EXTRA_ENV+="RUSTFS_ENCRYPTION_FRAME_V2=true"$'\n'
           fi
-          if [ -n "${{ inputs.config_secret }}" ]; then
-            EXTRA_ENV+="RUSTFS_KMS_CONFIG_SECRET=${{ inputs.config_secret }}"$'\n'
+          CONFIG_SECRET='${{ inputs.config_secret || 'rustfs-kms-ci-config-secret-v1' }}'
+          if [ -n "${CONFIG_SECRET}" ]; then
+            EXTRA_ENV+="RUSTFS_KMS_CONFIG_SECRET=${CONFIG_SECRET}"$'\n'
           fi
           if [ -n "${EXTRA_ENV}" ]; then
             ARGS+=(--extra-env "${EXTRA_ENV}")
@@ -182,10 +199,10 @@ jobs:
 
           # Report harness completion here; the final verdict checks every
           # case result after diagnostics and cleanup have been retained.
-          CASES_TOTAL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| (PASS|FAIL|UNSUPPORTED|RUNNING) \|' "${CASE_TABLE}" 2>/dev/null || true)"
+          CASES_TOTAL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| (PASS|FAIL|SKIP|UNSUPPORTED|RUNNING) \|' "${CASE_TABLE}" 2>/dev/null || true)"
+          CASES_PASS="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| PASS \|' "${CASE_TABLE}" 2>/dev/null || true)"
           CASES_FAIL="$(grep -cE '^\| [A-Z][A-Z0-9]*-[0-9]+ .*\| FAIL \|' "${CASE_TABLE}" 2>/dev/null || true)"
-          CASES_TOTAL=$(( ${CASES_TOTAL:-0} + 0 )); CASES_FAIL=$(( ${CASES_FAIL:-0} + 0 ))
-          CASES_PASS=$(( CASES_TOTAL - CASES_FAIL ))
+          CASES_TOTAL=$(( ${CASES_TOTAL:-0} + 0 )); CASES_PASS=$(( ${CASES_PASS:-0} + 0 )); CASES_FAIL=$(( ${CASES_FAIL:-0} + 0 ))
           HARNESS_OK=0
           if [ '${{ steps.test.outcome }}' = 'success' ]; then
             HARNESS_OK=1
@@ -323,7 +340,7 @@ jobs:
         if: ${{ always() && steps.environment.outcome == 'success' }}
         run: |
           set -euo pipefail
-          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002}"
+          read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
           for node in "${NODES[@]}"; do
             ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${SSH_USER}@${node}" '

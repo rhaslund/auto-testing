@@ -4,11 +4,13 @@ import copy
 import uuid
 
 try:
+    from .execution_policy import require_reviewed_candidate_or_sweep
     from .heal_probe import require
     from .network_load import validate_call
     from .shards import files, map_target, run_task
     from .versions import public_version_id, validate_version_receipts
 except ImportError:
+    from execution_policy import require_reviewed_candidate_or_sweep
     from heal_probe import require
     from network_load import validate_call
     from shards import files, map_target, run_task
@@ -30,12 +32,18 @@ CANDIDATES = frozenset((CANDIDATE, '85c706cac09d53d0649487b8f1865f18beb53225',
 
 
 def source_reference(candidate):
-    require(candidate in CANDIDATES, 'full I03 DL delete recovery is not reviewed for this exact candidate')
-    return {'candidateCommit': candidate, 'sourceFiles': SOURCE_FILES.copy(),
+    pin = require_reviewed_candidate_or_sweep(
+        candidate, tuple(CANDIDATES),
+        'full I03 DL delete recovery is not reviewed for this exact candidate',
+    )
+    result = {'candidateCommit': candidate, 'sourceFiles': SOURCE_FILES.copy(),
         'deleteWriteQuorum': 'configured set / 2 + 1', 'failedDeleteAttemptsProductRollback': True,
         'rollbackFailureIsNotSuccessfulDelete': True, 'healSettlesDeleteBeforeReadingVersion': True,
         'preparedTransactionAloneProvesNeitherCommitNorRollback': True,
         'finalOriginalBusinessPhysicalAndPayloadProofRequired': True}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
+    return result
 
 
 def classify_deletes(before, after, fixture, receipts, plan, nodes, delete_records):

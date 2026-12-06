@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import sys
 import time
 from typing import Any, Callable, Sequence
@@ -185,10 +186,29 @@ def run_rss_ratchet_probe(
                 )
                 require_status(resp, 200, f"UploadPart {pnum}")
 
-            with ThreadPoolExecutor(max_workers=upload_concurrency) as pool:
-                futs = [pool.submit(_upload, p) for p in range(1, upload_concurrency + 1)]
-                for f in futs:
-                    f.result()
+            concurrent_peaks: list[float] = []
+            stop_sampling = threading.Event()
+
+            def _sample_loop() -> None:
+                while not stop_sampling.is_set():
+                    try:
+                        concurrent_peaks.append(rss_sampler())
+                    except Exception:
+                        break
+                    stop_sampling.wait(0.05)
+
+            sampler_thread = threading.Thread(target=_sample_loop, daemon=True)
+            sampler_thread.start()
+            try:
+                with ThreadPoolExecutor(max_workers=upload_concurrency) as pool:
+                    futs = [pool.submit(_upload, p) for p in range(1, upload_concurrency + 1)]
+                    for f in futs:
+                        f.result()
+            finally:
+                stop_sampling.set()
+                sampler_thread.join(timeout=2.0)
+            if concurrent_peaks:
+                peak = max(peak, max(concurrent_peaks))
             peak = max(peak, rss_sampler())
             require_status(
                 client.request("DELETE", f"/{bucket}/r{r_idx}/mpu.bin", query={"uploadId": uid}),
@@ -199,14 +219,20 @@ def run_rss_ratchet_probe(
             # 4. Bulk DeleteObjects
             del_xml = ("<Delete>" + "".join(f"<Object><Key>{k}</Key></Object>" for k in keys) + "</Delete>").encode()
             md5_b64 = base64.b64encode(hashlib.md5(del_xml).digest()).decode("ascii")
-            require_status(
-                client.request(
-                    "POST", f"/{bucket}", query={"delete": ""},
-                    headers={"Content-Type": "application/xml", "Content-MD5": md5_b64}, body=del_xml,
-                ),
-                200,
-                f"DeleteObjects round {r_idx}",
+            del_resp = client.request(
+                "POST", f"/{bucket}", query={"delete": ""},
+                headers={"Content-Type": "application/xml", "Content-MD5": md5_b64}, body=del_xml,
             )
+            require_status(del_resp, 200, f"DeleteObjects round {r_idx}")
+            if del_resp.body.strip():
+                del_root = del_resp.xml()
+                del_errors = [
+                    el for el in del_root.iter()
+                    if (el.tag.rsplit("}", 1)[-1] == "Error")
+                ]
+                if del_errors:
+                    raise CaseFailed(f"DeleteObjects round {r_idx} reported {len(del_errors)} per-object error(s)")
+            peak = max(peak, rss_sampler())
 
             if idle_settle_s > 0:
                 time.sleep(idle_settle_s)

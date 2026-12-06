@@ -256,6 +256,55 @@ class ReplacementEvidenceTests(unittest.TestCase):
             with patch("scripts.node_replacement.subprocess.run", side_effect=invoke):
                 self.assertEqual(cleanup(root), [])
 
+    def test_prepare_node_replacement_resolves_latest_tag(self):
+        import zipfile
+        from scripts import prepare_node_replacement as prep
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive_path = root / "rustfs-linux-x86_64-gnu-v1.2.3.zip"
+            with zipfile.ZipFile(archive_path, "w") as zf:
+                zf.writestr("rustfs", b"#!/bin/sh\necho rustfs 1.2.3\n")
+            archive_bytes = archive_path.read_bytes()
+            digest = hashlib.sha256(archive_bytes).hexdigest()
+            gh_calls = []
+            run_calls = []
+
+            def fake_check_output(argv, **kwargs):
+                gh_calls.append(argv)
+                return json.dumps({
+                    "tagName": "1.2.3",
+                    "assets": [{
+                        "name": "rustfs-linux-x86_64-gnu-v1.2.3.zip",
+                        "digest": f"sha256:{digest}",
+                        "url": "https://example.invalid/rustfs.zip",
+                    }],
+                })
+
+            def fake_run(argv, **kwargs):
+                run_calls.append(argv)
+                if argv[0] == "curl":
+                    dest = Path(argv[argv.index("--output") + 1])
+                    dest.write_bytes(archive_bytes)
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[0] == "docker":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                raise AssertionError(f"unexpected subprocess call: {argv}")
+
+            out_dir = root / "out"
+            with patch("scripts.prepare_node_replacement.subprocess.check_output", side_effect=fake_check_output), \
+                 patch("scripts.prepare_node_replacement.subprocess.run", side_effect=fake_run):
+                prep.prepare("latest", "linux/amd64", out_dir, "rustfs-nr:test")
+            info = json.loads((out_dir / "candidate.json").read_text())
+            self.assertEqual(info["release"], "1.2.3")
+            self.assertEqual(info["archiveSha256"], digest)
+            self.assertNotIn("latest", gh_calls[0])
+            self.assertEqual(gh_calls[0][:3], ["gh", "release", "view"])
+            self.assertEqual(run_calls[0][0], "curl")
+            self.assertEqual(run_calls[1][:2], ["docker", "build"])
+            workflow = (Path(__file__).resolve().parent / ".github/workflows/rustfs-node-replacement-test.yml").read_text()
+            self.assertIn("default: 'latest'", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

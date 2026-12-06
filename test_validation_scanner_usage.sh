@@ -129,3 +129,47 @@ fi
 if validation_scanner_status_ready "${TEST_TMP}/ready-leader.json" "${TEST_TMP}/ready-leader.json" 0; then
   printf 'two scanner leaders passed\n' >&2; exit 1
 fi
+
+cat > "${TEST_TMP}/otlp-projection.json" <<'JSON'
+{
+  "last_update": {"secs_since_epoch": 410, "nanos_since_epoch": 0},
+  "scanner_cycle": 8,
+  "scanner_epoch": 2,
+  "usage_snapshot_complete": false,
+  "usage_snapshot_converged": false,
+  "usage_snapshot_admin_projection": true,
+  "usage_snapshot_pending_bucket_count": 1,
+  "buckets_count": 1,
+  "objects_total_count": 3,
+  "buckets_usage": {"usage-fixture": {"objects_count": 3, "size": 42, "versions_count": 5, "delete_markers_count": 2}}
+}
+JSON
+cat > "${TEST_TMP}/otlp-projection.prom" <<'PROM'
+rustfs_cluster_buckets_total{collection_scope="cluster"} 1
+rustfs_cluster_objects_total{collection_scope="cluster"} 3
+rustfs_cluster_usage_objects_snapshot_converged 0
+rustfs_bucket_usage_objects_total{bucket="usage-fixture",job="RustFS"} 3
+rustfs_bucket_usage_usage_bytes{job="RustFS",bucket="usage-fixture"} 42 410001
+rustfs_cluster_usage_buckets_versions_count{bucket="usage-fixture"} 5
+rustfs_cluster_usage_buckets_delete_markers_count{bucket="usage-fixture"} 2
+PROM
+otlp_runner="${SCRIPT_DIR}/rustfs-scanner-usage-test.sh"
+projected="${TEST_TMP}/otlp-projection.json"
+"${otlp_runner}" --verify-otlp-projection "${projected}" "${TEST_TMP}/otlp-projection.prom" "${projected}"
+
+sed '/^rustfs_cluster_objects_total/d' "${TEST_TMP}/otlp-projection.prom" > "${TEST_TMP}/otlp-missing.prom"
+if "${otlp_runner}" --verify-otlp-projection "${projected}" "${TEST_TMP}/otlp-missing.prom" "${projected}"; then
+  printf 'missing cluster object gauge passed\n' >&2; exit 1
+fi
+
+jq '.scanner_cycle += 1' "${projected}" > "${TEST_TMP}/otlp-changed.json"
+if "${otlp_runner}" --verify-otlp-projection "${projected}" "${TEST_TMP}/otlp-projection.prom" "${TEST_TMP}/otlp-changed.json"; then
+  printf 'changing admin snapshot passed\n' >&2; exit 1
+fi
+
+printf 'rustfs_bucket_usage_quota_bytes{bucket="unknown-fixture"} 0\n' > "${TEST_TMP}/otlp-unknown.prom"
+"${otlp_runner}" --verify-otlp-projection "${projected}" "${TEST_TMP}/otlp-unknown.prom" "${projected}" unknown-fixture
+printf 'rustfs_bucket_usage_usage_bytes{bucket="unknown-fixture"} 0\n' >> "${TEST_TMP}/otlp-unknown.prom"
+if "${otlp_runner}" --verify-otlp-projection "${projected}" "${TEST_TMP}/otlp-unknown.prom" "${projected}" unknown-fixture; then
+  printf 'fabricated zero for unmeasured bucket passed\n' >&2; exit 1
+fi

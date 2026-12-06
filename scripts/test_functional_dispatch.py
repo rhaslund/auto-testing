@@ -12,7 +12,7 @@ from unittest import mock
 import resolve_functional_candidate as resolver
 from datetime import datetime, timezone
 
-from functional_chain_evidence import aggregate, current_chain
+from functional_chain_evidence import aggregate, current_chain, require_passing, validate_records
 from select_validation_cases import select_validation_cases
 from validation_registry import check_wiring, load_registry, select_plan, workflow_entry
 
@@ -218,7 +218,34 @@ class DispatchContractTests(unittest.TestCase):
             select_validation_cases(catalog, case="heal.admin-healthy-noop")
 
     def test_registry_matches_ported_workflows(self):
-        check_wiring(load_registry())
+        registry = load_registry()
+        check_wiring(registry)
+        registered = {entry["workflow"] for entry in registry["workflows"]}
+        self.assertIn(".github/workflows/rustfs-validation-heal-sweep.yml", registered)
+        self.assertIn(".github/workflows/rustfs-node-replacement-test.yml", registered)
+
+    def test_require_passing_and_validate_records_reject_skip_and_unsupported(self):
+        require_passing({"PASS": 5, "FAIL": 0, "SKIP": 0, "UNSUPPORTED": 0, "RUNNING": 0})
+        with self.assertRaisesRegex(ValueError, "SKIP"):
+            require_passing({"PASS": 5, "FAIL": 0, "SKIP": 1, "UNSUPPORTED": 0, "RUNNING": 0})
+        with self.assertRaisesRegex(ValueError, "UNSUPPORTED"):
+            require_passing({"PASS": 5, "FAIL": 0, "SKIP": 0, "UNSUPPORTED": 1, "RUNNING": 0})
+        require_passing({"PASS": 5, "FAIL": 0, "SKIP": 1, "UNSUPPORTED": 0, "RUNNING": 0}, allowed_statuses=("SKIP",))
+        require_passing({"PASS": 5, "FAIL": 0, "SKIP": 0, "UNSUPPORTED": 1, "RUNNING": 0}, allowed_statuses=("UNSUPPORTED",))
+        chain = {"schema": 1}
+        for status_key in ("SKIP", "UNSUPPORTED"):
+            counts = {"PASS": 3, "FAIL": 0, "SKIP": 0, "UNSUPPORTED": 0, "RUNNING": 0}
+            counts[status_key] = 1
+            record = {
+                "schema": 1,
+                "suite": "s3",
+                "chain": chain,
+                "valid": True,
+                "report_sha256": "a" * 64,
+                "counts": counts,
+            }
+            with self.subTest(status_key=status_key), self.assertRaisesRegex(ValueError, status_key):
+                validate_records(chain, [record], expected_suites=("s3",))
 
     def test_registry_ignores_retired_event_names_in_comments(self):
         with tempfile.TemporaryDirectory() as directory:

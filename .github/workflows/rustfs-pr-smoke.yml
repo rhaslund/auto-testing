@@ -11,6 +11,9 @@ on:
       - .github/workflows/rustfs-functional-chain.yml
       - scripts/run_validation_case.sh
       - scripts/validation_scanner_all_in_one/**
+      - scripts/validation_listing/**
+      - scripts/validation_retention/**
+      - scripts/validation_transport/**
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -19,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       smoke_image:
-        description: Optional RustFS Docker image for live single-node 4-disk smoke execution
+        description: Optional RustFS candidate image for live single-node smoke tests
         type: string
         required: false
         default: ''
@@ -44,6 +47,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install validation Python dependencies
+        run: python3 -m pip install -r scripts/validation_ilm/requirements.txt
+
       - name: Verify catalog, migration governance lock, and CI registry
         run: |
           set -euo pipefail
@@ -54,6 +60,9 @@ jobs:
       - name: Verify shell syntax
         run: |
           set -euo pipefail
+          bash -n scripts/validation_listing/slow_get_budget.sh
+          bash -n scripts/validation_retention/retention_admission.sh
+          bash -n scripts/validation_transport/h2_peer_bootstrap.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -93,6 +102,31 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+
+      - name: Verify LIST admission while a slow GET holds its slot
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_listing/slow_get_budget.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify retention admission and cross-bucket PUT
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_retention/retention_admission.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify inter-node HTTP/2 during DNS-backed startup
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_transport/h2_peer_bootstrap.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Upload distributed startup evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: http2-peer-bootstrap
+          path: |
+            ${{ runner.temp }}/h2-peer-bootstrap.*/image
+            ${{ runner.temp }}/h2-peer-bootstrap.*/*.log
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:

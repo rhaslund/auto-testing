@@ -56,6 +56,14 @@ def identity(suite, env):
     suites = {item["id"]: item for item in load_registry()["suites"]}
     require(suite in suites, "unknown environment suite")
     run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
+    manual = env.get("RUSTFS_SCANNER_OPERATOR_RUN_ID")
+    if manual:
+        require(suite == "scanner-all-in-one" and not (run_id or attempt or env.get("GITHUB_ACTIONS")),
+                "operator scanner lease cannot identify an Actions run or another suite")
+        require(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", manual),
+                "operator scanner lease requires a UUIDv4")
+        return {"schema": 1, "operator_run_id": manual, "suite": suite,
+                "environment": suites[suite]["environment"], "resource_lock": suites[suite]["resource_lock"]}
     require(re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt),
             "invalid quarantine run identity")
     return {"schema": 1, "run_id": int(run_id), "attempt": int(attempt), "suite": suite,

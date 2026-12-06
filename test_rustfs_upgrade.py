@@ -241,6 +241,12 @@ seed_golden() {
 }
 upgrade_in_place() {
   [ "$TEST_MODE" != upgrade ] || die 'fixture upgrade failure'
+  printf 'upgrade-in-place %s\n' "$1" >> "$TEST_TRACE"
+  NEW_VERSION_ACTUAL=new
+}
+upgrade_rolling_ha() {
+  [ "$TEST_MODE" != upgrade ] || die 'fixture rolling upgrade failure'
+  printf 'upgrade-rolling-ha %s %s\n' "$1" "$(effective_topo_mode "$1")" >> "$TEST_TRACE"
   NEW_VERSION_ACTUAL=new
 }
 collect_upgrade_diagnostics() {
@@ -258,10 +264,11 @@ fixture_verify() {
   [ "$TEST_MODE" != verify ] || [ "$CURRENT_CASE" != UPG-101 ]
 }
 run_verify_cases() {
-  local i
-  for i in "${!UPGRADE_IDS[@]}"; do
-    CURRENT_CASE="${UPGRADE_IDS[i]}"
-    run_test "${UPGRADE_IDS[i]}" "${UPGRADE_NAMES[i]}" fixture_verify
+  local topo="${1:-${CURRENT_TOPO:-}}" i
+  populate_topo_cases "${topo}"
+  for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
+    CURRENT_CASE="${ACTIVE_UPGRADE_IDS[i]}"
+    run_test "${ACTIVE_UPGRADE_IDS[i]}" "${ACTIVE_UPGRADE_NAMES[i]}" fixture_verify
   done
 }
 main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
@@ -285,17 +292,17 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
         result, data, trace = self.lifecycle("pass")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(data["status"], "PASS")
-        self.assertEqual(data["counts"]["PASS"], 108)
+        self.assertEqual(data["counts"]["PASS"], 120)
         self.assertEqual(len(data["groups"]), 6)
         self.assertLess(trace.index("diagnostics"), trace.index("cleanup"))
         shutil.rmtree(self.directory / "artifacts")
         result, data, trace = self.lifecycle("prepare")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(data["counts"]["PASS"], 54)
-        self.assertEqual(data["counts"]["NOT_RUN"], 54)
+        self.assertEqual(data["counts"]["PASS"], 60)
+        self.assertEqual(data["counts"]["NOT_RUN"], 60)
         self.assertEqual(data["counts"]["FAIL"], 0)
         self.assertEqual([g["result"] for g in data["groups"]], ["PASS"] * 3 + ["PREPARE_FAILED", "NOT_RUN", "NOT_RUN"])
-        self.assertEqual(len(data["cases"]), 108)
+        self.assertEqual(len(data["cases"]), 120)
         parsed = issues.parse_cases(self.directory / "artifacts/cases.md", None)
         self.assertTrue(all(row["statuses"] == {"PASS", "NOT_RUN"} for row in parsed.values()))
         with mock.patch.object(issues, "search_open") as search:
@@ -314,14 +321,14 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(data["groups"][0]["result"], state)
                 self.assertEqual(data["groups"][1]["result"], "NOT_RUN")
-                self.assertEqual(len(data["cases"]), 108)
+                self.assertEqual(len(data["cases"]), 120)
                 self.assertIn("cleanup vm003", trace, "teardown attempts all nodes even after failure")
 
     def test_failed_assertions_keep_all_cases_and_continue_after_cleanup(self):
         result, data, _ = self.lifecycle("verify")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(data["counts"]["FAIL"], 6)
-        self.assertEqual(data["counts"]["PASS"], 102)
+        self.assertEqual(data["counts"]["PASS"], 114)
         self.assertEqual(data["counts"]["NOT_RUN"], 0)
         self.assertTrue(all(g["result"] == "VERIFY_FAILED" for g in data["groups"]))
 
@@ -337,6 +344,14 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
         self.assertEqual(trace, "")
         self.assertEqual((self.directory / "artifacts/results.json").read_text(), old_report)
 
+    def test_selected_cases_match_the_persisted_plan_and_exit_status(self):
+        result, data, _ = self.lifecycle(extra=("--cases", "UPG-101,UPG-109"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(data["plan"])
+        for group in data["plan"]:
+            self.assertEqual(group["cases"], ["UPG-101", "UPG-109"])
+        self.assertEqual(data["counts"]["PASS"], 2 * len(data["plan"]))
+
     def test_preflight_records_the_plan_without_touching_environment(self):
         for mode in ("preflight", "preflight-python"):
             with self.subTest(mode=mode):
@@ -348,14 +363,14 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
                 self.assertEqual(len((artifacts / "plan.tsv").read_text().splitlines()), 6)
                 self.assertEqual((artifacts / "fleet-cleanup.state").read_text().strip(), "NOT_TOUCHED")
                 log = (artifacts / "events.log").read_text()
-                self.assertEqual(log.count("[NOT_RUN]"), 108)
+                self.assertEqual(log.count("[NOT_RUN]"), 120)
                 self.assertIn("PREPARE_FAILED", log)
                 if mode == "preflight-python":
                     self.assertIsNone(data)
                     self.assertFalse(report.generate_report(artifacts / "events.log", artifacts / "cases.md",
                                                            artifacts / "matrix.md", artifacts / "results.json"))
                     data = json.loads((artifacts / "results.json").read_text())
-                self.assertEqual(data["counts"]["NOT_RUN"], 108)
+                self.assertEqual(data["counts"]["NOT_RUN"], 120)
 
     def test_cleanup_receipt_blocks_release_for_nodes_and_vault(self):
         for mode in ("pass", "cleanup", "vault-cleanup"):
@@ -456,7 +471,7 @@ else:
                                                        artifacts / "results.json"))
                 data = json.loads((artifacts / "results.json").read_text())
                 self.assertEqual(data["status"], "FAIL")
-                self.assertGreaterEqual(len(data["cases"]), 108)
+                self.assertGreaterEqual(len(data["cases"]), 120)
         log.write_text(original)
         self.assertTrue(report.generate_report(log, artifacts / "cases.md", artifacts / "matrix.md"))
         # With no sidecar, only a completely bounded embedded plan is usable.
@@ -606,9 +621,180 @@ if verify_warp_bucket fixture; then exit 92; fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIsNone(data)
         self.assertEqual(trace, "")
-        self.assertEqual(result.stdout.count("[DRY-RUN] UPG-"), 108)
+        self.assertEqual(result.stdout.count("[DRY-RUN] UPG-"), 120)
         self.assertNotIn("[PASS]", result.stdout)
         self.assertEqual(log.read_text(), "prior test evidence\n")
+
+    def test_rolling_ha_and_rollback_modes_schedule_upg_501_to_505_on_multi_multi(self):
+        # 1) --mode rolling-ha schedules UPG-501..503 on multi-multi (20 + 20 + 23 = 63 * 2 = 126)
+        shutil.rmtree(self.directory / "artifacts", ignore_errors=True)
+        result, data, trace = self.lifecycle("pass", extra=("--mode", "rolling-ha"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(data["status"], "PASS")
+        self.assertEqual(data["counts"]["PASS"], 126)
+        self.assertIn("upgrade-in-place single-single", trace)
+        self.assertIn("upgrade-in-place single-multi", trace)
+        self.assertIn("upgrade-rolling-ha multi-multi rolling-ha", trace)
+
+        # 2) --mode rolling-ha-with-rollback schedules UPG-501..505 on multi-multi (20 + 20 + 25 = 65 * 2 = 130)
+        shutil.rmtree(self.directory / "artifacts", ignore_errors=True)
+        (self.directory / "trace").unlink(missing_ok=True)
+        result, data, trace = self.lifecycle("pass", extra=("--mode", "rolling-ha-with-rollback"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(data["status"], "PASS")
+        self.assertEqual(data["counts"]["PASS"], 130)
+        self.assertIn("upgrade-rolling-ha multi-multi rolling-ha-with-rollback", trace)
+        mm_plan = next(p for p in data["plan"] if p["topology"] == "multi-multi" and p["backend"] == "local")
+        for cid in ("UPG-501", "UPG-502", "UPG-503", "UPG-504", "UPG-505"):
+            self.assertIn(cid, mm_plan["cases"])
+
+        # 3) --with-rollback flag promotes default mode on multi-multi to rolling-ha-with-rollback
+        shutil.rmtree(self.directory / "artifacts", ignore_errors=True)
+        dry_res, _, _ = self.lifecycle("pass", extra=("--dry-run", "--with-rollback"))
+        self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+        self.assertEqual(dry_res.stdout.count("[DRY-RUN] UPG-"), 130)
+        self.assertEqual(dry_res.stdout.count("[DRY-RUN] UPG-505"), 2)
+
+        # 4) Unknown --mode is rejected cleanly
+        shutil.rmtree(self.directory / "artifacts", ignore_errors=True)
+        bad_res, _, _ = self.lifecycle("pass", extra=("--mode", "invalid-mode"))
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("unknown upgrade mode", bad_res.stderr)
+
+    def test_verify_worm_lock_and_bucket_control_plane_oracles(self):
+        worm_harness = "set -Eeuo pipefail\n" + "\n".join(
+            function(n) for n in ("verify_worm_lock", "assert_aws_ok", "assert_aws_fails")
+        ) + r'''
+TEST_TMP="$TEST_DIRECTORY"
+printf 'worm-payload' > "$TEST_TMP/worm.bin"
+golden_get() { echo "cvid|gvid|lhvid"; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$2" in
+    get-object) cp "$TEST_TMP/worm.bin" "${@: -1}" ;;
+    get-object-retention)
+      if [ "$SCENARIO" = lost-mode ]; then AWS_OUT='{"Retention":{}}'
+      elif [[ "$*" == *"--key compliance"* ]]; then AWS_OUT='{"Retention":{"Mode":"COMPLIANCE"}}'
+      else AWS_OUT='{"Retention":{"Mode":"GOVERNANCE"}}'; fi ;;
+    get-object-legal-hold)
+      if [ "$SCENARIO" = lost-hold ]; then AWS_OUT='{"LegalHold":{"Status":"OFF"}}'
+      else AWS_OUT='{"LegalHold":{"Status":"ON"}}'; fi ;;
+    delete-object)
+      if [ "$SCENARIO" = allow-delete ]; then AWS_CODE=0
+      elif [ "$SCENARIO" = allow-bypass ] && [[ "$*" == *"--bypass-governance-retention"* ]]; then AWS_CODE=0
+      else AWS_CODE=255; AWS_OUT='AccessDenied'; fi ;;
+    head-object) AWS_CODE=0 ;;
+  esac
+}
+verify_worm_lock
+'''
+        self.assertEqual(self.bash(worm_harness, TEST_DIRECTORY=str(self.directory), SCENARIO="ok").returncode, 0)
+        for bad in ("lost-mode", "lost-hold", "allow-delete", "allow-bypass"):
+            with self.subTest(worm_scenario=bad):
+                self.assertNotEqual(self.bash(worm_harness, TEST_DIRECTORY=str(self.directory), SCENARIO=bad).returncode, 0)
+
+        ctrl_harness = "set -Eeuo pipefail\n" + "\n".join(
+            function(n) for n in ("verify_bucket_control_plane", "assert_aws_ok")
+        ) + r'''
+admin_api() {
+  if [ "$SCENARIO" = bad-quota ]; then printf '{"quota":999}'
+  else printf '{"quota":1073741824,"quota_type":"HARD"}'; fi
+}
+admin_api_code() {
+  if [ "$SCENARIO" = quota-500 ]; then printf '500'; else printf '200'; fi
+}
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$2" in
+    get-bucket-policy)
+      if [ "$SCENARIO" = bad-policy ]; then AWS_OUT='{"Policy":"{}"}'
+      else AWS_OUT='{"Policy":"arn:aws:s3:::upg-ctrl/public/*"}'; fi ;;
+    get-bucket-tagging) AWS_OUT='{"TagSet":[{"Key":"env","Value":"prod-upgrade"}]}' ;;
+    get-object-tagging) AWS_OUT='{"TagSet":[{"Key":"stage","Value":"golden-old"}]}' ;;
+    get-bucket-lifecycle-configuration)
+      if [ "$SCENARIO" = bad-ilm ]; then AWS_OUT='{"Rules":[]}'
+      else AWS_OUT='{"Rules":[{"ID":"expire-logs-365d","Status":"Enabled","Expiration":{"Days":365}}]}'; fi ;;
+  esac
+}
+verify_bucket_control_plane
+'''
+        self.assertEqual(self.bash(ctrl_harness, SCENARIO="ok").returncode, 0)
+        for bad in ("bad-policy", "bad-ilm", "bad-quota", "quota-500"):
+            with self.subTest(ctrl_scenario=bad):
+                self.assertNotEqual(self.bash(ctrl_harness, SCENARIO=bad).returncode, 0)
+
+    def test_same_version_upgrade_fails_unless_overridden(self):
+        harness = "set -Eeuo pipefail\n" + function("upgrade_in_place") + r'''
+TEST_TMP="$TEST_DIRECTORY"
+GROUP_DIR="$TEST_DIRECTORY"
+REQUIRE_UPGRADE_AVAILABILITY=0
+KMS_BACKEND=local
+log() { :; }
+warn() { printf 'WARN: %s\n' "$*"; }
+die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
+evidence_line() { :; }
+topology_nodes() { echo "vm000"; }
+resolve_to_url() { echo "https://example.invalid/new.deb"; }
+monitor_upgrade_io() { :; }
+stop_upgrade_observation() { return 0; }
+upgrade_observation_status() { echo SAMPLED; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+assert_aws_ok() { return 0; }
+install_deb_on_nodes() { :; }
+start_and_wait_nodes() { :; }
+wait_cluster_ready() { return 0; }
+node_rustfs_version() { echo "1.0.0-nightly"; }
+TO_SHA256=""
+ENDPOINT="http://rustfs-node1:9000"
+RUSTFS_CONFIG_FILE="/etc/default/rustfs"
+OLD_VERSION_ACTUAL="1.0.0-nightly"
+upgrade_in_place single-single
+'''
+        fail_res = self.bash(harness, TEST_DIRECTORY=str(self.directory))
+        self.assertNotEqual(fail_res.returncode, 0)
+        self.assertIn("did not change", fail_res.stderr)
+
+        ok_res = self.bash(harness, TEST_DIRECTORY=str(self.directory), ALLOW_SAME_VERSION_UPGRADE="1")
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertIn("ALLOW_SAME_VERSION_UPGRADE=1", ok_res.stdout)
+
+    def test_verify_versioned_checks_delete_marker_and_verify_sts_fails_strictly(self):
+        ver_harness = "set -Eeuo pipefail\n" + function("verify_versioned") + r'''
+TEST_TMP="$TEST_DIRECTORY"
+printf 'v1' > "$TEST_TMP/v1.bin"
+printf 'v2' > "$TEST_TMP/v2.bin"
+golden_get() { echo "vid1|vid2|dm1"; }
+assert_aws_ok() { [ "$AWS_CODE" -eq 0 ]; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$2" in
+    get-object)
+      if [[ "$*" == *"--version-id vid1"* ]]; then cp "$TEST_TMP/v1.bin" "${@: -1}"
+      elif [[ "$*" == *"--version-id vid2"* ]]; then cp "$TEST_TMP/v2.bin" "${@: -1}"
+      elif [ "$SCENARIO" = bare-ok ]; then cp "$TEST_TMP/v2.bin" "${@: -1}"
+      else AWS_CODE=254; AWS_OUT='404 NoSuchKey'; fi ;;
+    list-object-versions)
+      if [ "$SCENARIO" = no-marker ]; then AWS_OUT='{"DeleteMarkers":[]}'
+      else AWS_OUT='{"DeleteMarkers":[{"Key":"obj","VersionId":"dm1","IsLatest":true}]}'; fi ;;
+  esac
+}
+verify_versioned
+'''
+        self.assertEqual(self.bash(ver_harness, TEST_DIRECTORY=str(self.directory), SCENARIO="ok").returncode, 0)
+        self.assertNotEqual(self.bash(ver_harness, TEST_DIRECTORY=str(self.directory), SCENARIO="bare-ok").returncode, 0)
+        self.assertNotEqual(self.bash(ver_harness, TEST_DIRECTORY=str(self.directory), SCENARIO="no-marker").returncode, 0)
+
+        sts_harness = "set -Eeuo pipefail\n" + function("verify_identity_sts") + r'''
+assert_aws_ok() { [ "$AWS_CODE" -eq 0 ]; }
+golden_get() { printf '%s' "$CREDS"; }
+aws_run_as() { AWS_CODE="$STS_RC"; AWS_OUT="$STS_OUT"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{"Credentials":{"AccessKeyId":"a","SecretAccessKey":"b","SessionToken":"c"}}'; }
+verify_identity_sts
+'''
+        self.assertNotEqual(self.bash(sts_harness, CREDS="", STS_RC="0", STS_OUT="").returncode, 0)
+        self.assertNotEqual(self.bash(sts_harness, CREDS="ak|sk|tok", STS_RC="255", STS_OUT="AccessDenied").returncode, 0)
+        self.assertNotEqual(self.bash(sts_harness, CREDS="ak|sk|tok", STS_RC="255", STS_OUT="500 InternalError").returncode, 0)
+        self.assertEqual(self.bash(sts_harness, CREDS="ak|sk|tok", STS_RC="0", STS_OUT="").returncode, 0)
 
 
 @unittest.skipUnless(shutil.which("aws") and shutil.which("jq"), "real AWS CLI and jq required")

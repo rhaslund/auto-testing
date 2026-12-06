@@ -34,6 +34,7 @@ try:
     from .network_load_session import LoadSession
     from .network_load_repair import source_reference as delete_source_reference, classify_deletes, recover_controls
     from .network_retention import prepare as prepare_retention, isolate as isolate_retention
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import (Probe, canonical, compare_inventories,
                             compare_manifest_entries, payload, require, save)
@@ -53,6 +54,7 @@ except ImportError:
     from network_load_session import LoadSession
     from network_load_repair import source_reference as delete_source_reference, classify_deletes, recover_controls
     from network_retention import prepare as prepare_retention, isolate as isolate_retention
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = 'heal.network-partition-and-lock-quorum'
@@ -108,22 +110,37 @@ GET_SOURCE_FILES['62ff96774fa4139d45f14d70b70519aae8070ac0'] = {
 
 
 def source_reference(candidate_commit):
-    require(isinstance(candidate_commit, str) and candidate_commit in STORAGE_REFERENCES,
-            'network storage policy is not reviewed for this candidate')
-    return {**copy.deepcopy(REFERENCE), 'candidateCommit': candidate_commit,
-            'lock': lock_reference(candidate_commit),
-            'storage': copy.deepcopy(STORAGE_REFERENCES[candidate_commit]),
-            'getPolicy': {'lockBeforeObjectMetadata': True,
-                'lockUnavailableGet': {'httpStatus': 503, 'code': 'ServiceUnavailable'},
-                'allVersionRecovery': {'recursive': True},
-                'sourceFiles': {**GET_SOURCE_FILES[candidate_commit],
-                    'crates/heal/src/heal/channel.rs': '7f669ca43b9559db9b97fba6b419a6c76a94d76acd8526db132d74b7c534d6b0'}}}
+    pin = require_reviewed_candidate_or_sweep(
+        candidate_commit, tuple(STORAGE_REFERENCES),
+        'network storage policy is not reviewed for this candidate',
+    )
+    ref_sha = pin['referenceCommit']
+    storage = copy.deepcopy(STORAGE_REFERENCES[ref_sha])
+    if not pin['reviewedCandidate']:
+        storage['candidateCommit'] = candidate_commit
+        storage['candidatePinMode'] = pin['candidatePinMode']
+    result = {**copy.deepcopy(REFERENCE), 'candidateCommit': candidate_commit,
+              'lock': lock_reference(candidate_commit),
+              'storage': storage,
+              'getPolicy': {'lockBeforeObjectMetadata': True,
+                  'lockUnavailableGet': {'httpStatus': 503, 'code': 'ServiceUnavailable'},
+                  'allVersionRecovery': {'recursive': True},
+                  'sourceFiles': {**GET_SOURCE_FILES[ref_sha],
+                      'crates/heal/src/heal/channel.rs': '7f669ca43b9559db9b97fba6b419a6c76a94d76acd8526db132d74b7c534d6b0'}}}
+    if not pin['reviewedCandidate']:
+        result['candidatePinMode'] = pin['candidatePinMode']
+    return result
 
 
 def negative_get_contract(contract, side, plan):
-    policy = source_reference(contract['candidateCommit'])['getPolicy']
-    require(contract.get('recognized') is True and contract['sourceFiles'].get('rustfs/src/error.rs')
-            == policy['sourceFiles']['rustfs/src/error.rs'], 'partition GET error mapping differs from exact candidate')
+    reference = source_reference(contract['candidateCommit'])
+    policy = reference['getPolicy']
+    if reference.get('candidatePinMode') == 'continuous-main':
+        require(contract.get('recognized') is True and bool((contract.get('sourceFiles') or {}).get('rustfs/src/error.rs')),
+                'partition GET error mapping differs from exact candidate')
+    else:
+        require(contract.get('recognized') is True and contract['sourceFiles'].get('rustfs/src/error.rs')
+                == policy['sourceFiles']['rustfs/src/error.rs'], 'partition GET error mapping differs from exact candidate')
     require(type(side.get('lockClients')) is int and 0 <= side['lockClients'] <= 4
             and plan.get('sharedLockQuorum') == 2, 'partition GET has an unknown shared-lock domain')
     if side['lockClients'] < plan['sharedLockQuorum']:

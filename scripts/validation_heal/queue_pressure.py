@@ -29,6 +29,7 @@ try:
     from .versions import public_version_id
     from .mrf_replay import (acknowledge, identity, pending_bindings, read_checkpoints, retirement,
                              source_tasks, verified_receipt)
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, require
     from heal_workload import Recorder, seed, verify_seed
@@ -45,6 +46,7 @@ except ImportError:
     from versions import public_version_id
     from mrf_replay import (acknowledge, identity, pending_bindings, read_checkpoints, retirement,
                             source_tasks, verified_receipt)
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.queue-pressure-and-admission"
@@ -248,7 +250,10 @@ def run_topology(args, topology, nodes, **unused):
     run_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-{topology.lower()}"
     fleet = Fleet(nodes, directory, run_id, args.tool_directory, runtime_profile="queue-pressure", resource_profile="cursor")
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] == REFERENCE["candidateCommit"], "unsupported candidate queue contract")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), (REFERENCE["candidateCommit"],),
+        "unsupported candidate queue contract",
+    )
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
     fleet.record("MRF-contract", verify_reference(candidate))
     prefix = "rv-heal-" + hashlib.sha256(run_id.encode()).hexdigest()[:16]
@@ -263,7 +268,11 @@ def run_topology(args, topology, nodes, **unused):
         "rcBinarySha256": hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(),
         "maxInventoryObjects": sum(COUNTS) + 16, "maxInventoryBytes": (sum(COUNTS) + 16) * SIZE}
     fleet.record("binding", binding)
-    fleet.record("frozen-pressure-budget", {"source": REFERENCE, "runtime": runtime_config("queue-pressure"),
+    pressure_source = (
+        REFERENCE if pin["reviewedCandidate"]
+        else {**REFERENCE, "candidateCommit": candidate["source_sha"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("frozen-pressure-budget", {"source": pressure_source, "runtime": runtime_config("queue-pressure"),
         "bucketObjectCounts": list(COUNTS), "objectBytes": SIZE, "pressureSeconds": PRESSURE_SECONDS,
         "drainSeconds": DRAIN_SECONDS, "maxAdminRequests": MAX_ADMIN_REQUESTS, "resourceBounds": RESOURCE_BOUNDS,
         "durableDegradedWrites": 3, "maxConcurrentClients": 1, "fourSourceBranches": list(BRANCHES)})

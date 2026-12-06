@@ -18,6 +18,7 @@ try:
     from .shards import files, validate_repaired_physical
     from .versions import public_version_id
     from .status import validate_background
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, canonical, require
     from healthy import BASE_OPTIONS, physical_content
@@ -25,6 +26,7 @@ except ImportError:
     from shards import files, validate_repaired_physical
     from versions import public_version_id
     from status import validate_background
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.admin-stop-and-stale-token"
@@ -212,9 +214,16 @@ def idle_fleet(fleet, binding):
 
 
 def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, original, after_cancelled=None, force_new=False):
-    require(binding["candidateCommit"] == POLICY["referenceCandidate"], "cancel policy is unreviewed for this candidate")
+    pin = require_reviewed_candidate_or_sweep(
+        binding.get("candidateCommit"), (POLICY["referenceCandidate"],),
+        "cancel policy is unreviewed for this candidate",
+    )
     path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/"
-    fleet.record("frozen-cancel-policy", POLICY)
+    policy_record = (
+        POLICY if pin["reviewedCandidate"]
+        else {**POLICY, "candidateCommit": binding["candidateCommit"], "candidatePinMode": pin["candidatePinMode"]}
+    )
+    fleet.record("frozen-cancel-policy", policy_record)
     old = start(probe, fleet, path, active)
     first = wait_partial(probe, fleet, path, old, targets, repair_required=True)
     stop_ack = fleet.record("stop-active", probe.admin(path, [("clientToken", old), ("forceStop", "true")], b""))

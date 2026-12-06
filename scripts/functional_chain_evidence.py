@@ -139,8 +139,11 @@ def read_report(suite, report):
     return counts, hashlib.sha256(data).hexdigest()
 
 
-def require_passing(counts):
-    require(counts["PASS"] > 0 and not counts["FAIL"] and not counts["RUNNING"], "no passing executions or incomplete/failed cases")
+def require_passing(counts, *, allowed_statuses=()):
+    allowed = set(allowed_statuses)
+    require(counts.get("PASS", 0) > 0 and not counts.get("FAIL", 0) and not counts.get("RUNNING", 0), "no passing executions or incomplete/failed cases")
+    require("SKIP" in allowed or counts.get("SKIP", 0) == 0, "suite contains unallowlisted SKIP cases")
+    require("UNSUPPORTED" in allowed or counts.get("UNSUPPORTED", 0) == 0, "suite contains unallowlisted UNSUPPORTED cases")
 
 
 def verify_report(suite, report):
@@ -255,7 +258,8 @@ def validate_records(chain, records, expected_suites=SUITES):
         require(result.get("valid") is True and sha(result.get("report_sha256"), 64), "suite evidence is invalid")
         counts = result.get("counts", {})
         require(set(counts) == {"PASS", "FAIL", "SKIP", "UNSUPPORTED", "RUNNING"}, "missing suite counts")
-        require(all(type(value) is int and value >= 0 for value in counts.values()) and counts["PASS"] > 0 and counts["FAIL"] == counts["RUNNING"] == 0, "suite has no complete passing evidence")
+        require(all(type(value) is int and value >= 0 for value in counts.values()), "suite has invalid case counts")
+        require_passing(counts)
 
 
 def main():

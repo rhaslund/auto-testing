@@ -2,10 +2,13 @@
 
 import unittest
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 from scripts.validation_pool.case_plan import POOL_CASE_IDS, pool_harness_scored_cases
 from scripts.validation_pool.pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes
@@ -16,6 +19,54 @@ from pool_status import rebalance_complete
 
 
 class PoolContractTest(unittest.TestCase):
+    def test_expansion_hook_seeds_checks_and_removes_its_own_probe(self) -> None:
+        script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
+        hook = script[script.index("check_marker() {"):script.index("\nhook_json() {")]
+        harness = r'''
+set -eu
+check_marker() { :; }
+cleanup_runtime() { :; }
+die() { echo "$*" >&2; exit 1; }
+seed_pool_probe_objects() {
+    printf '%s\n' "$PROBE_MANIFEST_FILE" > "$TRACE/manifest"
+    printf '%s\n' "$PROBE_BUCKET" > "$TRACE/bucket"
+    printf 'probe-01.bin\t7\tdigest\n' > "$PROBE_MANIFEST_FILE"
+}
+step5_expand_pool2() {
+    [ -s "$PROBE_MANIFEST_FILE" ] || exit 37
+    [ "$MODE" != corrupt ] || exit 38
+    touch "$TRACE/verified"
+}
+admin_api() {
+    [ "$1" = DELETE ] && [ -f "$TRACE/verified" ] || exit 39
+    printf '%s\n' "$2" >> "$TRACE/deleted"
+}
+admin_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204; fi; }
+'''
+        for mode in ("healthy", "corrupt", "cleanup-error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                result = subprocess.run(
+                    ["bash", "-c", hook + harness + "\npool_hook topology --layout expanded"],
+                    env={**os.environ, "TRACE": temp, "TMPDIR": temp, "MODE": mode,
+                         "POOL_VALIDATION_RUN_ID": "pool.status-unit", "PROBE_BUCKET": "preexisting",
+                         "PROBE_MANIFEST_FILE": str(root / "preexisting.tsv")},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, mode == "healthy", result.stderr)
+                self.assertTrue((root / "manifest").exists(), "the hook must seed before expanding")
+                manifest = Path((root / "manifest").read_text().strip())
+                self.assertNotEqual(manifest, root / "preexisting.tsv")
+                self.assertFalse(manifest.exists())
+                bucket = (root / "bucket").read_text().strip()
+                self.assertNotEqual(bucket, "preexisting")
+                if mode == "healthy":
+                    self.assertEqual((root / "deleted").read_text().splitlines(), [f"/{bucket}/probe-01.bin", f"/{bucket}"])
+                elif mode == "corrupt":
+                    self.assertFalse((root / "deleted").exists())
+                else:
+                    self.assertEqual((root / "deleted").read_text().splitlines(), [f"/{bucket}/probe-01.bin"])
+
     def test_environment_hooks_handle_missing_service_and_file_logs(self) -> None:
         script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
         self.assertIn("is not installed; stop skipped", script)
@@ -127,13 +178,21 @@ class HotReloadPoolCaseTests(unittest.TestCase):
             secret_key="root-secret",
             region="us-east-1",
             fixture_bytes=1024,
+            topology_hook="topology-hook",
+            timeout=1,
+            poll_interval=0,
         )
         harness.secrets = {"root-key", "root-secret"}
         harness.client = Mock()
         harness.save_json = Mock()
-        harness.create_bucket = Mock()
+        harness.created_buckets = set()
+        harness.events = Mock()
+        harness.hook = Mock()
+        harness.pool_snapshot = Mock()
         harness.bucket_name = Mock(return_value="hot-reload-bucket")
-        harness.seed_fixture = Mock(return_value=[("obj-1", "sha-1")])
+        harness.put_inventory = create_autospec(
+            harness.put_inventory, side_effect=lambda *args, **kwargs: [kwargs.get("prefix", "baseline")]
+        )
         harness.seed_and_expand = Mock(return_value=("hot-reload-bucket", [("obj-1", "sha-1")]))
         harness.assert_inventory = Mock()
         harness.start_decommission = Mock()
@@ -146,11 +205,21 @@ class HotReloadPoolCaseTests(unittest.TestCase):
         harness.admin_post_json = Mock(side_effect=[
             (200, {"active": True, "configLocked": True}),
             (200, {"valid": True, "canExitMaintenance": True}),
+            (200, {"ready": False, "readyForHotReload": False}),
             (200, {"ready": True, "readyForHotReload": True}),
             (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}),
         ])
         harness.case_hot_reload_expand("pool.hot-reload-expand")
         self.assertEqual(harness.assert_inventory.call_count, 2)
+        harness.client.create_bucket.assert_called_once_with(Bucket="hot-reload-bucket")
+        self.assertEqual(harness.created_buckets, {"hot-reload-bucket"})
+        self.assertEqual(harness.assert_inventory.call_args.args[3], ["baseline", "maintenance"])
+        harness.hook.assert_called_once_with(
+            "pool.hot-reload-expand", "prepare-expanded-pool", "topology-hook",
+            ("--layout", "prepare-expand"),
+        )
+        harness.pool_snapshot.assert_called_once_with("pool.hot-reload-expand", "after-hot-reload", 2)
+
 
         # PID change must fail the zero-downtime contract.
         harness.admin_post_json = Mock(side_effect=[
@@ -162,16 +231,19 @@ class HotReloadPoolCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "changed process PID"):
             harness.case_hot_reload_expand("pool.hot-reload-expand")
 
-    def test_hot_reload_decommission_and_negative_guards_contracts(self) -> None:
+    def test_hot_reload_decommission_uses_the_surviving_peer(self) -> None:
         harness = self.make_harness()
-        harness.admin_json = Mock(return_value={
-            "processPid": 4242,
-            "topologyGeneration": 2,
-            "activeVolumes": [
-                "https://node{1...4}:9000/data/rustfs{1...4}",
-                "https://node{5...8}:9000/data/rustfs{1...8}",
-            ],
-        })
+        endpoints = ["http://node1", "http://node2", "http://node3", "http://node4"]
+        harness.args.node_endpoint = endpoints
+        harness.initial_endpoint = endpoints[0]
+        harness.node_clients = {ep: Mock() for ep in endpoints}
+        harness.s3_client = Mock(side_effect=harness.node_clients.__getitem__)
+        harness.rc_configured = False
+        pools = ["https://node{1...2}:9000/data{1...4}", "https://node{3...4}:9000/data{1...4}"]
+        harness.admin_json = Mock(side_effect=[
+            {"processPid": 4242, "topologyGeneration": 2, "activeVolumes": pools},
+            {"processPid": 4242, "active": False, "topologyGeneration": 3, "activeVolumes": pools[1:]},
+        ])
         harness.admin_post_json = Mock(side_effect=[
             (200, {"active": True, "configLocked": True}),
             (200, {"valid": True, "canExitMaintenance": True}),
@@ -179,26 +251,184 @@ class HotReloadPoolCaseTests(unittest.TestCase):
             (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 3, "previousPoolCount": 2, "newPoolCount": 1}),
         ])
         harness.case_hot_reload_decommission("pool.hot-reload-decommission")
-        self.assertEqual(harness.assert_inventory.call_count, 1)
+        self.assertEqual(harness.args.endpoint, endpoints[2])
+        self.assertIs(harness.assert_inventory.call_args.args[1], harness.node_clients[endpoints[2]])
+        self.assertTrue(all(c.kwargs.get("endpoint") == endpoints[2] for c in harness.admin_json.call_args_list))
+        self.assertTrue(all(c.kwargs.get("endpoint") == endpoints[2] for c in harness.admin_post_json.call_args_list))
+        self.assertEqual(harness.admin_json.call_count, 2)
+        self.assertEqual(harness.pool_snapshot.call_args.args[-1], 1)
 
-        harness2 = self.make_harness()
-        harness2.admin_json = Mock(return_value={
-            "processPid": 4242,
-            "topologyGeneration": 2,
-            "activeVolumes": [
-                "https://node{1...4}:9000/data/rustfs{1...4}",
-                "https://node{5...8}:9000/data/rustfs{1...8}",
-            ],
-        })
-        harness2.admin_post_json = Mock(side_effect=[
-            (200, {"active": True, "configLocked": True}),
-            (200, {"valid": False, "canExitMaintenance": False}),
-            (200, {"valid": False, "canExitMaintenance": False}),
-            (409, {"error": "maintenance active"}),
-            (200, {"reloaded": False, "aborted": True, "newGeneration": 2}),
-        ])
-        harness2.case_hot_reload_negative_guards("pool.hot-reload-negative-guards")
-        self.assertEqual(harness2.assert_inventory.call_count, 1)
+    def test_negative_guards_exercise_the_rejections_before_and_after_apply(self) -> None:
+        case_id = "pool.hot-reload-negative-guards"
+        pools = ["https://node{1...2}:9000/d{1...4}", "https://node{3...4}:9000/d{1...4}"]
+        status = {"processPid": 4242, "topologyGeneration": 2, "activeVolumes": pools}
+        candidates = {
+            "bad-syntax": ({"mode": "expand", "volumesSpec": '"unterminated-quote'}, "unclosed quote"),
+            "duplicate-endpoint": ({"mode": "expand", "volumes": [*pools, pools[-1]]}, "duplicate endpoint"),
+            "undrained-remove": ({"mode": "decommission", "volumes": pools[:-1]}, "pool has not been decommissioned"),
+        }
+
+        def execute(wrong_reason: bool) -> None:
+            harness = self.make_harness()
+            harness.admin_json = Mock(side_effect=[
+                {**status, "active": False, "configLocked": False},
+                {**status, "active": True, "configLocked": True},
+                {**status, "active": False, "configLocked": False},
+            ])
+            checked = set()
+
+            def reply(case, name, path, payload, *, expected_status=200):
+                if path in ("pools/config/check", "pools/preflight"):
+                    prefix = "config-check-" if path.endswith("check") else "preflight-"
+                    key = name.removeprefix(prefix)
+                    candidate, reason = candidates[key]
+                    self.assertEqual(payload, candidate)
+                    checked.add((key, path))
+                    if wrong_reason and key == "undrained-remove":
+                        reason = "no local storage endpoints"
+                    if path.endswith("check"):
+                        return 200, {"valid": False, "canExitMaintenance": False, "errors": [reason]}
+                    return 200, {"ready": False, "readyForHotReload": False, "errors": [reason]}
+                if path == "pools/maintenance/enter":
+                    return 200, {"active": True, "configLocked": True}
+                if path == "rebalance/start":
+                    return 409, {"raw": "<Error><Code>OperationAborted</Code><Message>maintenance active</Message></Error>"}
+                self.assertEqual(path, "pools/maintenance/exit")
+                if payload.get("apply"):
+                    self.assertEqual(payload, {**candidates["duplicate-endpoint"][0], "apply": True})
+                    self.assertEqual(expected_status, 412)
+                    checked.add(("apply", path))
+                    return 412, {"raw": "<Error><Code>PreconditionFailed</Code></Error>"}
+                self.assertEqual(payload, {"apply": False})
+                return 200, {"aborted": True, "reloaded": False, "newGeneration": 2}
+
+            harness.admin_post_json = Mock(side_effect=reply)
+            harness.case_hot_reload_negative_guards(case_id)
+            self.assertEqual(checked, {(k, p) for k in candidates for p in ("pools/config/check", "pools/preflight")} | {("apply", "pools/maintenance/exit")})
+            self.assertEqual(harness.admin_json.call_count, 3)
+            harness.assert_inventory.assert_called_once()
+
+        execute(False)
+        with self.assertRaisesRegex(AssertionError, "undrained-remove"):
+            execute(True)
+
+
+class MultiPoolBulkDeleteContentionTests(unittest.TestCase):
+    def make_fake_cluster(self, *, fail_coalesce: bool = False, keep_v1: bool = False):
+        import io
+        import threading
+
+        class FakeMultiPoolS3:
+            def __init__(self) -> None:
+                self.lock = threading.RLock()
+                self.versioned = False
+                self.counter = 0
+                self.versions: dict[str, list[tuple[str, bytes, bool]]] = {}
+
+            def put_bucket_versioning(self, *, Bucket: str, VersioningConfiguration: dict) -> dict:
+                with self.lock:
+                    self.versioned = VersioningConfiguration["Status"] == "Enabled"
+                return {}
+
+            def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> dict:
+                with self.lock:
+                    self.counter += 1
+                    vid = f"v{self.counter}" if self.versioned else "null"
+                    rows = self.versions.setdefault(Key, [])
+                    if vid == "null":
+                        rows[:] = [row for row in rows if row[0] != "null"]
+                    rows.append((vid, Body, False))
+                    return {"VersionId": vid} if self.versioned else {}
+
+            def get_object(self, *, Bucket: str, Key: str, VersionId: str | None = None) -> dict:
+                with self.lock:
+                    rows = self.versions.get(Key, [])
+                    if VersionId is not None:
+                        rows = [row for row in rows if row[0] == VersionId]
+                    if not rows or rows[-1][2]:
+                        raise AssertionError(f"missing object {Key}@{VersionId}")
+                    return {"Body": io.BytesIO(rows[-1][1])}
+
+            def list_objects_v2(self, *, Bucket: str, Prefix: str = "") -> dict:
+                with self.lock:
+                    contents = [
+                        {"Key": key}
+                        for key, rows in sorted(self.versions.items())
+                        if key.startswith(Prefix) and rows and not rows[-1][2]
+                    ]
+                    return {"Contents": contents, "IsTruncated": False}
+
+            def list_object_versions(self, *, Bucket: str, Prefix: str = "") -> dict:
+                with self.lock:
+                    versions, markers = [], []
+                    for key, rows in sorted(self.versions.items()):
+                        if key.startswith(Prefix):
+                            for vid, _, is_marker in rows:
+                                (markers if is_marker else versions).append({"Key": key, "VersionId": vid})
+                    return {"Versions": versions, "DeleteMarkers": markers, "IsTruncated": False}
+
+            def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:
+                with self.lock:
+                    deleted = []
+                    marker_by_key: dict[str, str] = {}
+                    for obj in Delete["Objects"]:
+                        key = obj["Key"]
+                        ack = dict(obj)
+                        if "VersionId" in obj:
+                            if not keep_v1:
+                                self.versions[key] = [r for r in self.versions.get(key, []) if r[0] != obj["VersionId"]]
+                        elif not self.versioned:
+                            self.versions[key] = []
+                        else:
+                            if key in marker_by_key and not fail_coalesce:
+                                mid = marker_by_key[key]
+                            else:
+                                self.counter += 1
+                                mid = f"m{self.counter}"
+                                self.versions.setdefault(key, []).append((mid, b"", True))
+                                marker_by_key.setdefault(key, mid)
+                            ack.update(DeleteMarker=True, DeleteMarkerVersionId=mid)
+                        deleted.append(ack)
+                    return {"Deleted": deleted, "Errors": []}
+
+        return FakeMultiPoolS3()
+
+    def make_harness(self, fake) -> PoolHarness:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.args = SimpleNamespace(fixture_objects=16)
+        harness.client = fake
+        harness.node_clients = {"http://node1": fake, "http://node2": fake}
+        harness.seed_and_expand = Mock(return_value=("pool-bulk-bucket", []))
+        harness.pool_snapshot = Mock()
+        harness.save_json = Mock(return_value="multi-pool-bulk-delete-contention.json")
+        return harness
+
+    def test_multi_pool_bulk_delete_contention_exercises_all_three_paths(self) -> None:
+        from pool_behavior import select_pool_cases
+        self.assertEqual(
+            ("pool.multi-pool-bulk-delete-contention",),
+            select_pool_cases(["pool.multi-pool-bulk-delete-contention"]),
+        )
+        harness = self.make_harness(self.make_fake_cluster())
+        harness.case_multi_pool_bulk_delete_contention("pool.multi-pool-bulk-delete-contention")
+        harness.pool_snapshot.assert_called_once_with(
+            "pool.multi-pool-bulk-delete-contention", "multi-pool-bulk-delete-ready", 2
+        )
+        evidence = harness.save_json.call_args.args[2]
+        self.assertEqual(evidence["batchCount"], 16)
+        self.assertEqual(evidence["explicitVersionsDeleted"], 16)
+        self.assertEqual(evidence["duplicateSlots"], 16)
+        self.assertTrue(evidence["coalescedMarkerVersionId"].startswith("m"))
+
+    def test_multi_pool_bulk_delete_rejects_uncoalesced_markers_and_surviving_v1(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "coalesce"):
+            self.make_harness(self.make_fake_cluster(fail_coalesce=True)).case_multi_pool_bulk_delete_contention(
+                "pool.multi-pool-bulk-delete-contention"
+            )
+        with self.assertRaisesRegex(AssertionError, "left v1 entries"):
+            self.make_harness(self.make_fake_cluster(keep_v1=True)).case_multi_pool_bulk_delete_contention(
+                "pool.multi-pool-bulk-delete-contention"
+            )
 
 
 if __name__ == "__main__":

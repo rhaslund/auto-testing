@@ -12,8 +12,10 @@ import sys
 
 try:
     from .validation_catalog import catalog_modules, validate_snapshot
+    from .validation_topology import profile_for, verify_observation
 except ImportError:
     from validation_catalog import catalog_modules, validate_snapshot
+    from validation_topology import profile_for, verify_observation
 
 
 TERMINAL = {"PASS", "FAIL", "INFRA_ERROR", "BLOCKED", "UNSUPPORTED"}
@@ -97,6 +99,11 @@ def check_result(
         if result.get("cleanup_status") != "PASS":
             errors.append(f"{case_id}: PASS requires clean environment")
         provenance = result.get("provenance")
+        if profile_for(case_id) and isinstance(provenance, dict):
+            try:
+                verify_observation(artifacts_root, case_id, profile, provenance.get("binary_sha256"))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{case_id}: {exc}")
         if not isinstance(provenance, dict) or not (
             isinstance(provenance.get("candidate_sha256"), str)
             and SHA256.fullmatch(provenance["candidate_sha256"])

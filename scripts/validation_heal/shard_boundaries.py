@@ -2,9 +2,11 @@
 
 try:
     from .boundaries import boundary_sizes, seed_boundaries, verify_boundary_ranges, verify_size_contract
+    from .execution_policy import require_reviewed_candidate_or_sweep
     from .heal_probe import require
 except ImportError:
     from boundaries import boundary_sizes, seed_boundaries, verify_boundary_ranges, verify_size_contract
+    from execution_policy import require_reviewed_candidate_or_sweep
     from heal_probe import require
 
 
@@ -18,9 +20,16 @@ MPU_SOURCES = {
 
 def parameters(manifest, candidate, calibration, processes, recorder, original):
     contract = verify_size_contract(manifest, candidate)
-    require(candidate["source_sha"] in MPU_SOURCES and
-            contract["sourceFiles"]["crates/ecstore/src/set_disk/mod.rs"] == MPU_SOURCES[candidate["source_sha"]],
-            "shard DB multipart size controls require an exact reviewed candidate source")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), tuple(MPU_SOURCES),
+        "shard DB multipart size controls require an exact reviewed candidate source",
+    )
+    if pin["reviewedCandidate"]:
+        require(contract["sourceFiles"]["crates/ecstore/src/set_disk/mod.rs"] == MPU_SOURCES[candidate["source_sha"]],
+                "shard DB multipart size controls require an exact reviewed candidate source")
+        boundary_sha = MPU_SOURCES[candidate["source_sha"]]
+    else:
+        boundary_sha = contract["sourceFiles"]["crates/ecstore/src/set_disk/mod.rs"]
     require({row["key"] for row in original if row["key"].startswith("objects/")} ==
             {f"objects/{index:04d}.bin" for index in range(128)},
             "size controls must retain every original default DB object")
@@ -30,11 +39,14 @@ def parameters(manifest, candidate, calibration, processes, recorder, original):
     require(max(sizes) <= 64 * 1024**2 and recorder.bytes_written + sum(sizes) <= recorder.probe.binding["maxInventoryBytes"]
             and len(original) + len(sizes) <= recorder.probe.binding["maxInventoryObjects"],
             "supplemental DB controls exceed the original complete fixture budget")
-    return {**plan, "originalDefaultDBCount": 128, "supplementalObjectCount": len(sizes),
-            "supplementalPayloadBytes": sum(sizes), "multipartMinimumPartBytes": MPU_MINIMUM,
-            "multipartBoundarySourceSha256": MPU_SOURCES[candidate["source_sha"]],
-            "multipartBoundaryIsObjectSizeControl": True, "completedMultipartProtocolClaimed": False,
-            "faultBranchMatrixChanged": False}
+    result = {**plan, "originalDefaultDBCount": 128, "supplementalObjectCount": len(sizes),
+              "supplementalPayloadBytes": sum(sizes), "multipartMinimumPartBytes": MPU_MINIMUM,
+              "multipartBoundarySourceSha256": boundary_sha,
+              "multipartBoundaryIsObjectSizeControl": True, "completedMultipartProtocolClaimed": False,
+              "faultBranchMatrixChanged": False}
+    if not pin["reviewedCandidate"]:
+        result["candidatePinMode"] = pin["candidatePinMode"]
+    return result
 
 
 def seed_controls(recorder, bucket, plan):

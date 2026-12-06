@@ -28,6 +28,7 @@ try:
     from .drive_gate import validate_unwritable
     from .quorum_boundary import LOCK_REFERENCE, lock_reference
     from .stop import idle_fleet
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
@@ -41,6 +42,7 @@ except ImportError:
     from drive_gate import validate_unwritable
     from quorum_boundary import LOCK_REFERENCE, lock_reference
     from stop import idle_fleet
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.below-write-quorum"
@@ -63,8 +65,15 @@ STORAGE_REFERENCES = {
 
 def source_reference(candidate_commit):
     locks = lock_reference(candidate_commit)
-    require(candidate_commit in STORAGE_REFERENCES, "B08 storage boundary is not reviewed for this candidate")
-    return {"lock": locks, "storage": copy.deepcopy(STORAGE_REFERENCES[candidate_commit])}
+    pin = require_reviewed_candidate_or_sweep(
+        candidate_commit, tuple(STORAGE_REFERENCES),
+        "B08 storage boundary is not reviewed for this candidate",
+    )
+    storage = copy.deepcopy(STORAGE_REFERENCES[pin["referenceCommit"]])
+    if not pin["reviewedCandidate"]:
+        storage["candidateCommit"] = candidate_commit
+        storage["candidatePinMode"] = pin["candidatePinMode"]
+    return {"lock": locks, "storage": storage}
 
 
 def plan_for(snapshot, target, branch, contract):

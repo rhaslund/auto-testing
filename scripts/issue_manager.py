@@ -72,7 +72,7 @@ CATEGORY_COLORS = {
     "s3": "1D76DB", "kms": "5319E7", "tier": "B60205", "storage": "C2E0C6",
     "security": "D93F0B", "replication": "0E8A16", "heal": "F9D0C4",
     "pool": "FEF2C0", "upgrade": "BFD4F2", "fault-tolerance": "E99695",
-    "env": "FBCA04",
+    "table": "006B75", "env": "FBCA04",
 }
 CASE_COLOR = "D4C5F9"
 

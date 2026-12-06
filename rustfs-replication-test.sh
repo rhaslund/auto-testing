@@ -351,7 +351,7 @@ curl -fSL --retry 3 -o "/tmp/${PACKAGE_FILE}" "${url}"
 if [ -n "${PACKAGE_SHA256}" ]; then
   echo "${PACKAGE_SHA256}  ${PACKAGES_DIR}/${PACKAGE_FILE}" | sha256sum -c - || exit 1
 fi
-\${SUDO} DEBIAN_FRONTEND=noninteractive dpkg --force-confnew -i "${PACKAGES_DIR}/${PACKAGE_FILE}"
+\${SUDO} env DEBIAN_FRONTEND=noninteractive dpkg --force-confnew -i "${PACKAGES_DIR}/${PACKAGE_FILE}"
 \${SUDO} systemctl daemon-reload
 ls -lh "${PACKAGES_DIR}/${PACKAGE_FILE}"
 EOF
@@ -397,9 +397,10 @@ env_setup_site2() {
 }
 
 env_teardown() {
-  local node
+  local node failed=0
   log "environment teardown"
-  for node in "${NODES[@]}"; do cleanup_node "${node}"; done
+  for node in "${NODES[@]}"; do cleanup_node "${node}" || failed=1; done
+  return "${failed}"
 }
 
 # ==================== SigV4 request helper ====================

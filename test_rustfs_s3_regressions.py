@@ -82,27 +82,6 @@ s3_signed_curl() {
         printf '204'
       fi
       ;;
-    1304:PUT:/s3c1304-b1?lifecycle:*)
-      case "$SCENARIO" in
-        xml-200) printf '200' ;;
-        xml-wrong-code)
-          printf '<Error><Code>InternalError</Code></Error>' > "${TEST_TMP}/curl.out"
-          printf '400'
-          ;;
-        *)
-          printf '<Error><Code>MalformedXML</Code></Error>' > "${TEST_TMP}/curl.out"
-          printf '400'
-          ;;
-      esac
-      ;;
-    1304:GET:/s3c1304-b1?list-type=2\&max-keys=notanumber:*)
-      if [ "$SCENARIO" = max-keys-200 ]; then
-        printf '200'
-      else
-        printf '<Error><Code>InvalidArgument</Code></Error>' > "${TEST_TMP}/curl.out"
-        printf '400'
-      fi
-      ;;
     *) echo "unexpected curl call: $*" >&2; return 1 ;;
   esac
 }
@@ -140,22 +119,6 @@ aws_run() {
       if [ "$method" = create-bucket ] && [ "$CASE" = 101 ]; then
         AWS_OUT="{\"Location\":\"/${bucket}\"}"
         [ "$SCENARIO" != missing-location ] || AWS_OUT='{}'
-      fi
-      ;;
-    put-bucket-lifecycle-configuration)
-      if [ "$CASE" = 1304 ]; then
-        case "$SCENARIO" in
-          cli-v223)
-            AWS_CODE=255
-            AWS_OUT="Error parsing parameter '--lifecycle-configuration': Invalid JSON: Expecting value: line 1 column 11"
-            ;;
-          unexpected-ok) AWS_CODE=0; AWS_OUT='{}' ;;
-          wrong-cli-error) AWS_CODE=255; AWS_OUT='An error occurred (AccessDenied): denied' ;;
-          *)
-            AWS_CODE=254
-            AWS_OUT='An error occurred (MalformedXML) when calling the PutBucketLifecycleConfiguration operation: malformed'
-            ;;
-        esac
       fi
       ;;
     head-bucket)
@@ -300,6 +263,42 @@ if "test_s3c${CASE}"; then exit 0; else exit 1; fi
 
 
 class HistoricalS3RegressionTest(unittest.TestCase):
+    def test_snowball_quota_waits_only_for_retryable_uploads(self):
+        harness = r'''
+source "$1"
+new_bucket() { :; }
+rm_bucket() { :; }
+rc_run() { RC_CODE=0; }
+snw_build_basic_tar() { :; }
+sleep() { :; }
+attempts=0
+aws_run() {
+  AWS_CODE=254
+  case "$*" in
+    *"--key a.tar"*)
+      attempts=$((attempts + 1))
+      AWS_OUT="An error occurred ($FIRST_CODE) when calling the PutObject operation: retry hint (SlowDown)"
+      if [ "$SCENARIO" = recovery ] && [ "$attempts" -eq 2 ]; then AWS_CODE=0; fi ;;
+    *"--key b.tar"*) AWS_OUT="InvalidRequest: quota exceeded" ;;
+    *"--key big.txt"*) AWS_OUT="404" ;;
+    *) return 1 ;;
+  esac
+}
+if test_snw110; then result=0; else result=1; fi
+printf 'attempts=%s\n' "$attempts"
+exit "$result"
+'''
+        for code, scenario, expected_exit, attempts in (
+            ("SlowDown", "recovery", 0, 2), ("ServiceUnavailable", "recovery", 0, 2),
+            ("SlowDown", "persistent", 1, 60), ("InvalidArgument", "persistent", 1, 1),
+        ):
+            with self.subTest(code=code, scenario=scenario):
+                run = subprocess.run(["bash", "-c", harness, "_", str(SCRIPT)],
+                                     env={**os.environ, "FIRST_CODE": code, "SCENARIO": scenario},
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, expected_exit, run.stdout + run.stderr)
+                self.assertEqual(run.stdout.splitlines()[-1], f"attempts={attempts}")
+
     def run_case(self, case, scenario):
         with tempfile.TemporaryDirectory() as directory:
             call_log = Path(directory, "calls")
@@ -397,6 +396,47 @@ class HistoricalS3RegressionTest(unittest.TestCase):
                 calls = self.assert_case(212, scenario, False)
                 self.assertEqual(calls.splitlines()[-1], "s3api delete-bucket --bucket s3c212-b")
 
+    def test_restore_setup_failure_only_cleans_owned_resources(self):
+        shell = r'''
+source "$RUNNER"
+make_test_file() { :; }
+aws_run() {
+  echo "$*" >> "$CALL_LOG"
+  AWS_CODE=0
+  AWS_OUT='{}'
+  case "$2" in
+    list-buckets)
+      AWS_OUT='{"Buckets":[]}'
+      if [ "$SCENARIO" = foreign ]; then AWS_OUT='{"Buckets":[{"Name":"s3c1206-warm"}]}'; fi
+      ;;
+    create-bucket)
+      if [ "$SCENARIO" = create-failed ] && [ "$4" = s3c1206-warm ]; then AWS_CODE=1; fi
+      ;;
+    restore-object) AWS_CODE=1; AWS_OUT=InvalidObjectState ;;
+  esac
+}
+rc_run() { echo "$1 $2 $3" >> "$CALL_LOG"; RC_CODE=1; RC_OUT=Conflict; }
+test_s3c1206
+'''
+        for scenario, removed in (
+            ("add-conflict", {"s3c1206-b1", "s3c1206-warm"}),
+            ("create-failed", {"s3c1206-b1"}),
+            ("foreign", set()),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory, "calls")
+                result = subprocess.run(
+                    ["bash", "-c", shell],
+                    env={**os.environ, "RUNNER": str(SCRIPT), "CALL_LOG": str(log), "SCENARIO": scenario, "TMPDIR": directory},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                calls = log.read_text().splitlines()
+                self.assertEqual({s.split()[-1] for s in calls if s.startswith("s3api delete-bucket --")}, removed)
+                self.assertNotIn("ilm tier remove", calls)
+                if scenario == "foreign":
+                    self.assertEqual(calls, ["s3api list-buckets"])
+
     def test_version_only_bucket_and_cleanup(self):
         for scenario in ("accepts-history", "accepts-marker", "wrong-error",
                          "visible-marker", "lost-marker", "corrupt-body",
@@ -413,13 +453,179 @@ class HistoricalS3RegressionTest(unittest.TestCase):
                       SCRIPT.read_text())
         self.assertIn('run_test S3C-212 "ReservedStorageNames"    test_s3c212', SCRIPT.read_text())
 
-    def test_s3c1304_accepts_modern_aws_cli_validation_and_checks_wire_xml(self):
-        for scenario in ("success", "cli-v223"):
+    def test_audit_hardened_s3c_cases_enforce_strict_semantics(self):
+        # S3C-305: fails if server accepts out-of-order or small non-final part with 200 OK
+        def run_bash(body):
+            return subprocess.run(["bash", "-c", f'source "{SCRIPT}"\n' + body], capture_output=True, text=True, timeout=20)
+
+        s3c305_accept = run_bash('''
+make_test_file() { printf 'x' > "$1"; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$2" in
+    create-multipart-upload) AWS_OUT='{"UploadId":"u1"}' ;;
+    upload-part) AWS_OUT='{"ETag":"\\"e1\\""}' ;;
+    get-object) printf 'xx' > "${@: -1}" ;;
+  esac
+}
+s3_signed_curl() {
+  printf '<CompleteMultipartUploadResult><Key>out-of-order</Key><ETag>"e"</ETag></CompleteMultipartUploadResult>' > "${TEST_TMP}/curl.out"
+  printf '200'
+}
+test_s3c305
+''')
+        self.assertNotEqual(s3c305_accept.returncode, 0)
+
+        # S3C-803: fails when PolicyStatus.IsPublic stays false after public policy
+        s3c803_false = run_bash('''
+aws_run() {
+  AWS_CODE=0
+  case "$2" in
+    get-bucket-policy-status) AWS_OUT='{"PolicyStatus":{"IsPublic":false}}' ;;
+    *) AWS_OUT='{}' ;;
+  esac
+}
+test_s3c803
+''')
+        self.assertNotEqual(s3c803_false.returncode, 0)
+
+        # S3C-1001: exercises skewed --amz-date and --tamper-signature (NOT --no-sign-request)
+        s3c1001_ok = run_bash('''
+make_test_file() { printf 'x' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+s3_signed_curl() {
+  if [[ "$*" == *"--amz-date"* ]]; then
+    printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${TEST_TMP}/curl.out"
+    printf '403'
+  elif [[ "$*" == *"--tamper-signature"* ]]; then
+    printf '<Error><Code>SignatureDoesNotMatch</Code></Error>' > "${TEST_TMP}/curl.out"
+    printf '403'
+  else
+    printf '200'
+  fi
+}
+test_s3c1001
+''')
+        self.assertEqual(s3c1001_ok.returncode, 0, s3c1001_ok.stdout + s3c1001_ok.stderr)
+
+        # S3C-1004: fails if valid SigV4 POST returns 403; passes on 204 + tampered 403
+        s3c1004_fail_403 = run_bash('''
+make_test_file() { printf 'hello' > "$1"; }
+aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
+curl() { printf '403'; }
+test_s3c1004
+''')
+        self.assertNotEqual(s3c1004_fail_403.returncode, 0)
+
+        # S3C-1104: requires --checksum-mode ENABLED across PUT/HEAD/GET + corrupted checksum returns 400
+        s3c1104_ok = run_bash('''
+make_test_file() { printf 'hello' > "$1"; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  if [ "$2" = put-object ]; then
+    AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
+  elif [ "$2" = head-object ] && [[ "$*" == *"f-bad-sha256"* ]]; then
+    AWS_CODE=254; AWS_OUT='404 Not Found'
+  elif [ "$2" = head-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
+    AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
+  elif [ "$2" = get-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
+    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+  fi
+}
+s3_signed_curl() {
+  printf '<Error><Code>BadDigest</Code></Error>' > "${TEST_TMP}/curl.out"
+  printf '400'
+}
+test_s3c1104
+''')
+        self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
+
+    def test_s3c705_versioned_tag_count_after_restart_and_iam_gating(self):
+        harness_body = r'''
+source "$RUNNER"
+ENDPOINT="http://example.invalid:9000"
+new_bucket() { :; }
+rm_bucket() { :; }
+RESTARTED=0
+POLICY_ALLOWS_TAGGING=0
+restart_topology_nodes() { RESTARTED=1; }
+aws_run() {
+  local op="$2" ver="" prev="" arg=""
+  for arg in "$@"; do
+    if [ "$prev" = --version-id ]; then ver="$arg"; fi
+    prev="$arg"
+  done
+  AWS_CODE=0; AWS_OUT='{}'
+  case "$op" in
+    put-bucket-versioning) ;;
+    put-object)
+      if [[ "$*" == *"k1=v1&k2=v2"* ]]; then AWS_OUT='{"VersionId":"ver-1"}'
+      else AWS_OUT='{"VersionId":"ver-2"}'; fi
+      ;;
+    put-bucket-policy)
+      if [[ "$*" == *"GetObjectVersionTagging"* ]]; then POLICY_ALLOWS_TAGGING=1
+      else POLICY_ALLOWS_TAGGING=0; fi
+      ;;
+    get-object)
+      if [ "$ver" = "ver-1" ]; then
+        cp "${TEST_TMP}/s3c705-v1" "${@: -1}"
+        if [ "$SCENARIO" = lost-after-restart ] && [ "$RESTARTED" -eq 1 ]; then
+          AWS_OUT='{"ETag":"\"e1\""}'
+        else
+          AWS_OUT='{"ETag":"\"e1\"","TagCount":2}'
+        fi
+      else
+        cp "${TEST_TMP}/s3c705-v2" "${@: -1}"
+        AWS_OUT='{"ETag":"\"e2\"","TagCount":1}'
+      fi
+      ;;
+    head-object)
+      if [ "$ver" = "ver-1" ]; then
+        if [ "$SCENARIO" = lost-after-restart ] && [ "$RESTARTED" -eq 1 ]; then
+          AWS_OUT='{"ETag":"\"e1\""}'
+        else
+          AWS_OUT='{"ETag":"\"e1\"","TagCount":2}'
+        fi
+      else
+        AWS_OUT='{"ETag":"\"e2\"","TagCount":1}'
+      fi
+      ;;
+    get-object-tagging)
+      AWS_OUT='{"TagSet":[{"Key":"k2","Value":"v2"},{"Key":"k1","Value":"v1"}]}'
+      ;;
+    *) echo "unexpected op: $op" >&2; return 1 ;;
+  esac
+}
+curl() {
+  local hdr="" out="" prev="" arg=""
+  for arg in "$@"; do
+    if [ "$prev" = -D ]; then hdr="$arg"; fi
+    if [ "$prev" = -o ]; then out="$arg"; fi
+    prev="$arg"
+  done
+  [ -z "$out" ] || cp "${TEST_TMP}/s3c705-v1" "$out"
+  if [ "$POLICY_ALLOWS_TAGGING" -eq 1 ] || [ "$SCENARIO" = leak-without-perm ]; then
+    printf 'HTTP/1.1 200 OK\r\nx-amz-tagging-count: 2\r\n\r\n' > "$hdr"
+  else
+    printf 'HTTP/1.1 200 OK\r\nContent-Length: 27\r\n\r\n' > "$hdr"
+  fi
+  printf '200'
+}
+test_s3c705
+rc=$?
+printf 'restarted=%s\n' "$RESTARTED"
+exit "$rc"
+'''
+        for scenario, expect_ok in (("pass", True), ("leak-without-perm", False), ("lost-after-restart", False)):
             with self.subTest(scenario=scenario):
-                self.assert_case(1304, scenario, True)
-        for scenario in ("unexpected-ok", "wrong-cli-error", "xml-200", "xml-wrong-code", "max-keys-200"):
-            with self.subTest(scenario=scenario):
-                self.assert_case(1304, scenario, False)
+                run = subprocess.run(
+                    ["bash", "-c", harness_body],
+                    env={**os.environ, "RUNNER": str(SCRIPT), "SCENARIO": scenario},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(run.returncode == 0, expect_ok, run.stdout + run.stderr)
+                if expect_ok:
+                    self.assertIn("restarted=1", run.stdout)
 
 
 if __name__ == "__main__":

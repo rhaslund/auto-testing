@@ -64,6 +64,9 @@ class ResolutionTests(unittest.TestCase):
                 cases = {"UPG-101": {"statuses": statuses}}
                 self.assertEqual(manager.classify("failure", cases, None)[0], "env")
 
+    def test_table_category_color_registered(self):
+        self.assertIn("table", manager.CATEGORY_COLORS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,16 +89,16 @@ def case_ft_health_01(ctx: FtProbeContext) -> dict[str, Any]:
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket ft-health")
     require_status(client.request("PUT", f"/{bucket}/reclaim.bin", body=b"space-holder"), 200, "PUT reclaim.bin")
 
-    # 1. Pre-init readiness check must NOT prematurely return 200.
-    ctx.controller.inject_fault("set_state", {"state": "pre_init"})
-    pre_ready = client.request("GET", "/health/ready", sign=False)
-    if pre_ready.status == 200:
-        raise CaseFailed("pre-init /health/ready prematurely returned HTTP 200")
-    require_status(pre_ready, (503, 500), "pre-init /health/ready")
-
-    # 2. Single peer down while quorum holds -> /minio/health/cluster & /minio/health/cluster/read return 200 (#9815).
-    ctx.controller.inject_fault("set_state", {"state": "one_peer_down_quorum_ok"})
     try:
+        # 1. Pre-init readiness check must NOT prematurely return 200.
+        ctx.controller.inject_fault("set_state", {"state": "pre_init"})
+        pre_ready = client.request("GET", "/health/ready", sign=False)
+        if pre_ready.status == 200:
+            raise CaseFailed("pre-init /health/ready prematurely returned HTTP 200")
+        require_status(pre_ready, (503, 500), "pre-init /health/ready")
+
+        # 2. Single peer down while quorum holds -> /minio/health/cluster & /minio/health/cluster/read return 200 (#9815).
+        ctx.controller.inject_fault("set_state", {"state": "one_peer_down_quorum_ok"})
         hc = client.request("GET", "/minio/health/cluster", sign=False)
         require_status(hc, 200, "/minio/health/cluster with 1 peer down & quorum ok")
         hcr = client.request("GET", "/minio/health/cluster/read", sign=False)

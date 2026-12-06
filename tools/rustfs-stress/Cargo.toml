@@ -1,0 +1,44 @@
+[package]
+name = "rustfs-stress"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "High-performance zero-retry S3 stress generator and HTTP 503 root-cause attribution engine for RustFS release gates"
+
+[lib]
+name = "rustfs_stress"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustfs-stress"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+bytes = "1.12"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+fastrand = "2"
+flate2 = "1.1"
+hmac = "0.13"
+http = "1.5"
+http-body-util = "0.1"
+hyper = { version = "1.12", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+md-5 = "0.11"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["metrics", "gen-tonic-messages"] }
+parking_lot = "0.13"
+prost = "0.14"
+quick-xml = "0.42"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["full"] }
+toml = "0.8"
+url = "2.5"
+uuid = { version = "1.29", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"

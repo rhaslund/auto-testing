@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from validation_catalog import catalog_modules, validate_snapshot
+from validation_topology import profile_for, verify_observation
 
 
 def write_result(path: Path, value: dict) -> None:
@@ -70,14 +71,17 @@ def main() -> int:
         if not args.candidate_manifest or not args.rc_bin or not args.testing_commit:
             parser.error("terminal results require candidate manifest, rc binary, and testing commit")
         candidate = json.loads(args.candidate_manifest.read_text(encoding="utf-8"))
-        binary_sha256 = (None if args.predeployment_blocked else
-                         args.binary_sha256 or candidate.get("binary_sha256"))
+        binary_sha256 = args.binary_sha256
+        if args.predeployment_blocked:
+            binary_sha256 = None
+        elif binary_sha256 is None and args.verdict != "INFRA_ERROR":
+            binary_sha256 = candidate.get("binary_sha256")
         bootstrap_error = args.verdict == "INFRA_ERROR" and binary_sha256 is None
         if not bootstrap_error and not args.predeployment_blocked and (not isinstance(binary_sha256, str) or len(binary_sha256) != 64 or any(
             character not in "0123456789abcdef" for character in binary_sha256
         )):
             parser.error("terminal results require a valid installed binary SHA-256")
-        if not args.predeployment_blocked and candidate.get("binary_sha256") and candidate["binary_sha256"] != binary_sha256:
+        if binary_sha256 is not None and candidate.get("binary_sha256") and candidate["binary_sha256"] != binary_sha256:
             parser.error("installed binary SHA-256 differs from candidate manifest")
         rc_path = args.rc_bin.resolve(strict=True)
         result["provenance"] = {
@@ -92,7 +96,23 @@ def main() -> int:
         if args.predeployment_blocked:
             result["execution_stage"] = "pre-deployment"
             result["provenance"]["binary_sha256"] = None
-        result["evidence"] = args.evidence
+        result["evidence"] = list(args.evidence)
+        required_profile = profile_for(args.case_id)
+        if required_profile:
+            if args.profile != required_profile:
+                parser.error(f"{args.case_id} requires profile {required_profile}")
+            relative = f"evidence/{args.case_id}/topology.json"
+            topology_path = args.result_file.parent.parent / relative
+            if topology_path.is_file():
+                result["evidence"].append(relative)
+            if args.verdict == "PASS":
+                try:
+                    verify_observation(args.result_file.parent.parent, args.case_id, args.profile, binary_sha256)
+                except (OSError, ValueError) as exc:
+                    result.update(verdict="INFRA_ERROR", migration_status="unverified", reason=str(exc))
+                    write_result(args.result_file, result)
+                    print(f"validation topology error: {exc}", file=sys.stderr)
+                    return 1
         if args.verdict == "PASS":
             if not args.evidence or args.cleanup_status != "PASS":
                 parser.error("PASS requires evidence and clean finalization")

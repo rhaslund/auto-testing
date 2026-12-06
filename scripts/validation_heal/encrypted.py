@@ -25,6 +25,7 @@ try:
     from .unformatted import binding
     from .authorization import iam_exchange
     from .schema import exact_get
+    from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
     from heal_workload import Recorder, verify_seed
@@ -36,6 +37,7 @@ except ImportError:
     from unformatted import binding
     from authorization import iam_exchange
     from schema import exact_get
+    from execution_policy import require_reviewed_candidate_or_sweep
 
 
 CASE_ID = "heal.encrypted-objects"
@@ -194,10 +196,16 @@ def run_branch(args, topology, nodes, branch):
     run_id = f"gh-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}-{topology.lower()}"
     fleet = Fleet(nodes, directory, run_id, args.tool_directory)
     candidate = json.loads(args.candidate.read_text())
-    require(candidate["source_sha"] in REVIEWED_CANDIDATES, "unreviewed encrypted geometry/KMS policy contract")
+    pin = require_reviewed_candidate_or_sweep(
+        candidate.get("source_sha"), tuple(REVIEWED_CANDIDATES),
+        "unreviewed encrypted geometry/KMS policy contract",
+    )
     fleet.record("inspector-build", verify_inspector(args.tool_directory, candidate))
-    fleet.record("encryption-contract", {**REFERENCE, "candidateCommit": candidate["source_sha"],
-        "reviewedResponseSourceFiles": REVIEWED_CANDIDATES[candidate["source_sha"]]})
+    encryption_contract = {**REFERENCE, "candidateCommit": candidate["source_sha"],
+        "reviewedResponseSourceFiles": REVIEWED_CANDIDATES.get(candidate["source_sha"], {})}
+    if not pin["reviewedCandidate"]:
+        encryption_contract["candidatePinMode"] = pin["candidatePinMode"]
+    fleet.record("encryption-contract", encryption_contract)
     bucket = "rv-heal-" + hashlib.sha256(run_id.encode()).hexdigest()[:16]
     key_id, material = "rv-heal-key-" + run_id, base64.b64encode(secrets.token_bytes(32)).decode()
     access, secret = secrets.token_hex(16), secrets.token_hex(24)

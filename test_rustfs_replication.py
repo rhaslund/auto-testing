@@ -4,11 +4,93 @@
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+class ReplicationSetupTests(unittest.TestCase):
+    @staticmethod
+    def executable(directory, name, body):
+        path = directory / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def test_install_passes_noninteractive_to_dpkg_as_root_and_with_sudo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for command in ("curl", "install", "rm", "systemctl"):
+                self.executable(directory, command, "exit 0")
+            self.executable(directory, "id", 'echo "$TEST_UID"')
+            self.executable(directory, "sudo", '[ "$1" = -n ] || exit 2\nshift\nexec env "$@"')
+            self.executable(directory, "dpkg", 'printf "%s %s\\n" "$DEBIAN_FRONTEND" "$*" > "$RECEIPT"')
+            package = directory / "fixture.deb"
+            package.touch()
+            receipt = directory / "receipt"
+            script = '''
+source "$1/rustfs-replication-test.sh"
+run_remote_all() { bash -s; }
+PACKAGES_DIR="$2"
+PACKAGE_FILE=fixture.deb
+PACKAGE_URL=http://127.0.0.1/fixture.deb
+install_package_all
+'''
+            for uid in ("0", "1000"):
+                with self.subTest(uid=uid):
+                    receipt.unlink(missing_ok=True)
+                    env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
+                           "TEST_UID": uid, "RECEIPT": str(receipt)}
+                    result = subprocess.run(["bash", "-c", script, "_", str(ROOT), str(directory)],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(receipt.read_text().strip(), f"noninteractive --force-confnew -i {package}")
+
+    def test_failed_install_stops_setup_and_records_teardown_from_every_node(self):
+        case = "bucket-replication.source-versioning-required"
+        head = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+        for fail_cleanup in (False, True):
+            with self.subTest(fail_cleanup=fail_cleanup), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                self.executable(directory, "rc", "exit 0")
+                self.executable(directory, "ssh", '''
+case "$*" in
+  *'bash -s')
+    body=$(cat)
+    case "$body" in
+      *'dpkg --force-confnew'*) touch "$TRACE/failed-install"; exit 48 ;;
+      *'systemctl stop '*)
+        if [ -f "$TRACE/failed-install" ]; then
+          printf '%s\\n' "$*" >> "$TRACE/cleanup"
+          case "$FAIL_CLEANUP:$*" in 1:*vm000*) exit 49 ;; esac
+        fi ;;
+    esac ;;
+  *) touch "$TRACE/unexpected-service-command"; exit 47 ;;
+esac
+''')
+                manifest = directory / "candidate.json"
+                manifest.write_text(json.dumps({"source_sha": "a" * 40, "binary_sha256": "b" * 64,
+                                                "package_sha256": "c" * 64, "package_url": "http://127.0.0.1/test.deb"}))
+                artifacts = directory / "results"
+                env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "TRACE": str(directory),
+                       "FAIL_CLEANUP": str(int(fail_cleanup)), "PYTHONDONTWRITEBYTECODE": "1"}
+                result = subprocess.run(
+                    ["bash", ROOT / "scripts/validation_replication/run_case.sh", "--validation-case", case,
+                     "--candidate-manifest", manifest, "--testing-commit", head, "--validation-artifacts-dir", artifacts],
+                    env=env, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                record = json.loads((artifacts / "cases" / f"{case}.json").read_text())
+                self.assertEqual(record["verdict"], "INFRA_ERROR")
+                self.assertEqual(record["cleanup_status"], "FAIL" if fail_cleanup else "PASS")
+                self.assertIsNone(record["provenance"]["binary_sha256"])
+                self.assertEqual(record["evidence"], [f"evidence/{case}/{step}.log" for step in ("setup", "teardown")])
+                self.assertFalse((directory / "unexpected-service-command").exists())
+                cleanups = (directory / "cleanup").read_text().splitlines()
+                self.assertEqual(len(cleanups), 4)
+                for node in ("vm000", "vm001", "vm002", "vm003"):
+                    self.assertTrue(any(node in call for call in cleanups))
 
 
 class ReplicatedDeleteTests(unittest.TestCase):
