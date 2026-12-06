@@ -21,6 +21,7 @@ from scripts.perf_gate.gates import (
     abba_schedule,
     compare_historical_baseline,
     evaluate_abba_matrix,
+    evaluate_extended_perf_budgets,
     evaluate_soak_stability,
     evaluate_speed_budget_compliance,
     linear_regression_slope,
@@ -1060,6 +1061,91 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         self.assertEqual(rc_nc, 1)
         nc_receipt = json.loads((no_cleanup_art / "cases/perf.scanner-impact-abba.json").read_text(encoding="utf-8"))
         self.assertEqual(nc_receipt["cleanup_status"], "FAIL")
+
+
+class ExtendedPerfBudgetGatesTest(unittest.TestCase):
+    def test_optional_delete_ttfb_and_stall_budgets_pass_and_fail(self):
+        strict = PerfGateThresholds(
+            min_delete_obj_per_s=500.0,
+            max_p50_to_ttfb_ratio=2.0,
+            max_stall_secs=120.0,
+        )
+        ok = evaluate_extended_perf_budgets(
+            delete_obj_per_s=750.0,
+            get_1kib_p50_ms=3.0,
+            get_1kib_ttfb_ms=2.0,
+            soak_progress_samples=[
+                {"elapsed_secs": 0.0, "completed_ops": 100},
+                {"elapsed_secs": 60.0, "completed_ops": 250},
+                {"elapsed_secs": 120.0, "completed_ops": 410},
+            ],
+            thresholds=strict,
+        )
+        self.assertTrue(ok["passed"], ok["failures"])
+
+        bad_delete = evaluate_extended_perf_budgets(
+            delete_obj_per_s=120.0,
+            get_1kib_p50_ms=3.0,
+            get_1kib_ttfb_ms=2.0,
+            soak_progress_samples=[{"elapsed_secs": 0.0, "completed_ops": 1}, {"elapsed_secs": 30.0, "completed_ops": 2}],
+            thresholds=strict,
+        )
+        self.assertFalse(bad_delete["passed"])
+        self.assertTrue(any("bulk-delete throughput" in f for f in bad_delete["failures"]))
+
+        bad_ttfb = evaluate_extended_perf_budgets(
+            delete_obj_per_s=750.0,
+            get_1kib_p50_ms=15.0,
+            get_1kib_ttfb_ms=2.0,
+            soak_progress_samples=[{"elapsed_secs": 0.0, "completed_ops": 1}, {"elapsed_secs": 30.0, "completed_ops": 2}],
+            thresholds=strict,
+        )
+        self.assertFalse(bad_ttfb["passed"])
+        self.assertTrue(any("P50/TTFB" in f for f in bad_ttfb["failures"]))
+
+        bad_stall = evaluate_extended_perf_budgets(
+            delete_obj_per_s=750.0,
+            get_1kib_p50_ms=3.0,
+            get_1kib_ttfb_ms=2.0,
+            soak_progress_samples=[
+                {"elapsed_secs": 0.0, "completed_ops": 500},
+                {"elapsed_secs": 180.0, "completed_ops": 500},
+            ],
+            thresholds=strict,
+        )
+        self.assertFalse(bad_stall["passed"])
+        self.assertTrue(any("stalled" in f for f in bad_stall["failures"]))
+
+    def test_abba_and_soak_enforce_optional_extended_budgets(self):
+        phases = _healthy_abba_phases()
+        for p in phases:
+            p["workloads"].append(
+                {
+                    **_workload_entry("delete", "1KiB", tput=0.0, ops=150.0, p95=10.0, p99=12.0, p999=15.0),
+                    "delete_obj_per_s": 150.0,
+                }
+            )
+            for wl in p["workloads"]:
+                if wl["method"] == "get":
+                    wl["ttfb_p50_ms"] = 1.0  # makes p50/ttfb > 3x
+        res = evaluate_abba_matrix(
+            phases,
+            thresholds=PerfGateThresholds(min_delete_obj_per_s=400.0, max_p50_to_ttfb_ratio=2.0),
+        )
+        self.assertFalse(res["passed"])
+        self.assertTrue(any("bulk-delete throughput" in f for f in res["failures"]))
+        self.assertTrue(any("P50/TTFB" in f for f in res["failures"]))
+
+        soak = _healthy_soak_data()
+        for sample in soak["samples"]:
+            sample["completed_ops"] = 1000  # frozen across entire 6h soak
+        soak_res = evaluate_soak_stability(
+            soak,
+            duration_hours_target=6.0,
+            thresholds=PerfGateThresholds(max_stall_secs=600.0),
+        )
+        self.assertFalse(soak_res["passed"])
+        self.assertTrue(any("stalled" in f for f in soak_res["failures"]))
 
 
 if __name__ == "__main__":

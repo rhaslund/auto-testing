@@ -592,3 +592,37 @@ python3 -m unittest -v test_rustfs_tier_report.py
 `TIER-115` (`VersionedTierDeleteCleanup`) runs in both topologies. It transitions three versions of one key into a fresh unversioned remote bucket and records each new remote key. An ordinary delete creates a marker, with the three historical versions still readable and forced tier removal rejected. A targeted delete must remove the first source version and its exact remote key while preserving both other versions, their bytes, and the marker.
 
 The case then deletes both remaining versions and the marker in one batch, checks per-object results, waits for natural remote cleanup, and removes the tier. Remote cleanup and tier removal each have a 180-second deadline.
+
+## Standalone regression and probe runners
+
+In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalone runners live under `scripts/` (backed by `scripts/lib/s3_sigv4.py`) with matching local stub/mutation `unittest` suites:
+
+| Runner | Scope | Unit tests |
+|---|---|---|
+| `scripts/s3_compat_regressions.py` | S3 compatibility & wire regressions (`S3C-1408..S3C-1419`); also runnable via `./rustfs-s3-compat-test.sh --suite regressions` | `test_s3_compat_regressions.py` |
+| `scripts/s3_http2_expect_continue.py` | HTTP/2 (`h2` ALPN / `h2c`) `Expect: 100-continue` latency (`< 200ms`) & final PUT contract | `test_s3_http2_expect_continue.py` |
+| `scripts/rolling_upgrade_rollback.py` | Mixed-version rolling upgrade/rollback availability, package `/etc/default/rustfs` preservation, and MinIO adoption (`UPG-501..UPG-504`); also accessible via `./rustfs-upgrade-test.sh --rolling-probe` | `test_rolling_upgrade_rollback.py` |
+| `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
+| `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
+| `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..112`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
+| `scripts/memory_rss_ratchet_probe.py` | Multi-round list/PUT/DeleteObjects/5-way UploadPart RSS ceiling and idle-recovery verifier | `test_memory_rss_ratchet_probe.py` |
+| `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
+| `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
+| `scripts/alt_protocols_smoke.py` | WebDAV CORS/SA, FTPS `RMD`/active-mode/mTLS CA, SFTP bucket scope, and sustained accept-liveness (`ALT-*`) | `test_alt_protocols_smoke.py` |
+
+Run all standalone regression contract tests offline:
+
+```bash
+python3 -B -m unittest -v \
+  test_s3_compat_regressions.py \
+  test_s3_http2_expect_continue.py \
+  test_rolling_upgrade_rollback.py \
+  test_ft_degraded_probes.py \
+  test_security_hardening_regressions.py \
+  test_storage_enterprise_regressions.py \
+  test_memory_rss_ratchet_probe.py \
+  test_s3_select_regressions.py \
+  test_metrics_contract_probe.py \
+  test_alt_protocols_smoke.py \
+  test_perf_gate.py
+```

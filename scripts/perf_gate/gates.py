@@ -60,6 +60,11 @@ class PerfGateThresholds:
     max_historical_tput_drop: float = 0.05
     max_historical_p99_ratio: float = 1.15
 
+    # Optional extended workload & soak liveness budgets (None = opt-in)
+    min_delete_obj_per_s: float | None = None
+    max_p50_to_ttfb_ratio: float | None = None
+    max_stall_secs: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -342,6 +347,29 @@ def evaluate_abba_matrix(
                 throughput_failures.append(
                     f"{ctx}: namespace_lock_timeout/HTTP 503 observed"
                 )
+            if limits.min_delete_obj_per_s is not None:
+                method_lc = str(wl.get("method", "")).strip().lower()
+                raw_del = wl.get("delete_obj_per_s", wl.get("ops_per_sec") if method_lc in ("delete", "bulk_delete") else None)
+                if raw_del is not None:
+                    del_rate = _finite_float(raw_del, f"{ctx} delete_obj_per_s", throughput_failures)
+                    if del_rate is not None and del_rate < limits.min_delete_obj_per_s:
+                        throughput_failures.append(
+                            f"{ctx}: bulk-delete throughput {del_rate:.1f} obj/s < min {limits.min_delete_obj_per_s:.1f} obj/s"
+                        )
+            if limits.max_p50_to_ttfb_ratio is not None:
+                raw_ttfb = wl.get("ttfb_p50_ms", lat_map.get("ttfb_p50"))
+                if raw_ttfb is not None and lat_vals[0] is not None:
+                    ttfb_v = _finite_float(raw_ttfb, f"{ctx} ttfb_p50_ms", latency_failures)
+                    if ttfb_v is not None:
+                        if ttfb_v <= 0.0:
+                            latency_failures.append(f"{ctx}: non-positive ttfb_p50_ms {ttfb_v}")
+                        else:
+                            ratio = lat_vals[0] / ttfb_v
+                            if ratio > limits.max_p50_to_ttfb_ratio:
+                                latency_failures.append(
+                                    f"{ctx}: GET P50/TTFB ratio {ratio:.2f}x > max {limits.max_p50_to_ttfb_ratio:.2f}x "
+                                    f"(p50={lat_vals[0]:.2f}ms, ttfb={ttfb_v:.2f}ms)"
+                                )
             if tput_check is not None and all(v is not None for v in lat_vals):
                 by_mode_workloads[mode].setdefault(key, []).append(wl)
 
@@ -895,6 +923,34 @@ def evaluate_soak_stability(
         if depth > limits.max_soak_queue_depth:
             drift_failures.append(f"soak queue {qk} grew unbounded ({depth} > {limits.max_soak_queue_depth})")
 
+    # 2b. Optional soak progress stall detection (max_stall_secs).
+    max_observed_stall_secs = 0.0
+    if limits.max_stall_secs is not None:
+        last_progress_val: float | None = None
+        stall_start_hour: float | None = None
+        for sample_idx, row in enumerate(samples):
+            explicit_stall = row.get("stall_secs")
+            if explicit_stall is not None:
+                st_v = _finite_float(explicit_stall, f"soak sample #{sample_idx} stall_secs", drift_failures)
+                if st_v is not None:
+                    max_observed_stall_secs = max(max_observed_stall_secs, st_v)
+            prog_raw = row.get("completed_ops", row.get("progress_count"))
+            hour_raw = row.get("elapsed_hours")
+            if prog_raw is not None and hour_raw is not None:
+                prog_v = _finite_float(prog_raw, f"soak sample #{sample_idx} completed_ops", drift_failures)
+                hr_v = _finite_float(hour_raw, f"soak sample #{sample_idx} elapsed_hours", drift_failures)
+                if prog_v is not None and hr_v is not None:
+                    if last_progress_val is None or prog_v > last_progress_val:
+                        last_progress_val = prog_v
+                        stall_start_hour = hr_v
+                    elif stall_start_hour is not None:
+                        stall_s = max(0.0, (hr_v - stall_start_hour) * 3600.0)
+                        max_observed_stall_secs = max(max_observed_stall_secs, stall_s)
+        if max_observed_stall_secs > limits.max_stall_secs:
+            drift_failures.append(
+                f"soak progress stalled for {max_observed_stall_secs:.1f}s > max_stall_secs {limits.max_stall_secs:.1f}s"
+            )
+
     # 3. Anti-Vacuity across all 6 sources & final certified usage.
     try:
         before_st = parse_scanner_status(soak_data.get("scanner_status_before") or {})
@@ -965,6 +1021,68 @@ def evaluate_soak_stability(
             "p999_ratio": p999_drift,
             "foreground_errors": total_fg_errors,
             "max_queue_depths": max_queue_depths,
+            "max_observed_stall_secs": max_observed_stall_secs,
         },
         "final_usage": final_usage,
     }
+
+
+def evaluate_extended_perf_budgets(
+    *,
+    delete_obj_per_s: float | None = None,
+    get_1kib_p50_ms: float | None = None,
+    get_1kib_ttfb_ms: float | None = None,
+    soak_progress_samples: Sequence[Mapping[str, Any]] | None = None,
+    thresholds: PerfGateThresholds | None = None,
+) -> dict[str, Any]:
+    """Evaluate opt-in bulk-delete throughput, 1KiB GET P50/TTFB ratio, and soak stall budgets."""
+    limits = thresholds or PerfGateThresholds()
+    failures: list[str] = []
+    details: dict[str, Any] = {}
+
+    if limits.min_delete_obj_per_s is not None:
+        del_v = _finite_float(delete_obj_per_s, "delete_obj_per_s", failures)
+        if del_v is not None:
+            details["delete_obj_per_s"] = del_v
+            if del_v < limits.min_delete_obj_per_s:
+                failures.append(
+                    f"bulk-delete throughput {del_v:.1f} obj/s < min_delete_obj_per_s {limits.min_delete_obj_per_s:.1f}"
+                )
+
+    if limits.max_p50_to_ttfb_ratio is not None:
+        p50_v = _finite_float(get_1kib_p50_ms, "get_1kib_p50_ms", failures)
+        ttfb_v = _finite_float(get_1kib_ttfb_ms, "get_1kib_ttfb_ms", failures)
+        if p50_v is not None and ttfb_v is not None:
+            if ttfb_v <= 0.0:
+                failures.append(f"non-positive get_1kib_ttfb_ms {ttfb_v}")
+            else:
+                ratio = p50_v / ttfb_v
+                details["p50_to_ttfb_ratio"] = ratio
+                if ratio > limits.max_p50_to_ttfb_ratio:
+                    failures.append(
+                        f"1KiB GET P50/TTFB ratio {ratio:.2f}x > max_p50_to_ttfb_ratio {limits.max_p50_to_ttfb_ratio:.2f}x"
+                    )
+
+    if limits.max_stall_secs is not None:
+        max_stall = 0.0
+        last_ops: float | None = None
+        stall_start_s: float | None = None
+        for idx, pt in enumerate(soak_progress_samples or ()):
+            if "stall_secs" in pt:
+                st_v = _finite_float(pt["stall_secs"], f"soak sample #{idx} stall_secs", failures)
+                if st_v is not None:
+                    max_stall = max(max_stall, st_v)
+            if "completed_ops" in pt and "elapsed_secs" in pt:
+                ops_v = _finite_float(pt["completed_ops"], f"soak sample #{idx} completed_ops", failures)
+                ts_v = _finite_float(pt["elapsed_secs"], f"soak sample #{idx} elapsed_secs", failures)
+                if ops_v is not None and ts_v is not None:
+                    if last_ops is None or ops_v > last_ops:
+                        last_ops = ops_v
+                        stall_start_s = ts_v
+                    elif stall_start_s is not None:
+                        max_stall = max(max_stall, max(0.0, ts_v - stall_start_s))
+        details["max_stall_secs"] = max_stall
+        if max_stall > limits.max_stall_secs:
+            failures.append(f"soak progress stalled for {max_stall:.1f}s > max_stall_secs {limits.max_stall_secs:.1f}s")
+
+    return {"passed": not failures, "failures": failures, "details": details}

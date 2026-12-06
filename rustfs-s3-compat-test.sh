@@ -1078,6 +1078,50 @@ test_s3c1309() { bulk_delete_regression S3C-1309; }
 test_s3c1310() { bulk_delete_regression S3C-1310; }
 test_s3c1311() { bulk_delete_regression S3C-1311; }
 
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1419).
+# Invoked via --suite regressions or --cases S3C-1408,... without altering the
+# default catalogued case list checked by test_validation_s3_compatibility.py.
+S3_COMPAT_REGRESSION_ENTRIES=(
+  "S3C-1408:ConditionalIfMatchOnDeleteMarker:test_s3c1408"
+  "S3C-1409:PresignedPutHoistedMetaQuery:test_s3c1409"
+  "S3C-1410:ListObjectVersionsMultipartEtag:test_s3c1410"
+  "S3C-1411:DeleteObjectsLeadingSlashParity:test_s3c1411"
+  "S3C-1412:MultipartBadSha256Returns400:test_s3c1412"
+  "S3C-1413:ObjectLockQueryErrorParity:test_s3c1413"
+  "S3C-1414:DeleteUnsupportedQueryAndHealthBucket:test_s3c1414"
+  "S3C-1415:ListingPaginationEdgeCases:test_s3c1415"
+  "S3C-1416:CorsVaryOriginAndDateCompat:test_s3c1416"
+  "S3C-1417:ConditionalMpuCopyAndHeaders:test_s3c1417"
+  "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
+  "S3C-1419:KilledMultipartAbortable:test_s3c1419"
+)
+
+s3_compat_regression_case() {
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
+    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1"
+}
+
+test_s3c1408() { s3_compat_regression_case S3C-1408; }
+test_s3c1409() { s3_compat_regression_case S3C-1409; }
+test_s3c1410() { s3_compat_regression_case S3C-1410; }
+test_s3c1411() { s3_compat_regression_case S3C-1411; }
+test_s3c1412() { s3_compat_regression_case S3C-1412; }
+test_s3c1413() { s3_compat_regression_case S3C-1413; }
+test_s3c1414() { s3_compat_regression_case S3C-1414; }
+test_s3c1415() { s3_compat_regression_case S3C-1415; }
+test_s3c1416() { s3_compat_regression_case S3C-1416; }
+test_s3c1417() { s3_compat_regression_case S3C-1417; }
+test_s3c1418() { s3_compat_regression_case S3C-1418; }
+test_s3c1419() { s3_compat_regression_case S3C-1419; }
+
+run_s3_regression_cases() {
+  local entry cid cname fn
+  for entry in "${S3_COMPAT_REGRESSION_ENTRIES[@]}"; do
+    IFS=':' read -r cid cname fn <<<"${entry}"
+    run_test "${cid}" "${cname}" "${fn}"
+  done
+}
+
 run_all_tests() {
   run_test S3C-101 "CreateBucket"            test_s3c101
   run_test S3C-102 "HeadBucket"              test_s3c102
@@ -3965,7 +4009,7 @@ Usage: rustfs-s3-compat-test.sh [options]
 Options:
   --all-topologies           Run all three topologies in order
   --topology NAME            single-single | single-multi | multi-multi (repeatable)
-  --suite worm               Run only deep Object Lock cases S3C-602..605
+  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419)
   --cases ID[,ID...]         Run only these case ids (repeatable flag; commas or repeats)
   --version VER              RustFS release tag to test (default 1.0.0-rc.4-preview.1)
   --package-url URL          Direct .deb URL (overrides --version)
@@ -4015,7 +4059,8 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          *) die "unknown suite: $1 (supported: worm)" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419" ;;
+          *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift
         ;;
@@ -4164,6 +4209,9 @@ main() {
       run_test "${VALIDATION_CASE}" "BasicObjectRoundTrip" test_validation_s3_basic_object_round_trip
     else
       run_all_tests
+      if [ -n "${SELECTED_CASES}" ]; then
+        run_s3_regression_cases
+      fi
     fi
     if [ -n "${SELECTED_CASES}" ] && [ "${SCHEDULED}" -eq 0 ]; then
       FAIL=$((FAIL+1))
