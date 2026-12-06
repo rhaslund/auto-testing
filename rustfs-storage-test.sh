@@ -390,8 +390,20 @@ EOF
       [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "ILM warm tier ${ILM_TIER_ENDPOINT} not ready"
     fi
 
-    rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
-      || die "rc alias set failed for ${ENDPOINT}"
+    # Retry briefly after /minio/health/live returns 200 to absorb the fresh-format
+    # credential initialization window (5xx Service error).
+    local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
+    while :; do
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+        break
+      fi
+      if [ "${rc_try}" -ge "${rc_attempts}" ]; then
+        die "rc alias set failed for ${ENDPOINT} after ${rc_attempts} attempts"
+      fi
+      warn "rc alias set failed for ${ENDPOINT} (attempt ${rc_try}/${rc_attempts}); retrying in ${rc_delay}s"
+      rc_try=$((rc_try + 1))
+      sleep "${rc_delay}"
+    done
     export AWS_ACCESS_KEY_ID="${ACCESS_KEY}"
     export AWS_SECRET_ACCESS_KEY="${SECRET_KEY}"
     export AWS_DEFAULT_REGION="${REGION}"

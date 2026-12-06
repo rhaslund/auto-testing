@@ -3453,11 +3453,34 @@ test_aud103() {
   [ "${status}" = 403 ] || { echo "private object GET returned ${status}, expected 403"; return 1; }
   request_id="$(awk 'tolower($1) == "x-amz-request-id:" { sub(/\r$/, "", $2); print $2 }' "${headers}")"
   [ -n "${request_id}" ] || { echo "private object GET lacks a request ID"; return 1; }
-  wait_audit 1 "${request_id}" >/dev/null || { echo "denied GET audit did not arrive"; return 1; }
-  jq -es --arg id "${request_id}" --arg path "${denied_path}" '
-    [.[] | (.Records // [.])[] | select(.requestID == $id)]
-    | length == 1 and (.[0] | .api.name == "s3:GetObject" and .api.status_code == 403 and .requestPath == $path)
-  ' "${AUDIT_EVENTS}" >/dev/null || { echo "denied GET audit has the wrong count, operation, status or path"; return 1; }
+  wait_audit 1 "${request_id}" >/dev/null || { echo "denied GET audit did not arrive"; rm_bucket aud103-b1; return 1; }
+  # Inside the full tier suite the audit stream can carry a large backlog and
+  # concurrent appends may briefly expose a partial window; poll until the
+  # single-record assertion passes, then re-verify after a short settle tick so
+  # duplicate emission is still caught.
+  local aud_waited=0 aud_timeout="${AUD103_SETTLE_TIMEOUT:-30}" aud_interval="${AUD103_SETTLE_INTERVAL:-2}"
+  local aud_matched=0
+  local aud_jq='[.[] | (.Records // [.])[] | select(.requestID == $id)] | length == 1 and (.[0] | .api.name == "s3:GetObject" and .api.status_code == 403 and .requestPath == $path)'
+  while :; do
+    if jq -es --arg id "${request_id}" --arg path "${denied_path}" "${aud_jq}" "${AUDIT_EVENTS}" >/dev/null 2>&1; then
+      aud_matched=1
+      break
+    fi
+    if [ "${aud_waited}" -ge "${aud_timeout}" ]; then
+      break
+    fi
+    sleep "${aud_interval}"
+    aud_waited=$((aud_waited + aud_interval))
+  done
+  if [ "${aud_matched}" -eq 1 ] && [ "${aud_interval}" -gt 0 ]; then
+    sleep "${aud_interval}"
+    jq -es --arg id "${request_id}" --arg path "${denied_path}" "${aud_jq}" "${AUDIT_EVENTS}" >/dev/null 2>&1 || aud_matched=0
+  fi
+  if [ "${aud_matched}" -ne 1 ]; then
+    echo "denied GET audit has the wrong count, operation, status or path (request_id=${request_id}): $(grep -F "${request_id}" "${AUDIT_EVENTS}" 2>/dev/null | tail -5)"
+    rm_bucket aud103-b1
+    return 1
+  fi
   rm_bucket aud103-b1
 }
 

@@ -797,7 +797,7 @@ verify_data_readable() {
 verify_pools() {
   local expected="$1"
   local body code count nonactive
-  local attempt=0 max_attempts=12
+  local attempt=0 max_attempts="${RUSTFS_VERIFY_POOLS_ATTEMPTS:-48}"
   log "verifying pools via admin API (expect at least ${expected} active): GET ${API_ENDPOINT}/rustfs/admin/v3/pools/list"
   if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
   while :; do
@@ -827,6 +827,33 @@ verify_pools() {
   done
   log "pools OK: ${count} pools, all active"
   printf '%s' "${body}" | jq -r '.[] | "  pool id=\(.id) status=\(.status) decommission=\(.decommissionStatus) rebalance=\(.rebalanceStatus)"'
+}
+
+# Wait until an authenticated S3 request (signed ListBuckets) returns HTTP 200.
+# /minio/health/live can return 200 while a freshly started or restarted node
+# is still in startup_finalization, causing warp to abort immediately.
+wait_s3_ready() {
+  local timeout="${RUSTFS_WARP_READY_TIMEOUT:-240}"
+  local interval="${RUSTFS_WARP_READY_INTERVAL:-5}"
+  local waited=0 body code
+  log "waiting for authenticated S3 readiness (GET ${API_ENDPOINT}/, timeout=${timeout}s)"
+  if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
+  while :; do
+    body="$(admin_api GET "/" "")"
+    code="$(admin_api_code)"
+    if [ "${code}" = "200" ]; then
+      log "authenticated S3 endpoint ready (${API_ENDPOINT})"
+      return 0
+    fi
+    if [ "${waited}" -ge "${timeout}" ]; then
+      printf '\033[1;31m[ERROR]\033[0m authenticated S3 readiness timed out after %ss (last HTTP %s)\n' "${timeout}" "${code}" >&2
+      printf '%s\n' "${body}" >&2
+      die "authenticated S3 endpoint not ready: ${API_ENDPOINT}"
+    fi
+    warn "S3 endpoint not ready yet (HTTP ${code}, waited ${waited}/${timeout}s); retrying in ${interval}s"
+    sleep "${interval}"
+    waited=$((waited + interval))
+  done
 }
 
 # Preflight checks before running the workflow
@@ -987,6 +1014,8 @@ step3_write_data_with_node_outage() {
   local warp_log warp_pid outage_node="${NODES[${OUTAGE_NODE_INDEX}]}"
   local survived_a survived_b used_a used_b used_c waited=0 node_stopped=0 target_reached=0
 
+  wait_s3_ready
+
   warp_log="${WARP_LOG_FILE:-$(mktemp "${TMPDIR:-/tmp}/rustfs-warp.XXXXXX.log")}"
   log "starting warp writes (background), log: ${warp_log}"
   warp put --host "${API_ENDPOINT#http://}" \
@@ -1073,17 +1102,19 @@ step4_restart_node() {
   fi
   service_action start "${node}"
   wait_service_active "${node}"
-  # Bounded readiness: wait for the admin API to report an active pool.
-  local attempts=0
+  # Bounded readiness: wait for the admin API to report an active pool and for
+  # authenticated S3 requests to pass startup_finalization.
+  local attempts=0 max_attempts="${RUSTFS_VERIFY_POOLS_ATTEMPTS:-48}"
   while ! verify_pools 1 >/dev/null 2>&1; do
     attempts=$((attempts + 1))
-    if [ "${attempts}" -ge 12 ]; then
+    if [ "${attempts}" -ge "${max_attempts}" ]; then
       verify_pools 1   # final call fails loudly
     fi
-    log "cluster not ready yet (attempt ${attempts}/12); waiting 5s"
+    log "cluster not ready yet (attempt ${attempts}/${max_attempts}); waiting 5s"
     sleep 5
   done
-  log "${node} is back; cluster reports an active pool"
+  wait_s3_ready
+  log "${node} is back; cluster reports an active pool and S3 readiness"
 }
 
 step5_start_heal() {
