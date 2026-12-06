@@ -579,6 +579,17 @@ aws_run() {
         AWS_OUT='{"ETag":"\"e2\"","TagCount":1}'
       fi
       ;;
+    head-object)
+      if [ "$ver" = "ver-1" ]; then
+        if [ "$SCENARIO" = lost-after-restart ] && [ "$RESTARTED" -eq 1 ]; then
+          AWS_OUT='{"ETag":"\"e1\""}'
+        else
+          AWS_OUT='{"ETag":"\"e1\"","TagCount":2}'
+        fi
+      else
+        AWS_OUT='{"ETag":"\"e2\"","TagCount":1}'
+      fi
+      ;;
     get-object-tagging)
       AWS_OUT='{"TagSet":[{"Key":"k2","Value":"v2"},{"Key":"k1","Value":"v1"}]}'
       ;;
