@@ -10,6 +10,7 @@ from typing import Iterable
 CATALOG = Path(__file__).resolve().parents[2] / "validation-cases.json"
 IMMEDIATE_TRANSITION_CASE = "ilm.immediate-transition-and-restore"
 WORM_EXPIRATION_CASE = "ilm.worm-expiration"
+SCANNER_SKIP_TRANSITIONED_CASE = "ilm.scanner-skip-already-transitioned"
 
 
 def ilm_case_ids(module_id: str = "ilm-expiration") -> tuple[str, ...]:

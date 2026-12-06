@@ -15,7 +15,7 @@ import subprocess
 import tarfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 try:
     from .validation_heal.heal_probe import payload, require, save
@@ -111,6 +111,55 @@ def reconstruction_sources(drives, parity):
     require(1 <= keep < 3 and keep * drives < data <= (keep + 1) * drives,
             'unsupported reconstruction quorum geometry')
     return keep
+
+
+def verify_concurrent_delete_recovery(records_by_node, deleted_responses, surviving_reads, *, expected_surviving):
+    """Verify blank-drive auto-replacement completes cleanly after concurrent object deletion."""
+    require(isinstance(records_by_node, dict) and records_by_node,
+            'concurrent-delete verification requires replacement recovery records from every node')
+    require(isinstance(deleted_responses, dict) and deleted_responses,
+            'concurrent-delete verification requires 404 observations for deleted keys')
+    require(isinstance(expected_surviving, dict) and expected_surviving,
+            'concurrent-delete verification requires expected surviving object digests')
+    completed_nodes = []
+    for node, records in sorted(records_by_node.items()):
+        if isinstance(records, dict):
+            records = [records]
+        require(isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict),
+                f'replacement node {node} did not expose exactly one replacement recovery record')
+        record = records[0]
+        state = record.get('state')
+        require(state == 'completed',
+                f'replacement on {node} did not reach completed state (state={state!r})')
+        require(record.get('healing') is not True,
+                f'replacement on {node} remained stuck with healing=true after completion')
+        require(record.get('reason') is None,
+                f'replacement on {node} reported non-null failure reason: {record.get("reason")!r}')
+        completed_nodes.append(node)
+    verified_404 = []
+    for target, response in sorted(deleted_responses.items()):
+        require(isinstance(response, dict), f'invalid deleted-key response observation for {target!r}')
+        status = response.get('httpStatus')
+        code = response.get('code')
+        require(status == 404 and code in {None, 'NoSuchKey', 'NotFound', '404'},
+                f'concurrently deleted object {target!r} did not return 404 (status={status!r}, code={code!r})')
+        verified_404.append(target)
+    verified_surviving = []
+    for target, expected in sorted(expected_surviving.items()):
+        require(target in surviving_reads, f'missing surviving object readback for {target!r}')
+        observed = surviving_reads[target]
+        if isinstance(observed, (bytes, bytearray)):
+            observed = {'size': len(observed), 'sha256': hashlib.sha256(observed).hexdigest()}
+        require(isinstance(observed, dict)
+                and observed.get('size') == expected['size']
+                and observed.get('sha256') == expected['sha256'],
+                f'surviving object {target!r} is not bit-exact after concurrent delete during replacement heal')
+        verified_surviving.append(target)
+    return {
+        'completedNodes': completed_nodes,
+        'deletedKeys404': verified_404,
+        'survivingKeysBitExact': verified_surviving,
+    }
 
 
 class Case:
@@ -241,6 +290,104 @@ class Case:
                 require(len(body) == expected['size'] and hashlib.sha256(body).hexdigest() == expected['sha256'],
                         f'acknowledged object content differs: {key}')
                 self.record(label, {'node': name, 'key': key, **expected, 'contentVerified': True})
+
+    def replacement_status(self, names):
+        """Query /rustfs/admin/v4/heal/replacement-recovery across the cluster nodes."""
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+
+        opener = build_opener(ProxyHandler({}))
+        observed = {}
+        for name in names:
+            url = self.endpoint(name) + '/rustfs/admin/v4/heal/replacement-recovery'
+            signed = AWSRequest(
+                method='GET',
+                url=url,
+                data=b'',
+                headers={'x-amz-content-sha256': hashlib.sha256(b'').hexdigest()},
+            )
+            SigV4Auth(Credentials(self.access, self.secret), 's3', 'us-east-1').add_auth(signed)
+            outgoing = Request(url, headers=dict(signed.headers.items()), method='GET')
+            with opener.open(outgoing, timeout=5) as response:
+                body = json.loads(response.read().decode('utf-8'))
+            cluster = body.get('cluster', {})
+            require(response.status == 200 and cluster.get('definitive') is True
+                    and isinstance(cluster.get('records'), list),
+                    f'replacement recovery status on {name} is incomplete or non-definitive')
+            observed[name] = cluster['records']
+        return observed
+
+    def delete_live_objects(self, name, keys):
+        """Delete a subset of live objects and record their acknowledgement."""
+        client = self.s3(name)
+        deleted = []
+        for key in keys:
+            response = client.delete_object(Bucket=self.bucket, Key=key)
+            status = response.get('ResponseMetadata', {}).get('HTTPStatusCode', 200)
+            require(status in (200, 204), f'live object delete failed for {key}: HTTP {status}')
+            self.objects.pop(key, None)
+            deleted.append(key)
+            self.record('concurrent-delete-ack', {'node': name, 'key': key, 'httpStatus': status})
+        return deleted
+
+    def verify_deleted_objects_404(self, names, keys):
+        """Confirm every concurrently deleted key returns HTTP 404 across queried nodes."""
+        observations = {}
+        for name in names:
+            client = self.s3(name)
+            for key in keys:
+                try:
+                    response = client.get_object(Bucket=self.bucket, Key=key)
+                except Exception as exc:
+                    error = getattr(exc, 'response', {})
+                    status = error.get('ResponseMetadata', {}).get('HTTPStatusCode')
+                    code = error.get('Error', {}).get('Code')
+                    require(status == 404 and code in {None, 'NoSuchKey', 'NotFound', '404'},
+                            f'deleted object {key} on {name} did not return 404 (status={status!r}, code={code!r})')
+                    observations[f'{name}:{key}'] = {'httpStatus': status, 'code': code}
+                else:
+                    response['Body'].close()
+                    raise ValueError(f'deleted object {key} on {name} unexpectedly returned 200')
+        self.record('concurrent-delete-404', observations)
+        return observations
+
+    def concurrent_delete_during_repair(self, names, delete_keys, *, expected_surviving):
+        """Delete live objects during blank-drive auto-replacement and verify completion + data integrity."""
+        self.delete_live_objects(names[0], delete_keys)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            records = self.replacement_status(names)
+            if all(
+                len(rows) == 1 and rows[0].get('state') in {'completed', 'unrecoverable'}
+                for rows in records.values()
+            ):
+                break
+            require(time.monotonic() < deadline,
+                    'blank-drive auto-replacement did not finish after concurrent delete')
+            time.sleep(2)
+        deleted_responses = self.verify_deleted_objects_404(names, delete_keys)
+        surviving_reads = {}
+        for name in names:
+            client = self.s3(name)
+            for key in expected_surviving:
+                response = client.get_object(Bucket=self.bucket, Key=key)
+                with response['Body'] as stream:
+                    body = stream.read()
+                surviving_reads[f'{name}:{key}'] = {
+                    'size': len(body),
+                    'sha256': hashlib.sha256(body).hexdigest(),
+                }
+        expanded_expected = {
+            f'{name}:{key}': expected
+            for name in names
+            for key, expected in expected_surviving.items()
+        }
+        proof = verify_concurrent_delete_recovery(
+            records, deleted_responses, surviving_reads, expected_surviving=expanded_expected,
+        )
+        self.record('concurrent-delete-recovery-proof', proof)
+        return proof
 
     def stop(self, names):
         for name in names:

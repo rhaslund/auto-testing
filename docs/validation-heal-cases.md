@@ -1104,12 +1104,12 @@ Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>`
 
 ## E06: heal.replacement-auto-rebuild
 
-Topologies: H1,H2. Branches: replacement-unversioned, replacement-versioned-marker.
+Topologies: H1,H2. Branches: replacement-unversioned, replacement-versioned-marker, replacement-concurrent-delete.
 
 1. Enable replacement auto-heal; REPLACE injects an empty logical disk, and the old disk's backup is unreachable to the service; save the new UUID/slot.
 2. After restart/acceptance, do not send an Admin heal and do not read the target; query only BACKGROUND/REPLACEMENT, logs, and PHYSICAL.
-3. From the replacement generation, ready, and responsibility-completion state, correlate the shard-repair timeline of every manifest object/version.
-4. VERIFY only after every target shard has actually been rebuilt; service ready, a counter reset, or an empty queue must not end the run early.
+3. From the replacement generation, ready, and responsibility-completion state, correlate the shard-repair timeline of every manifest object/version; for `replacement-concurrent-delete` (`rustfs/rustfs#9918`), delete a subset of live objects while automatic replacement heal is active and verify the replacement completes cleanly (`state=completed`, never stuck `healing=true` or `unrecoverable`).
+4. VERIFY only after every surviving target shard has actually been rebuilt and concurrently deleted keys return 404; service ready, a counter reset, or an empty queue must not end the run early.
 
 Operations: [SEED_DB](validation-heal-operations.md#SEED_DB) → [SEED_DV](validation-heal-operations.md#SEED_DV) → [CONFIG](validation-heal-operations.md#CONFIG) → [REPLACE](validation-heal-operations.md#REPLACE) → [FORMAT](validation-heal-operations.md#FORMAT) → [REPLACEMENT](validation-heal-operations.md#REPLACEMENT) → [BACKGROUND](validation-heal-operations.md#BACKGROUND) → [PHYSICAL](validation-heal-operations.md#PHYSICAL) → [VERIFY](validation-heal-operations.md#VERIFY)
 

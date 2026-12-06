@@ -102,8 +102,8 @@ class HealContractTest(unittest.TestCase):
         inventory = cases()
         plan = compile_plan(inventory, TOPOLOGIES, "manual-heal-unit-test")
         self.assertEqual(len(inventory), 84)
-        self.assertEqual(sum(len(item["variants"]) for item in inventory), 302)
-        self.assertEqual(plan["branchTemplateCount"], 534)
+        self.assertEqual(sum(len(item["variants"]) for item in inventory), 303)
+        self.assertEqual(plan["branchTemplateCount"], 536)
         self.assertEqual(len(plan["nonApplicableCombinations"]), 4)
         self.assertFalse(plan["automaticExecution"])
         self.assertFalse(plan["livePassClaimed"])
@@ -4026,6 +4026,12 @@ class HealWholeDriveReplacementTest(unittest.TestCase):
             running = {**row, "state": "running", "verifiedAt": None}
             replacement.generation([running], endpoint, 100, original=binding)
             with self.assertRaisesRegex(ValueError, "not completed"): replacement.generation([running], endpoint, 100, completed=True)
+            stuck_healing = {**row, "healing": True}
+            with self.assertRaisesRegex(ValueError, "stuck healing"):
+                replacement.generation([stuck_healing], endpoint, 100, original=binding, completed=True)
+            unrecoverable = {**row, "state": "unrecoverable", "verifiedAt": None}
+            with self.assertRaisesRegex(ValueError, "unrecoverable"):
+                replacement.generation([unrecoverable], endpoint, 100, original=binding)
 
     def test_automatic_replacement_requires_every_peer_and_stable_completed_generation(self):
         endpoint = "/private/new/data"
@@ -4051,7 +4057,96 @@ class HealWholeDriveReplacementTest(unittest.TestCase):
         self.assertEqual(config["RUSTFS_HEAL_MRF_ENABLE"], "false")
         self.assertEqual(config["RUSTFS_SCANNER_ENABLED"], "false")
         self.assertEqual(config["RUSTFS_HEAL_INTERVAL_SECS"], "10")
+        self.assertIn("replacement-concurrent-delete", replacement.AUTOMATIC_BRANCHES)
         self.assertEqual(list(replacement.AUTOMATIC_BRANCHES), select("E06")[0]["variants"])
+
+    def test_automatic_replacement_concurrent_delete_completes_without_healing_or_unrecoverable(self):
+        endpoint = "/private/new/data"
+        running_row = {
+            "taskId": "12345678-1234-4234-8234-123456789abc",
+            "generation": "12345678-1234-4234-8234-123456789abc",
+            "setDiskId": "pool_0_set_0",
+            "targetSlots": [endpoint],
+            "state": "running",
+            "healing": True,
+            "reason": None,
+            "verifiedAt": None,
+        }
+        completed_row = {
+            **running_row,
+            "state": "completed",
+            "healing": False,
+            "verifiedAt": 101,
+        }
+        running = {"node1": [running_row], "node2": [copy.deepcopy(running_row)]}
+        complete = {"node1": [completed_row], "node2": [copy.deepcopy(completed_row)]}
+        deleted = []
+
+        def do_delete(_observed, original):
+            deleted.append(original["taskId"])
+            return {"deletedKeys": ["gone.bin"]}
+
+        with patch("scripts.validation_heal.replacement.replacement_records", side_effect=[running, complete, complete, complete]), \
+             patch("scripts.validation_heal.replacement.time.sleep"), \
+             patch("scripts.validation_heal.replacement.time.monotonic", return_value=0), \
+             patch("scripts.validation_heal.replacement.time.time", return_value=102):
+            proof = replacement.automatic_completion(None, None, endpoint, 100, concurrent_delete=do_delete)
+        self.assertEqual(deleted, ["12345678-1234-4234-8234-123456789abc"])
+        self.assertEqual(proof["concurrentDelete"], {"deletedKeys": ["gone.bin"]})
+
+        stuck_complete = copy.deepcopy(complete)
+        stuck_complete["node1"][0]["healing"] = True
+        with patch("scripts.validation_heal.replacement.replacement_records", side_effect=[running, stuck_complete]), \
+             patch("scripts.validation_heal.replacement.time.sleep"), \
+             patch("scripts.validation_heal.replacement.time.monotonic", return_value=0), \
+             patch("scripts.validation_heal.replacement.time.time", return_value=102), \
+             self.assertRaisesRegex(ValueError, "stuck healing"):
+            replacement.automatic_completion(None, None, endpoint, 100, concurrent_delete=do_delete)
+
+    def test_physical_rebuild_allows_deleted_prefixes_and_rejects_retained_deleted_shards(self):
+        members = ["u0", "u1", "u2", "u3"]
+        old_fmt = {"format": "xl", "id": "pool", "xl": {"this": "u3", "sets": [members]}}
+        new_fmt = {"format": "xl", "id": "pool", "xl": {"this": "u4", "sets": [["u0", "u1", "u2", "u4"]]}}
+
+        def node_snap(disk3_uuid, *, include_deleted=True, include_surviving=True):
+            files_list = []
+            for key, prefix_keep in (("bucket/keep.bin", include_surviving), ("bucket/gone.bin", include_deleted)):
+                if not prefix_keep:
+                    continue
+                files_list.append({
+                    "disk": 3,
+                    "path": f"{key}/xl.meta",
+                    "sha256": "m" * 64,
+                    "size": 64,
+                    "metadata": {"versions": [{"versionId": None, "role": "data", "erasure": {"index": 3}}]},
+                })
+                files_list.append({
+                    "disk": 3,
+                    "path": f"{key}/gen/part.1",
+                    "sha256": "p" * 64,
+                    "size": 128,
+                })
+            return {
+                "node1": {
+                    "formats": [
+                        {"disk": idx, "value": {**old_fmt, "xl": {**old_fmt["xl"], "this": disk3_uuid if idx == 3 else f"u{idx}",
+                                                                  "sets": [["u0", "u1", "u2", disk3_uuid]]}}}
+                        for idx in range(4)
+                    ],
+                    "files": files_list,
+                }
+            }
+
+        before = node_snap("u3", include_deleted=True, include_surviving=True)
+        after_clean = node_snap("u4", include_deleted=False, include_surviving=True)
+        after_clean["node1"]["formats"][3]["value"] = new_fmt
+        proof = replacement.physical_rebuild(before, after_clean, ("node1", 3), deleted_prefixes=("bucket/gone.bin/",))
+        self.assertEqual(proof["newDiskUUID"], "u4")
+
+        after_retained = node_snap("u4", include_deleted=True, include_surviving=True)
+        after_retained["node1"]["formats"][3]["value"] = new_fmt
+        with self.assertRaisesRegex(ValueError, "retained physical files"):
+            replacement.physical_rebuild(before, after_retained, ("node1", 3), deleted_prefixes=("bucket/gone.bin/",))
 
     def test_remote_replacement_module_initializes_and_all_source_branches_remain(self):
         import sys

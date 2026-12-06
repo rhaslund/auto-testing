@@ -1843,13 +1843,14 @@
       "id": "heal.replacement-auto-rebuild",
       "variants": [
         "replacement-unversioned",
-        "replacement-versioned-marker"
+        "replacement-versioned-marker",
+        "replacement-concurrent-delete"
       ],
       "steps": [
         "Enable replacement auto-heal; REPLACE injects an empty logical disk, and the old disk's backup is unreachable to the service; save the new UUID/slot.",
         "After restart/acceptance, do not send an Admin heal and do not read the target; query only BACKGROUND/REPLACEMENT, logs, and PHYSICAL.",
-        "From the replacement generation, ready, and responsibility-completion state, correlate the shard-repair timeline of every manifest object/version.",
-        "VERIFY only after every target shard has actually been rebuilt; service ready, a counter reset, or an empty queue must not end the run early."
+        "From the replacement generation, ready, and responsibility-completion state, correlate the shard-repair timeline of every manifest object/version; for replacement-concurrent-delete, delete a live subset while automatic heal is running and confirm completion without healing=true or unrecoverable states.",
+        "VERIFY only after every surviving target shard has actually been rebuilt and concurrently deleted keys return 404; service ready, a counter reset, or an empty queue must not end the run early."
       ],
       "commands": [
         "SEED_DB",

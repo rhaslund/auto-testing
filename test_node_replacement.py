@@ -11,7 +11,17 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts.node_replacement import Case, LABEL, archive_files, cleanup, reconstruction_sources, shard_manifest, system_metadata_manifest, topology
+from scripts.node_replacement import (
+    Case,
+    LABEL,
+    archive_files,
+    cleanup,
+    reconstruction_sources,
+    shard_manifest,
+    system_metadata_manifest,
+    topology,
+    verify_concurrent_delete_recovery,
+)
 from scripts import node_replacement_node as node
 
 
@@ -304,6 +314,99 @@ class ReplacementEvidenceTests(unittest.TestCase):
             self.assertEqual(run_calls[1][:2], ["docker", "build"])
             workflow = (Path(__file__).resolve().parent / ".github/workflows/rustfs-node-replacement-test.yml").read_text()
             self.assertIn("default: 'latest'", workflow)
+
+    def test_concurrent_delete_recovery_accepts_completed_404_and_bit_exact_survivors(self):
+        surviving_bytes = b"surviving-payload-9918"
+        expected_surviving = {
+            "node1:keep.bin": {"size": len(surviving_bytes), "sha256": hashlib.sha256(surviving_bytes).hexdigest()},
+            "node2:keep.bin": {"size": len(surviving_bytes), "sha256": hashlib.sha256(surviving_bytes).hexdigest()},
+        }
+        records = {
+            "node1": [{"state": "completed", "healing": False, "reason": None}],
+            "node2": [{"state": "completed", "healing": False, "reason": None}],
+        }
+        deleted = {
+            "node1:gone.bin": {"httpStatus": 404, "code": "NoSuchKey"},
+            "node2:gone.bin": {"httpStatus": 404, "code": "NoSuchKey"},
+        }
+        surviving = {
+            "node1:keep.bin": surviving_bytes,
+            "node2:keep.bin": {"size": len(surviving_bytes), "sha256": hashlib.sha256(surviving_bytes).hexdigest()},
+        }
+        proof = verify_concurrent_delete_recovery(records, deleted, surviving, expected_surviving=expected_surviving)
+        self.assertEqual(proof["completedNodes"], ["node1", "node2"])
+        self.assertEqual(proof["deletedKeys404"], ["node1:gone.bin", "node2:gone.bin"])
+        self.assertEqual(proof["survivingKeysBitExact"], ["node1:keep.bin", "node2:keep.bin"])
+
+    def test_concurrent_delete_recovery_rejects_stuck_healing_unrecoverable_200_and_corruption(self):
+        surviving_bytes = b"surviving-payload-9918"
+        expected_surviving = {
+            "node1:keep.bin": {"size": len(surviving_bytes), "sha256": hashlib.sha256(surviving_bytes).hexdigest()},
+        }
+        base_records = {"node1": [{"state": "completed", "healing": False, "reason": None}]}
+        base_deleted = {"node1:gone.bin": {"httpStatus": 404, "code": "NoSuchKey"}}
+        base_surviving = {"node1:keep.bin": surviving_bytes}
+
+        for bad_record in (
+            {"state": "completed", "healing": True, "reason": None},
+            {"state": "unrecoverable", "healing": False, "reason": None},
+            {"state": "running", "healing": True, "reason": None},
+            {"state": "completed", "healing": False, "reason": "missing_object"},
+        ):
+            with self.subTest(bad_record=bad_record), self.assertRaises(ValueError):
+                verify_concurrent_delete_recovery(
+                    {"node1": [bad_record]}, base_deleted, base_surviving, expected_surviving=expected_surviving,
+                )
+
+        for bad_deleted in (
+            {"node1:gone.bin": {"httpStatus": 200, "code": None}},
+            {"node1:gone.bin": {"httpStatus": 500, "code": "InternalError"}},
+        ):
+            with self.subTest(bad_deleted=bad_deleted), self.assertRaises(ValueError):
+                verify_concurrent_delete_recovery(
+                    base_records, bad_deleted, base_surviving, expected_surviving=expected_surviving,
+                )
+
+        for bad_surviving in ({}, {"node1:keep.bin": b"corrupted-payload"}):
+            with self.subTest(bad_surviving=bad_surviving), self.assertRaises(ValueError):
+                verify_concurrent_delete_recovery(
+                    base_records, base_deleted, bad_surviving, expected_surviving=expected_surviving,
+                )
+
+    def test_case_concurrent_delete_during_repair_orchestration(self):
+        surviving_bytes = b"surviving-during-repair"
+        with tempfile.TemporaryDirectory() as root:
+            case = Case("image", Path(root), 30)
+            case.objects = {
+                "gone.bin": {"size": 4, "sha256": hashlib.sha256(b"gone").hexdigest()},
+                "keep.bin": {"size": len(surviving_bytes), "sha256": hashlib.sha256(surviving_bytes).hexdigest()},
+            }
+            client = Mock()
+            client.delete_object.return_value = {"ResponseMetadata": {"HTTPStatusCode": 204}}
+            not_found = RuntimeError("missing")
+            not_found.response = {"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchKey"}}
+
+            def fake_get(*, Bucket, Key):
+                if Key == "gone.bin":
+                    raise not_found
+                return {"Body": io.BytesIO(surviving_bytes)}
+
+            client.get_object.side_effect = fake_get
+            case.s3 = lambda name: client
+            case.replacement_status = Mock(side_effect=[
+                {"node1": [{"state": "running", "healing": True, "reason": None}]},
+                {"node1": [{"state": "completed", "healing": False, "reason": None}]},
+            ])
+            with patch("scripts.node_replacement.time.sleep"):
+                proof = case.concurrent_delete_during_repair(
+                    ["node1"],
+                    ["gone.bin"],
+                    expected_surviving={"keep.bin": case.objects["keep.bin"]},
+                )
+            self.assertEqual(proof["completedNodes"], ["node1"])
+            self.assertEqual(proof["deletedKeys404"], ["node1:gone.bin"])
+            self.assertEqual(proof["survivingKeysBitExact"], ["node1:keep.bin"])
+            self.assertNotIn("gone.bin", case.objects)
 
 
 if __name__ == "__main__":

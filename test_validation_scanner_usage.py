@@ -29,7 +29,14 @@ from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError
 from scripts.validation_scanner_usage.contracts import CASES, assertion_id, catalog_module, select_cases
 from scripts.validation_scanner_usage.cycle import CycleTracker
 from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
-from scripts.validation_scanner_usage.native import run_native
+from scripts.validation_scanner_usage.native import (
+    NATIVE_TEST_BINDINGS,
+    evaluate_native_assertion,
+    expected_native_test,
+    native_test_command,
+    run_native,
+    validate_native_binding,
+)
 from scripts.validation_scanner_usage.runner import execute_case, Fixture, main, PublicProbe, render_report
 
 ROOT = Path(__file__).resolve().parent
@@ -1019,12 +1026,12 @@ class RegistrationTests(unittest.TestCase):
                 results = [execute_case(case, directory, options(execution="native", endpoints=[]), PROVENANCE, client_factory=client)
                            for case in select_cases("all")]
                 client.assert_not_called()
-            self.assertEqual(len(results), 23)
+            self.assertEqual(len(results), 24)
             self.assertTrue(all(result["verdict"] == "BLOCKED" for result in results))
             self.assertTrue(all(result["profile"] == "native-test" and result["hit_count"] == 0 for result in results))
             self.assertTrue(all(result["cleanup_status"] == "PASS" for result in results))
             self.assertTrue(all(assertion["status"] == "BLOCKED" for result in results for assertion in result["assertions"]))
-            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 23)
+            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 24)
 
     def test_usage_rows_are_registered_without_rewriting_source_counts(self):
         catalog = json.loads((ROOT / "validation-cases.json").read_text())
@@ -1042,7 +1049,7 @@ class RegistrationTests(unittest.TestCase):
             [case["id"] for module in catalog_modules(catalog) for case in module["cases"]],
             source_and_local_ids,
         )
-        self.assertEqual(len(select_cases("all")), 23)
+        self.assertEqual(len(select_cases("all")), 24)
         self.assertEqual([case.number for case in select_cases("blackbox")], [1, 20])
         self.assertNotIn(CASES[0].id, [case for case, _ in sweepable_cases(catalog)])
         self.assertEqual(select_validation_cases(catalog, case=CASES[0].id), [(CASES[0].id, "scanner-usage-regressions")])
@@ -1065,8 +1072,88 @@ class RegistrationTests(unittest.TestCase):
                                   "--cases", "all", "--artifacts-dir", str(destination),
                                   "--candidate-manifest", str(Path(directory) / "not-a-manifest")], 10)
             self.assertEqual(result["exit_code"], 0, result)
-            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 23)
+            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 24)
             self.assertFalse(destination.exists())
+
+    def test_usage_24_contract_oracle_and_native_command_binding(self):
+        case, = select_cases("USAGE-24")
+        self.assertEqual(case.id, "scanner.usage-24-local-checkpoint-retry-bucket")
+        self.assertEqual(case.design_id, "USAGE-24")
+        expected_test = "scanner_io::tests::checkpoint_owner::local_worker_checkpoint_retry_bucket_requeues_and_converges"
+        self.assertEqual(expected_native_test(case), expected_test)
+        self.assertEqual(NATIVE_TEST_BINDINGS["USAGE-24"]["crate"], "rustfs-scanner")
+
+        binary = Path("/opt/rustfs-scanner")
+        self.assertEqual(
+            native_test_command(binary, expected_test, list_only=True),
+            ["/opt/rustfs-scanner", expected_test, "--exact", "--list"],
+        )
+        self.assertEqual(
+            native_test_command(binary, expected_test),
+            ["/opt/rustfs-scanner", expected_test, "--exact", "--show-output", "--test-threads=1"],
+        )
+
+        validate_native_binding(case, expected_test)
+        validate_native_binding(case, "local_worker_checkpoint_retry_bucket_requeues_and_converges")
+        with self.assertRaises(ProbeError) as mismatch:
+            validate_native_binding(case, "scanner_io::tests::checkpoint_owner::other_test")
+        self.assertEqual(mismatch.exception.verdict, "UNSUPPORTED")
+
+        evaluate_native_assertion(
+            case,
+            "USAGE-24-A01",
+            {"snapshot_complete": True, "hard_failures": 0, "bucket_completed": True},
+        )
+        for bad_evidence in (
+            {"snapshot_complete": False, "hard_failures": 0, "bucket_completed": True},
+            {"snapshot_complete": True, "hard_failures": 1, "bucket_completed": True},
+            {"snapshot_complete": True, "hard_failures": True, "bucket_completed": True},
+            {"snapshot_complete": True, "hard_failures": 0, "bucket_completed": False},
+        ):
+            with self.subTest(bad_evidence=bad_evidence), self.assertRaises(ProbeError) as error:
+                evaluate_native_assertion(case, "USAGE-24-A01", bad_evidence)
+            self.assertEqual(error.exception.verdict, "FAIL")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "rustfs-scanner"
+            payload = {
+                "case_id": "USAGE-24",
+                "assertion_id": "USAGE-24-A01",
+                "status": "PASS",
+                "evidence": {"snapshot_complete": True, "hard_failures": 0, "bucket_completed": True},
+            }
+            cleanup_payload = {"case_id": "USAGE-24", "status": "PASS"}
+            fake_bin.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"if '--list' in sys.argv:\n"
+                f"    print({(expected_test + ': test')!r})\n"
+                f"else:\n"
+                f"    print('running 1 test')\n"
+                f"    print({('test ' + expected_test + ' ... ok')!r})\n"
+                f"    print({('usage_assertion: ' + json.dumps(payload))!r})\n"
+                f"    print({('usage_cleanup: ' + json.dumps(cleanup_payload))!r})\n"
+                f"    print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out;')\n"
+            )
+            fake_bin.chmod(0o700)
+            manifest = {
+                "schema_version": 1,
+                "source_commit": PROVENANCE["source_commit"],
+                "cases": {
+                    "USAGE-24": {
+                        "tests": [{
+                            "binary": str(fake_bin),
+                            "binary_sha256": sha256(fake_bin),
+                            "test": expected_test,
+                            "assertions": ["USAGE-24-A01"],
+                        }]
+                    }
+                },
+            }
+            result = execute_case(case, root / "artifacts", options(execution="native", endpoints=[]), PROVENANCE,
+                                  native_manifest=manifest)
+            self.assertEqual(result["verdict"], "PASS", result)
+            self.assertEqual(result["assertions"][0]["native_evidence"][0]["hard_failures"], 0)
 
 
 if __name__ == "__main__":

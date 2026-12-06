@@ -1,6 +1,6 @@
 # Scanner usage regression suite
 
-This suite registers the twenty USAGE acceptance contracts from backlog issue #3178, the local-drive retirement regression from rustfs/rustfs#9469 and the Helm checkpoint restore regression from rustfs/rustfs#9672. Native assertions require an executable candidate binding. USAGE-22 runs in its own Kubernetes namespace.
+This suite registers the twenty USAGE acceptance contracts from backlog issue #3178, the local-drive retirement regression from rustfs/rustfs#9469, the Helm checkpoint restore regression from rustfs/rustfs#9672, the remote-progress local-epoch regression, and the local checkpoint retry-bucket recovery regression from rustfs/rustfs#9934. Native assertions require an executable candidate binding. USAGE-22 runs in its own Kubernetes namespace.
 
 The public S3 probes run against **explicitly configured endpoints**. They leave the deployment, scanner settings, nodes, VM locks and system metadata alone. They create random `usage-<run-id>-*` buckets and delete only buckets that this invocation successfully created. `owned-buckets.json`
 retains the exact names and create intents if cleanup fails. A separate
@@ -210,8 +210,11 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-21 | None | Local wrapper identity at distributed startup, recovery after retirement and exact durable totals |
 | USAGE-22 | Read the first converged usage after a large checkpoint restore | Standalone Helm pod, read-only root and a seeded data volume |
 | USAGE-23 | None | Signed remote scanner progress across worker and leader local publication epochs |
+| USAGE-24 | None | Requeue and converge a bucket classified as RetryBucket during local worker checkpoint recovery |
 
 Run USAGE-23 with `--execution native --cases USAGE-23`. Bind `USAGE-23-A01` to the exact candidate scanner test `remote_scanner::stream::tests::durable_progress::durable_progress_requires_negotiation_exact_scope_mac_and_eof`. The test feeds signed receipts through the production receiver and checks that valid partial progress is accepted with and without a companion observation. It also checks that a companion observation with a different epoch than the receipt is rejected. The receiver fixture uses in-memory streams.
+
+Run USAGE-24 with `--execution native --cases USAGE-24`. Bind `USAGE-24-A01` to the exact `rustfs-scanner` test `scanner_io::tests::checkpoint_owner::local_worker_checkpoint_retry_bucket_requeues_and_converges`. The test exercises local worker checkpoint recovery when a bucket enters `RetryBucket`, verifies that the bucket is requeued and completed across rounds with `snapshot_complete=true`, `hard_failures=0`, and `bucket_completed=true`, and emits the assertion and cleanup milestones.
 
 Bind `USAGE-21-A01` to `scanner_io::tests::local_drive_recovery::issue_9469_recovers_retired_wrapper_before_first_object` in the candidate's `rustfs-scanner` test binary. The test replaces the retired wrapper with one that has the same persisted format identity. It requires two total attempts, reloads a completed bucket cache with three objects and 21 logical bytes, and emits the cleanup milestone after removing its temporary data.
 

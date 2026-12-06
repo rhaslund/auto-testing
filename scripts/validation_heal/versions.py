@@ -836,7 +836,7 @@ def run_topology(args, topology, nodes, fixture):
     if args.case_id == "heal.disk-replacement-formatted":
         branches = [branch for branch in REPLACEMENT_BRANCHES if (branch == "new-disk-data") == (fixture == "DB")]
     if args.case_id == "heal.replacement-auto-rebuild":
-        branches = [branch for branch in AUTO_REPLACEMENT_BRANCHES if (branch == "replacement-unversioned") == (fixture == "DB")]
+        branches = [branch for branch in AUTO_REPLACEMENT_BRANCHES if (branch != "replacement-versioned-marker") == (fixture == "DB")]
     if target_restart:
         branches = [branch for index, branch in enumerate(BRANCHES[args.case_id]) if (index == 0) == (fixture == "DB")]
     result = {"topology": topology, "fixture": fixture, "verdict": "RUNNING", "branches": {}, "cleanup": "PENDING"}

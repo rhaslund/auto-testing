@@ -38,16 +38,20 @@ from ilm_timing import (
     time_budget,
 )
 from oracles import (
+    evaluate_scanner_skip_already_transitioned,
     require_exact_version_ids,
     require_scanner_disabled,
     require_single_latest_marker,
     scanner_node_configuration_matches,
+    verify_lifecycle_reevaluation,
+    verify_transitioned_skip_cycles,
     version_inventory,
 )
 
 from case_plan import (
     ILM_SELECTABLE_CASE_IDS as CASE_IDS,
     IMMEDIATE_TRANSITION_CASE,
+    SCANNER_SKIP_TRANSITIONED_CASE,
     WORM_EXPIRATION_CASE,
     ilm_harness_scored_cases,
 )
@@ -395,6 +399,24 @@ class IlmHarness:
                     f"raw S3 {method} request failed with HTTP {exc.code}: "
                     f"{response_body.decode('utf-8', errors='replace')[:500]}"
                 ) from exc
+
+    def admin_datausageinfo(self, case_id: str, name: str) -> dict[str, Any]:
+        """Fetch and record the cluster Admin data usage snapshot."""
+        url = f"{self.args.endpoint.rstrip('/')}/rustfs/admin/v3/datausageinfo"
+        headers = {"x-amz-content-sha256": hashlib.sha256(b"").hexdigest()}
+        signed = AWSRequest(method="GET", url=url, data=b"", headers=headers)
+        SigV4Auth(
+            Credentials(self.args.access_key, self.args.secret_key),
+            "s3",
+            self.args.region,
+        ).add_auth(signed)
+        outgoing = urllib_request.Request(url, headers=dict(signed.headers.items()), method="GET")
+        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+        with time_budget(self.args.request_timeout, "Admin datausageinfo request", TimeoutError):
+            with opener.open(outgoing, timeout=self.args.request_timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        self.save_json(case_id, name, payload)
+        return payload
 
     def configure_rc(self) -> None:
         requested_rc_bin = self.rc_bin
@@ -2352,6 +2374,243 @@ class IlmHarness:
             raise cleanup_error
         return evidence
 
+    def case_scanner_skip_already_transitioned(self, case_id: str, bucket: str) -> list[str]:
+        if self.tier_client is None:
+            raise RuntimeError(
+                "scanner-skip-already-transitioned requires tier endpoint and credentials"
+            )
+        digest = hashlib.sha256(
+            f"{self.args.run_id}:{case_id}".encode("utf-8")
+        ).hexdigest()[:12]
+        tier_name = f"RVS{digest.upper()}"
+        tier_bucket = f"rv-skip-tier-{digest}"
+        keys = ["transition/cold-0.bin", "transition/cold-1.bin"]
+        payloads = {
+            key: (f"rustfs-skip-{idx}-".encode("utf-8") * 2048) + secrets.token_bytes(16)
+            for idx, key in enumerate(keys)
+        }
+        expected_bytes = sum(len(body) for body in payloads.values())
+        tier_created = False
+        tier_added = False
+        evidence: list[str] = []
+        phase = "remote-tier-bucket-create"
+        primary_error: Exception | None = None
+        primary_phase = ""
+        cleanup_error: Exception | None = None
+        cleanup_phase = ""
+        try:
+            self.tier_client.create_bucket(Bucket=tier_bucket)
+            tier_created = True
+            phase = "tier-add"
+            add = self.rc_command(
+                case_id,
+                "tier-add",
+                [
+                    "ilm", "tier", "add", "rustfs", tier_name, self.rc_alias,
+                    "--endpoint", self.args.tier_endpoint,
+                    "--access-key", self.args.tier_access_key,
+                    "--secret-key", self.args.tier_secret_key,
+                    "--bucket", tier_bucket,
+                ],
+                secrets_to_redact=(self.args.tier_secret_key,),
+            )
+            tier_added = add.returncode == 0
+            evidence.append(str(self.evidence_path(case_id, "tier-add.json").relative_to(self.evidence_dir)))
+
+            phase = "source-put"
+            for key, body in payloads.items():
+                self.client.put_object(Bucket=bucket, Key=key, Body=body)
+            transition_only = {
+                "Rules": [{
+                    "ID": "transition-only",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "transition/"},
+                    "Transitions": [{"Days": 1, "StorageClass": tier_name}],
+                }]
+            }
+            phase = "lifecycle-transition-only"
+            evidence.extend(self.put_lifecycle(case_id, bucket, transition_only))
+            self.confirm_configuration(case_id, bucket, transition_only)
+
+            def all_transitioned() -> tuple[bool, Any]:
+                observed: dict[str, Any] = {}
+                for key in keys:
+                    head = self.client.head_object(Bucket=bucket, Key=key)
+                    storage_class = head.get("StorageClass") or head.get("storage-class")
+                    observed[key] = storage_class
+                    if str(storage_class or "").upper() != tier_name:
+                        return False, observed
+                return True, observed
+
+            phase = "transition-wait"
+            self.wait_until(
+                case_id,
+                "objects to transition to cold tier",
+                all_transitioned,
+                timeout=max(self.args.timeout, self.args.debug_day_seconds * 18),
+            )
+
+            phase = "steady-cycles"
+            steady_before = self.rc_scanner_status(case_id, "scanner-steady-before.json")
+            usage_before = self.admin_datausageinfo(case_id, "usage-steady-before.json")
+            progress = CycleProgress()
+            progress.observe(steady_before)
+
+            def wait_steady_cycles() -> tuple[bool, Any]:
+                cluster = self.rc_scanner_status(case_id, "scanner-steady-latest.json")
+                cycles = progress.observe(cluster)
+                return cycles >= 2, {"cycles": cycles}
+
+            self.wait_until(
+                case_id,
+                "two consecutive scanner cycles on already-transitioned objects",
+                wait_steady_cycles,
+                timeout=max(self.args.timeout, self.args.scanner_cycle_seconds * 12),
+            )
+            steady_after = self.rc_scanner_status(case_id, "scanner-steady-after.json")
+            usage_after = self.admin_datausageinfo(case_id, "usage-steady-after.json")
+            steady_verdict = verify_transitioned_skip_cycles(
+                steady_before,
+                steady_after,
+                usage_before=usage_before,
+                usage_after=usage_after,
+                bucket=bucket,
+                expected_objects=len(keys),
+                expected_bytes=expected_bytes,
+                max_checked_delta=0,
+            )
+
+            phase = "restore-reevaluation"
+            restore_before = steady_after
+            self.rc_command(
+                case_id,
+                "tier-restore",
+                ["ilm", "restore", f"{self.rc_alias}/{bucket}/{keys[0]}", "--days", "1", "--force"],
+            )
+            restore_progress = CycleProgress()
+            restore_progress.observe(restore_before)
+            self.wait_until(
+                case_id,
+                "scanner cycle after restore request",
+                lambda: (
+                    restore_progress.observe(
+                        self.rc_scanner_status(case_id, "scanner-restore-latest.json")
+                    ) >= 1,
+                    {},
+                ),
+                timeout=max(self.args.timeout, self.args.scanner_cycle_seconds * 10),
+            )
+            restore_after = self.rc_scanner_status(case_id, "scanner-restore-after.json")
+            restore_verdict = verify_lifecycle_reevaluation(
+                restore_before, restore_after, trigger="restore"
+            )
+
+            phase = "expiration-rule-reevaluation"
+            expiry_before = restore_after
+            days = self.prepared_days(self.args.setup_budget)
+            with_expiration = {
+                "Rules": [{
+                    "ID": "transition-and-expire",
+                    "Status": "Enabled",
+                    "Filter": {"Prefix": "transition/"},
+                    "Transitions": [{"Days": 1, "StorageClass": tier_name}],
+                    "Expiration": {"Days": days},
+                }]
+            }
+            evidence.extend(self.put_lifecycle(case_id, bucket, with_expiration))
+            self.confirm_configuration(case_id, bucket, with_expiration)
+            expiry_progress = CycleProgress()
+            expiry_progress.observe(expiry_before)
+            self.wait_until(
+                case_id,
+                "scanner cycle after adding expiration rule",
+                lambda: (
+                    expiry_progress.observe(
+                        self.rc_scanner_status(case_id, "scanner-expiry-latest.json")
+                    ) >= 1,
+                    {},
+                ),
+                timeout=max(self.args.timeout, self.args.scanner_cycle_seconds * 10),
+            )
+            expiry_after = self.rc_scanner_status(case_id, "scanner-expiry-after.json")
+            expiry_verdict = verify_lifecycle_reevaluation(
+                expiry_before, expiry_after, trigger="expiration_rule"
+            )
+            evidence.append(
+                self.save_json(
+                    case_id,
+                    "skip-transitioned-oracle.json",
+                    {
+                        "steady": steady_verdict,
+                        "reevaluation": {
+                            "restore": restore_verdict,
+                            "expiration_rule": expiry_verdict,
+                        },
+                    },
+                )
+            )
+        except Exception as exc:
+            primary_error = exc
+            primary_phase = phase
+            evidence.append(
+                self.save_phase_error(case_id, "skip-transitioned-error.json", primary_phase, exc)
+            )
+        finally:
+            cleanup_phase = "lifecycle-delete"
+            try:
+                try:
+                    self.client.delete_bucket_lifecycle(Bucket=bucket)
+                except ClientError as exc:
+                    if self.client_error_code(exc) not in {"NoSuchBucket", "NoSuchLifecycleConfiguration", "NoSuchLifecycle"}:
+                        raise
+                if tier_added:
+                    cleanup_phase = "source-delete"
+                    for index, key in enumerate(keys):
+                        self.delete_object_eventually(
+                            case_id, bucket, key, evidence_name=f"skip-source-delete-{index}",
+                            timeout=max(self.args.timeout, self.args.debug_day_seconds * 12),
+                        )
+                    cleanup_phase = "remote-object-cleanup-wait"
+                    self.wait_until(
+                        case_id,
+                        "transitioned object cleanup from remote tier",
+                        lambda: (not self.tier_client.list_objects_v2(Bucket=tier_bucket).get("Contents", []), {}),
+                        timeout=max(self.args.timeout, self.args.debug_day_seconds * 12),
+                    )
+                    cleanup_phase = "tier-remove"
+                    self.rc_tier_remove_eventually(
+                        case_id, tier_name,
+                        timeout=max(self.args.timeout, self.args.debug_day_seconds * 12),
+                    )
+                if tier_created:
+                    cleanup_phase = "remote-tier-bucket-delete"
+                    try:
+                        objects = self.tier_client.list_objects_v2(Bucket=tier_bucket).get("Contents", [])
+                        if objects:
+                            self.tier_client.delete_objects(
+                                Bucket=tier_bucket,
+                                Delete={"Objects": [{"Key": item["Key"]} for item in objects], "Quiet": True},
+                            )
+                        self.tier_client.delete_bucket(Bucket=tier_bucket)
+                    except ClientError as exc:
+                        if self.client_error_code(exc) != "NoSuchBucket":
+                            raise
+            except Exception as exc:
+                cleanup_error = exc
+                evidence.append(
+                    self.save_phase_error(case_id, "skip-transitioned-cleanup-error.json", cleanup_phase, exc)
+                )
+
+        if primary_error is not None:
+            if cleanup_error is not None:
+                raise CaseExecutionAndCleanupError(
+                    primary_phase, primary_error, cleanup_phase, cleanup_error
+                ) from cleanup_error
+            raise primary_error
+        if cleanup_error is not None:
+            raise cleanup_error
+        return evidence
+
     def restart_cluster(self, case_id: str) -> str:
         if not self.args.restart_hook:
             raise RuntimeError(f"{case_id} requires --restart-hook")
@@ -2799,6 +3058,7 @@ class IlmHarness:
             "ilm.transition-and-restore": self.case_transition_and_restore,
             IMMEDIATE_TRANSITION_CASE: self.case_transition_and_restore,
             WORM_EXPIRATION_CASE: self.case_worm_expiration,
+            SCANNER_SKIP_TRANSITIONED_CASE: self.case_scanner_skip_already_transitioned,
             "ilm.restart-persistence": self.case_restart_persistence,
         }
         for case_id in selected_cases:

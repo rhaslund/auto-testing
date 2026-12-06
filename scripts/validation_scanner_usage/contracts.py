@@ -111,6 +111,8 @@ CASES = (
         ("helm", "The chart's non-root container restores a paged checkpoint larger than 1 MiB and publishes a fresh snapshot matching the fixture's one object and 16 logical bytes."),)),
     Case(23, "remote-progress-local-epoch", "Accept signed remote scanner progress across local epochs", None, (
         ("native", "A signed receipt for durable partial progress is accepted when only the worker and leader publication epochs differ. A companion observation retains the worker identity and is rejected if its epoch differs from the receipt."),)),
+    Case(24, "local-checkpoint-retry-bucket", "Requeue and converge retry bucket during local worker checkpoint recovery", None, (
+        ("native", "A local worker checkpoint recovery that classifies a bucket into RetryBucket requeues that bucket across scanner rounds with zero hard failures and converges to a complete usage snapshot."),)),
 )
 
 
@@ -131,7 +133,7 @@ def select_cases(value: str) -> list[Case]:
 
 
 def catalog_module() -> dict:
-    case_channels = {22: ["admin-api", "kubernetes"], 23: ["native-test"]}
+    case_channels = {22: ["admin-api", "kubernetes"], 23: ["native-test"], 24: ["native-test"]}
     return {"id": "scanner-usage-regressions", "origin": "auto-testing",
             "target_environments": ["configured-endpoint", "native-test"],
             "required_capabilities": ["explicit-endpoint", "candidate-provenance"],

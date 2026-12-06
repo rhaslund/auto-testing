@@ -4292,6 +4292,31 @@
               "TIER-107"
             ]
           }
+        },
+        {
+          "id": "ilm.scanner-skip-already-transitioned",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "rc"
+          ],
+          "assertions": [
+            "Across consecutive scanner cycles on already-transitioned cold-tier objects under transition-only lifecycle rules, lifecycle.checked delta stays zero or bounded while lifecycle.skipped increases and bucket usage converges.",
+            "Adding an expiration rule or initiating a restore triggers lifecycle re-evaluation with a positive lifecycle.checked delta."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-storage-test.sh",
+              "rustfs-tier-test.sh"
+            ],
+            "case_ids": [
+              "TIER-105"
+            ]
+          }
         }
       ]
     },
@@ -4930,6 +4955,30 @@
           ],
           "probes": {
             "designCode": "USAGE-23",
+            "procedure": "docs/scanner-usage-validation.md",
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_usage/run_case.sh",
+            "publicScenario": null
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-usage-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.usage-24-local-checkpoint-retry-bucket",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "native-test"
+          ],
+          "assertions": [
+            "A local worker checkpoint recovery that classifies a bucket into RetryBucket requeues that bucket across scanner rounds with zero hard failures and converges to a complete usage snapshot."
+          ],
+          "probes": {
+            "designCode": "USAGE-24",
             "procedure": "docs/scanner-usage-validation.md",
             "executionMode": "configured-endpoint",
             "runner": "scripts/validation_scanner_usage/run_case.sh",

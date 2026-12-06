@@ -296,7 +296,7 @@ volume_dirs() {
 
 ilm_case_uses_tier() {
   case "${VALIDATION_CASE}" in
-    ilm.transition-and-restore|ilm.immediate-transition-and-restore) return 0 ;;
+    ilm.transition-and-restore|ilm.immediate-transition-and-restore|ilm.scanner-skip-already-transitioned) return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -21,7 +21,7 @@ except ImportError:
 
 
 BRANCHES = ("new-disk-data", "new-disk-versioned")
-AUTOMATIC_BRANCHES = ("replacement-unversioned", "replacement-versioned-marker")
+AUTOMATIC_BRANCHES = ("replacement-unversioned", "replacement-versioned-marker", "replacement-concurrent-delete")
 GRACEFUL_BRANCHES = ("target-partial-graceful", "versioned-target-partial")
 CRASH_BRANCHES = ("target-partial-sigkill", "target-partial-sigkill-versioned")
 COORDINATOR_BRANCHES = ("replacement-coordinator-kill",)
@@ -58,6 +58,7 @@ def generation(records, endpoint, earliest, *, original=None, completed=False):
     require(record.get("state") in {"waiting_for_replacement", "running", "cleanup_pending", "completed"}
             and record.get("reason") is None, "replacement generation is incomplete, unrecoverable or unknown")
     if record["state"] == "completed":
+        require(record.get("healing") is not True, "completed replacement generation is still stuck healing")
         require(type(record.get("verifiedAt")) is int and earliest <= record["verifiedAt"] <= int(time.time()) + 5,
                 "replacement completion is stale or has no actual verification timestamp")
     else: require(record.get("verifiedAt") is None, "unfinished replacement claimed a completion timestamp")
@@ -172,9 +173,10 @@ def coordinator(events, token, target):
 
 
 def automatic_completion(probe, fleet, endpoint, earliest, *, interruption=None, proofs=(), original_format=None,
-                         journal=None, coordinator_interruptor=None):
+                         journal=None, coordinator_interruptor=None, concurrent_delete=None):
     deadline, original, timeline = time.monotonic() + REBUILD_SECONDS, None, []
     interrupted = None
+    deleted_proof = None
     while True:
         observed = replacement_records(probe, fleet, "automatic-replacement-generation-window")
         ready = True
@@ -186,21 +188,23 @@ def automatic_completion(probe, fleet, endpoint, earliest, *, interruption=None,
             original = original or bound
             ready = ready and records[0]["state"] == "completed"
         timeline.append(observed)
+        if concurrent_delete is not None and deleted_proof is None:
+            if any(records and records[0]["state"] == "running" for records in observed.values()):
+                deleted_proof = concurrent_delete(observed, original)
+                continue
         if interruption is not None and interrupted is None:
             require(not ready, "NOT_OBSERVED: replacement completed before its required target interruption")
             if any(records and records[0]["state"] == "running" for records in observed.values()):
-                progress = target_progress(fleet.snapshot("replacement-running-physical-window"), proofs)
-                if progress["partial"]:
-                    owner = coordinator(journal.capture(), original["taskId"], proofs[0]["node"])
-                    fleet.record("replacement-distinct-coordinator-proof", {"node": owner,
-                        "target": proofs[0]["node"], "originalGeneration": original, "source": "fresh accepted auto_heal and exact erasure task start"})
-                    if interruption == "coordinator-sigkill":
-                        require(coordinator_interruptor is not None, "replacement coordinator observer missing")
-                        interrupted = coordinator_interruptor(fleet, owner, proofs, original_format, original)
-                    else:
-                        interrupted = interrupt_target(fleet, proofs[0]["node"], proofs, interruption, original_format)
-                        interrupted["coordinatorKeptRunning"] = owner
-                    continue
+                owner = coordinator(journal.capture(), original["taskId"], proofs[0]["node"])
+                fleet.record("replacement-distinct-coordinator-proof", {"node": owner,
+                    "target": proofs[0]["node"], "originalGeneration": original, "source": "fresh accepted auto_heal and exact erasure task start"})
+                if interruption == "coordinator-sigkill":
+                    require(coordinator_interruptor is not None, "replacement coordinator observer missing")
+                    interrupted = coordinator_interruptor(fleet, owner, proofs, original_format, original)
+                else:
+                    interrupted = interrupt_target(fleet, proofs[0]["node"], proofs, interruption, original_format)
+                    interrupted["coordinatorKeptRunning"] = owner
+                continue
         if ready and original is not None:
             require(len({canonical(records[0]) for records in observed.values()}) == 1,
                     "completed replacement responsibility differs across peers")
@@ -212,10 +216,15 @@ def automatic_completion(probe, fleet, endpoint, earliest, *, interruption=None,
         for records in repeated.values(): generation(records, endpoint, earliest, original=original, completed=True)
         require(canonical(repeated) == canonical(observed), "completed replacement generation changed after its terminal observation")
     require(interruption is None or interrupted is not None, "NOT_OBSERVED: no actual partial target interruption occurred")
-    return {"source": "automatic-replacement", "generation": original, "observations": len(timeline),
-            "completionObservedOnEveryPeer": True, "budgetSeconds": REBUILD_SECONDS,
-            "adminHealMutations": 0, "targetS3ReadsBeforePhysicalProof": 0,
-            "coordinatorInterruption" if interruption == "coordinator-sigkill" else "targetInterruption": interrupted}
+    require(concurrent_delete is None or deleted_proof is not None,
+            "NOT_OBSERVED: concurrent delete did not occur while automatic replacement was running")
+    result = {"source": "automatic-replacement", "generation": original, "observations": len(timeline),
+              "completionObservedOnEveryPeer": True, "budgetSeconds": REBUILD_SECONDS,
+              "adminHealMutations": 0, "targetS3ReadsBeforePhysicalProof": 0,
+              "coordinatorInterruption" if interruption == "coordinator-sigkill" else "targetInterruption": interrupted}
+    if deleted_proof is not None:
+        result["concurrentDelete"] = deleted_proof
+    return result
 
 
 def wait_format(fleet, node, disk):
@@ -267,9 +276,14 @@ def metadata_semantics(metadata):
     return value
 
 
-def physical_rebuild(before, after, member):
+def physical_rebuild(before, after, member, *, deleted_prefixes=()):
     identity = format_identity(before, after, member)
     left, right = files(before), files(after)
+    prefixes = tuple(deleted_prefixes)
+    if prefixes:
+        left = {key: entry for key, entry in left.items() if not key[2].startswith(prefixes)}
+        require(not any(key[:2] == member and key[2].startswith(prefixes) for key in right),
+                "replacement retained physical files for a concurrently deleted object")
     require(left and set(left) <= set(right), "replacement lost an original object/version/part file")
     original_target = {key: entry for key, entry in left.items() if key[:2] == member}
     require(original_target, "replacement has no original target file oracle")
@@ -283,6 +297,8 @@ def physical_rebuild(before, after, member):
         else:
             require(actual == entry, "replacement did not reconstruct exact original same-role part bytes")
     for key in set(right) - set(left):
+        if prefixes and key[2].startswith(prefixes):
+            continue
         # A target-side rollback backup is bounded to the exact original xl.meta
         # bytes for that same member/key. No orphan or system record is allowed.
         original = left.get((key[0], key[1], key[2].removesuffix(".bkp"))) if key[2].endswith("/xl.meta.bkp") else None
@@ -344,12 +360,31 @@ def run_branch(recorder, fleet, bucket, branch, expected, baseline, active, admi
                 "ATTRIBUTION_NOT_OBSERVED: new drive received object files before its manual repair token")
     require({key: value for key, value in files(initialized).items() if key[:2] != member} ==
             {key: value for key, value in indexed.items() if key[:2] != member}, "replacement initialization changed surviving objects")
+    concurrent_delete_branch = branch == "replacement-concurrent-delete"
+    delete_keys: set[str] = set()
+    if concurrent_delete_branch:
+        live_keys = [entry["key"] for entry in expected if not entry["deleteMarker"]]
+        require(len(live_keys) >= 2, "concurrent delete branch requires at least two live objects")
+        delete_keys = set(live_keys[: max(1, len(live_keys) // 2)])
+    surviving_expected = [entry for entry in expected if entry["key"] not in delete_keys]
+    surviving_proofs = [target for target in proofs if target["key"] not in delete_keys]
+    deleted_prefixes = tuple(f"{bucket}/{key}/" for key in sorted(delete_keys))
+
+    def perform_concurrent_delete(_observed, _original):
+        acks = []
+        for key in sorted(delete_keys):
+            response = recorder.probe.s3("delete_object", {"Bucket": bucket, "Key": key})
+            require(response.get("acknowledged") is True, f"concurrent delete was not acknowledged for {key}")
+            acks.append({"key": key, "acknowledged": True})
+        return fleet.record("replacement-concurrent-delete-acks", {"deletedKeys": acks})
+
     if automatic:
         endpoint = replaced["dataPath"] if len(fleet.nodes) == 1 else f"http://rustfs-node{fleet.nodes.index(node) + 1}:9000{replaced['dataPath']}"
         receipts = automatic_completion(recorder.probe, fleet, endpoint, earliest,
             interruption="graceful" if branch in GRACEFUL_BRANCHES else "sigkill" if branch in CRASH_BRANCHES else
                 "coordinator-sigkill" if branch in COORDINATOR_BRANCHES else None,
-            proofs=proofs, original_format=initialized, journal=journal, coordinator_interruptor=coordinator_interruptor)
+            proofs=proofs, original_format=initialized, journal=journal, coordinator_interruptor=coordinator_interruptor,
+            concurrent_delete=perform_concurrent_delete if concurrent_delete_branch else None)
     else:
         status = run_task(recorder.probe, fleet, {"bucket": bucket, "key": ""}, 2, active,
                           option_overrides={"recursive": True}, admissions=admissions)
@@ -357,10 +392,11 @@ def run_branch(recorder, fleet, bucket, branch, expected, baseline, active, admi
             required_repairs=[(entry["key"], entry["versionId"]) for entry in expected])
     fleet.stop()
     after = fleet.snapshot("replacement-after-manual", quiescent=True)
-    physical = fleet.record("replacement-full-physical-proof", physical_rebuild(before, after, member))
+    physical = fleet.record("replacement-full-physical-proof",
+        physical_rebuild(before, after, member, deleted_prefixes=deleted_prefixes))
     fleet.record("replacement-original-archive-after-rebuild", fleet.remote(node, "replacement-state"))
     streaming, external = [], []
-    for target in proofs:
+    for target in surviving_proofs:
         if target.get("zeroProof"):
             streaming.append({"key": target["key"], "zeroLengthMetadataVerified": True, "noPartInvented": True})
             continue
@@ -392,13 +428,29 @@ def run_branch(recorder, fleet, bucket, branch, expected, baseline, active, admi
             streaming.append({"key": target["key"], "versionId": target["versionId"], "proof": proof})
     fleet.start()
     fleet.record("replacement-backup-service-refusal-after", fleet.remote(node, "replacement-probe"))
-    fixture = "DB" if branch in {"new-disk-data", "replacement-unversioned", "target-partial-graceful", "target-partial-sigkill", *COORDINATOR_BRANCHES} else "DV"
-    s3 = verify_version_s3(recorder.probe, fleet, bucket, expected, baseline, "replacement-s3-after", fixture=fixture)
+    fixture = "DB" if branch in {"new-disk-data", "replacement-unversioned", "replacement-concurrent-delete", "target-partial-graceful", "target-partial-sigkill", *COORDINATOR_BRANCHES} else "DV"
+    surviving_baseline = {
+        **baseline,
+        "entries": [entry for entry in baseline.get("entries", []) if entry.get("key") not in delete_keys],
+    } if delete_keys else baseline
+    deleted_checks = []
+    for key in sorted(delete_keys):
+        for endpoint_name in recorder.probe.binding["endpoints"]:
+            probe_client = Probe(recorder.probe.binding, endpoint_name)
+            absent = fleet.record("replacement-concurrent-delete-404", {"endpoint": endpoint_name, "key": key,
+                **probe_client.s3("get_object", {"Bucket": bucket, "Key": key})})
+            require(absent.get("httpStatus") == 404 or absent.get("errorCode") in {"NoSuchKey", "NotFound", "404"},
+                    f"concurrently deleted key {key} remained readable on {endpoint_name}")
+            deleted_checks.append(absent)
+    s3 = verify_version_s3(recorder.probe, fleet, bucket, surviving_expected, surviving_baseline, "replacement-s3-after", fixture=fixture)
     peers = []
     for endpoint in recorder.probe.binding["endpoints"]:
         inventory = fleet.record("replacement-all-peer-s3", {"endpoint": endpoint,
             **Probe(recorder.probe.binding, endpoint).inventory(bucket, unversioned_current_tags=fixture == "DB")})
-        peers.append({"endpoint": endpoint, **verify_seed(expected, inventory),
-                      "manifest": compare_inventories(baseline, inventory)})
-    return {"verdict": "PASS", "responsibility": receipts, "physical": physical,
-            "allTargetVersionStreamingProofs": streaming, "s3": s3, "allPeerS3": peers}
+        peers.append({"endpoint": endpoint, **verify_seed(surviving_expected, inventory),
+                      "manifest": compare_inventories(surviving_baseline, inventory)})
+    result = {"verdict": "PASS", "responsibility": receipts, "physical": physical,
+              "allTargetVersionStreamingProofs": streaming, "s3": s3, "allPeerS3": peers}
+    if deleted_checks:
+        result["deletedKeysVerified404"] = deleted_checks
+    return result

@@ -12,6 +12,58 @@ from .client import ProbeError, run_command, sha256
 from .contracts import assertion_id
 
 
+NATIVE_TEST_BINDINGS = {
+    "USAGE-24": {
+        "crate": "rustfs-scanner",
+        "test": "scanner_io::tests::checkpoint_owner::local_worker_checkpoint_retry_bucket_requeues_and_converges",
+        "assertions": ("USAGE-24-A01",),
+    },
+}
+
+
+def native_test_command(binary: Path, name: str, *, list_only: bool = False) -> list[str]:
+    """Build the exact libtest inventory or execution command for a candidate binary."""
+    if list_only:
+        return [str(binary), name, "--exact", "--list"]
+    return [str(binary), name, "--exact", "--show-output", "--test-threads=1"]
+
+
+def expected_native_test(case) -> str | None:
+    """Return the bound libtest symbol when a usage case pins a specific candidate test."""
+    binding = NATIVE_TEST_BINDINGS.get(case.design_id)
+    return None if binding is None else binding["test"]
+
+
+def validate_native_binding(case, name: str) -> None:
+    """Ensure a pinned native case binds to its required candidate test symbol."""
+    expected = expected_native_test(case)
+    if expected is None:
+        return
+    short = expected.rsplit("::", 1)[-1]
+    if name not in (expected, short):
+        raise ProbeError(
+            f"{case.design_id} requires native test {expected}, got {name}",
+            "UNSUPPORTED",
+        )
+
+
+def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
+    """Evaluate case-specific oracle invariants on structured native assertion evidence."""
+    if case.design_id == "USAGE-24" and identifier == "USAGE-24-A01":
+        hard_failures = evidence.get("hard_failures")
+        if (
+            evidence.get("snapshot_complete") is not True
+            or isinstance(hard_failures, bool)
+            or hard_failures != 0
+            or evidence.get("bucket_completed") is not True
+        ):
+            raise ProbeError(
+                "USAGE-24 retry-bucket checkpoint oracle failed: expected snapshot_complete=true, hard_failures=0, and bucket_completed=true",
+                "FAIL",
+                cleanup_status="FAIL",
+            )
+
+
 def run_native(case, manifest, source_commit, evidence, timeout, required_ids):
     """Return native assertion records; no manifest means a capability gap."""
     if manifest is None:
@@ -76,12 +128,13 @@ def _run_native_test(case, spec, evidence, timeout):
     name = spec.get("test")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_:]+", name):
         raise ProbeError("Native manifest must name one exact libtest test")
+    validate_native_binding(case, name)
     known = {assertion_id(case, index) for index in range(len(case.assertions))}
     declared = spec.get("assertions")
     if (not isinstance(declared, list) or not all(isinstance(item, str) for item in declared) or len(set(declared)) != len(declared)
             or not declared or not set(declared) <= known):
         raise ProbeError("Native manifest declares empty or unknown assertion IDs")
-    inventory = run_command([str(binary), name, "--exact", "--list"], min(timeout, 30))
+    inventory = run_command(native_test_command(binary, name, list_only=True), min(timeout, 30))
     inventory_path = evidence.save("native-inventory", inventory)
     tests = [line[:-6] for line in inventory["stdout"].splitlines() if line.endswith(": test")]
     if inventory["timed_out"] or inventory["exit_code"]:
@@ -106,7 +159,7 @@ def _execute_native_test(case, binary, name, declared, evidence, remaining, inve
     env = os.environ.copy()
     # The distributed scanner fixtures exceed libtest's default 2 MiB thread stack.
     env.setdefault("RUST_MIN_STACK", "4194304")
-    result = run_command([str(binary), name, "--exact", "--show-output", "--test-threads=1"], remaining, env)
+    result = run_command(native_test_command(binary, name), remaining, env)
     execution_path = evidence.save("native-execution", result)
     if result["timed_out"]:
         raise ProbeError("Native regression exceeded its deadline", cleanup_status="FAIL")
@@ -138,6 +191,7 @@ def _execute_native_test(case, binary, name, declared, evidence, remaining, inve
             raise ProbeError("Native assertion milestone is unknown or repeated", cleanup_status="FAIL")
         if item.get("status") != "PASS" or not isinstance(item.get("evidence"), dict) or not item["evidence"]:
             raise ProbeError("Native assertion lacks positive structured evidence", cleanup_status="FAIL")
+        evaluate_native_assertion(case, identifier, item["evidence"])
         records[identifier] = {"status": "PASS", "evidence": [inventory_path, execution_path],
                                "native_evidence": item["evidence"]}
     if set(records) != set(declared):
