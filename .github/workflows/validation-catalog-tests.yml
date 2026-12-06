@@ -100,6 +100,7 @@ on:
       - test_source_procedure_catalog.py
       - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
+      - .github/workflows/rustfs-pr-smoke.yml
   push:
     branches: [main]
     paths:
@@ -200,6 +201,7 @@ on:
       - test_source_procedure_catalog.py
       - test_source_test_migration_inventory.py
       - .github/workflows/validation-catalog-tests.yml
+      - .github/workflows/rustfs-pr-smoke.yml
 
 permissions:
   contents: read

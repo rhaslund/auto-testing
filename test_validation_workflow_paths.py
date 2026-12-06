@@ -23,6 +23,7 @@ GOVERNANCE_FILES = (
     "scripts/validation_catalog.py",
     "scripts/validation_heal/recipes.json",
     ".github/workflows/validation-catalog-tests.yml",
+    ".github/workflows/rustfs-pr-smoke.yml",
     "test_validation_workflow_paths.py",
 )
 
