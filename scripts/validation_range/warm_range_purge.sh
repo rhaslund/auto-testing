@@ -72,7 +72,10 @@ mib=1048576
 object_size=$((128 * mib))
 range_size=$((4 * mib))
 requests=30
+start=$mib
+end=$((start + range_size - 1))
 dd if=/dev/urandom of="$scratch/fixture" bs="$mib" count=128 2>/dev/null
+dd if="$scratch/fixture" of="$scratch/expected" bs="$mib" skip="$((start / mib))" count="$((range_size / mib))" 2>/dev/null
 declare -a immediate_faults=() default_faults=()
 warm=true
 
@@ -105,10 +108,8 @@ run_round() {
   s3 -X PUT --output /dev/null "$bucket"
   s3 --max-time 180 --upload-file "$scratch/fixture" --output /dev/null "$object"
 
-  local i start end
+  local i
   for ((i = 0; i < requests; i++)); do
-    start=$((i * range_size))
-    end=$((start + range_size - 1))
     if ((i > 0)); then get_options+=(--next); fi
     get_options+=("${curl_options[@]}" "${auth[@]}" --range "$start-$end"
       --dump-header "$scratch/$i.headers" --output "$scratch/$i.body"
@@ -117,7 +118,7 @@ run_round() {
   done
 
   local before after
-  # A full GET can use a different read path. Warm exactly the ranges we measure.
+  # A full GET can use a different read path. Warm the exact range we measure.
   curl --fail-early "${get_options[@]}" >/dev/null
   before=$(snapshot)
   curl --fail-early "${get_options[@]}" >"$scratch/requests"
@@ -132,15 +133,13 @@ run_round() {
     exit 1
   fi
   for ((i = 0; i < requests; i++)); do
-    start=$((i * range_size))
-    end=$((start + range_size - 1))
     if ! awk -v expected_range="$start-$end/$object_size" -v bytes="$range_size" '
       { sub(/\r$/, "") }
       tolower($1) == "content-range:" { range_count++; if (NF != 3 || $2 != "bytes" || $3 != expected_range) bad = 1 }
       tolower($1) == "content-length:" { length_count++; if (NF != 2 || $2 != bytes) bad = 1 }
       END { exit (bad || range_count != 1 || length_count != 1) }
     ' "$scratch/$i.headers" ||
-      ! dd if="$scratch/fixture" bs="$mib" skip="$((i * 4))" count=4 2>/dev/null | cmp -s - "$scratch/$i.body"; then
+      ! cmp -s "$scratch/expected" "$scratch/$i.body"; then
       echo "Round $round: incorrect headers or payload for bytes=$start-$end" >&2
       exit 1
     fi

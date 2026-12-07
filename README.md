@@ -167,7 +167,7 @@ Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The 
 
 ## Warm single-drive Range GET
 
-Case `s3.warm-range-purge` runs the same candidate image in four fresh single-drive containers, comparing the explicit immediate purge setting (`MIMALLOC_PURGE_DELAY=0`) and the image default in ABBA order. Each round warms thirty signed 4 MiB ranges from a 128 MiB object, then checks that the same reads share one HTTP/1.1 connection and return 206 with exact `Content-Range`, `Content-Length`, and payload bytes. The runner reports process minor faults, cgroup CPU, anonymous memory, physical read bytes, throttling and median time to first byte. The PR Smoke Gate runs the wire assertions and reports the allocator comparison when dispatched with a candidate image.
+Case `s3.warm-range-purge` runs the same candidate image in four fresh single-drive containers, comparing the explicit immediate purge setting (`MIMALLOC_PURGE_DELAY=0`) and the image default in ABBA order. Each round warms one nonzero-offset 4 MiB range from a 128 MiB object, then checks that thirty signed reads of this interval share one HTTP/1.1 connection and return 206 with exact `Content-Range`, `Content-Length`, and payload bytes. The runner reports process minor faults, cgroup CPU, anonymous memory, physical read bytes, throttling and median time to first byte. The PR Smoke Gate runs the wire assertions and reports the allocator comparison when dispatched with a candidate image.
 
 ```bash
 scripts/validation_range/warm_range_purge.sh <rustfs-candidate-image> --assert-fault-reduction
