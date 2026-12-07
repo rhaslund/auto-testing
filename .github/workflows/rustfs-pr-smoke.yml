@@ -14,6 +14,7 @@ on:
       - scripts/validation_listing/**
       - scripts/validation_retention/**
       - scripts/validation_transport/**
+      - scripts/validation_heal/mount_restart.sh
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -63,6 +64,7 @@ jobs:
           bash -n scripts/validation_listing/slow_get_budget.sh
           bash -n scripts/validation_retention/retention_admission.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
+          bash -n scripts/validation_heal/mount_restart.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -127,6 +129,24 @@ jobs:
           path: |
             ${{ runner.temp }}/h2-peer-bootstrap.*/image
             ${{ runner.temp }}/h2-peer-bootstrap.*/*.log
+
+      - name: Verify restart with a missing protected drive
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_heal/mount_restart.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Upload mount restart evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mount-restart
+          path: |
+            ${{ runner.temp }}/rustfs-mount-restart.*/image-id
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.log
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.mountinfo
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.ready
+            ${{ runner.temp }}/rustfs-mount-restart.*/unmounted.directory
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:

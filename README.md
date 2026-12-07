@@ -427,6 +427,16 @@ python3 -B -m unittest -v test_4x4_all_volumes_full_restart.py
 python3 -B scripts/live_cluster_diskfull.py --check-config
 ```
 
+## Restart with a missing protected drive
+
+Case `storage.mount-restart` reproduces [RustFS #10047](https://github.com/rustfs/rustfs/issues/10047) with a single four-drive erasure set. It holds four independent tmpfs mounts across container restarts and always configures the same four drive endpoints below `RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS`. The fault phases hide the fourth mount and expose either an empty fallback directory or a missing path. Each phase requires the original topology slot to be offline, read and write quorum to hold, and signed S3 PUT/GET to preserve object bytes. The unmounted fallback must remain empty, the missing path must stay absent, and restoring the original mount must preserve its disk format and both objects.
+
+```bash
+scripts/validation_heal/mount_restart.sh <locally available RustFS candidate image>
+```
+
+Run with Docker's Linux local volume driver, jq, and curl with AWS SigV4 support. The harness bypasses the production physical disk layout check for these virtual disks and explicitly enables mount protection. It prints the retained evidence directory and removes its Docker resources. The PR Smoke Gate runs the case when dispatched with a candidate image. Append `missing` to run the missing-path fault first when comparing older releases that fail the default unmounted phase.
+
 ## XFS node replacement regression
 
 `scripts/node_replacement.py` exercises the XFS data-directory layout from
