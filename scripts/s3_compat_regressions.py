@@ -579,6 +579,65 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         if not location or not location.startswith(("http://", "https://")) or " " in location:
             raise CaseFailed(f"POST Object Location must be absolute and URL-encoded, got {location!r}")
 
+        # (g) ListObjects V1 must advance past a common prefix that holds many
+        # delete markers: its NextMarker is a store cursor, and re-wrapping it
+        # every page loses every later prefix (#10053).
+        for separator, fixture in (
+            (
+                "/",
+                {
+                    "live": ["dm/A/x", "dm/C/live1", "dm/C/live2", "dm/G/y"],
+                    "hidden": [f"dm/C/{index:04}" for index in range(120)],
+                    "expected": ["dm/A/", "dm/C/", "dm/G/"],
+                },
+            ),
+            (
+                "-",
+                {
+                    "live": ["dk-A-x", "dk-C-live1", "dk-C-live2", "dk-G-y"],
+                    "hidden": [f"dk-C-{index:04}" for index in range(120)],
+                    "expected": ["dk-A-", "dk-C-", "dk-G-"],
+                },
+            ),
+        ):
+            for key in fixture["live"] + fixture["hidden"]:
+                require_status(client.request("PUT", f"/{bucket}/{key}", body=b"dm"), 200, f"PUT {key}")
+            for key in fixture["hidden"]:
+                require_status(client.request("DELETE", f"/{bucket}/{key}"), (200, 204), f"DELETE {key}")
+            seen_prefixes: list[str] = []
+            marker = None
+            for _page in range(40):
+                query = {
+                    "prefix": "dm/" if separator == "/" else "dk-",
+                    "delimiter": separator,
+                    "max-keys": "2",
+                }
+                if marker:
+                    query["marker"] = marker
+                page = client.request("GET", f"/{bucket}", query=query)
+                require_status(page, 200, f"ListObjects V1 delete-marker pagination ({separator!r})")
+                root = page.xml()
+                for common in xml_find_all(root, "CommonPrefixes"):
+                    prefix = xml_find_text(common, "Prefix")
+                    if prefix and prefix not in seen_prefixes:
+                        seen_prefixes.append(prefix)
+                truncated = (xml_find_text(root, "IsTruncated") or "").lower() == "true"
+                if not truncated:
+                    break
+                marker = xml_find_text(root, "NextMarker")
+                if not marker:
+                    raise CaseFailed(f"ListObjects V1 IsTruncated=true without NextMarker ({separator!r})")
+                if len(marker) >= 4096:
+                    raise CaseFailed(
+                        f"ListObjects V1 re-wrapped its NextMarker to {len(marker)} chars ({separator!r})"
+                    )
+            else:
+                raise CaseFailed(f"ListObjects V1 did not finish within 40 pages ({separator!r})")
+            if seen_prefixes != fixture["expected"]:
+                raise CaseFailed(
+                    f"ListObjects V1 delete-marker pagination returned {seen_prefixes}, expected {fixture['expected']}"
+                )
+
         return {"bucket": bucket, "pfx_keys": seen_keys, "post_location": location}
     finally:
         for k, uid in upload_ids:
