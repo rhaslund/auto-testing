@@ -7,8 +7,25 @@ from datetime import datetime
 from typing import Any
 
 
+GATE_CONTENTION_TEXT = "capacity mutation gate is busy"
+GATE_CONTENTION_IDENTITY = "decommission_capacity_gate_busy"
+LOW_FREE_SPACE_TEXT = "minimum free drive threshold"
+DECOMMISSION_EVENT_PREFIX = "decommission"
+LOG_TAIL_TRUNCATED_MARKER = "__RUSTFS_LOG_TAIL_TRUNCATED__"
+
+
 class PoolStatusError(ValueError):
     """A pool lifecycle response does not satisfy the release-gate contract."""
+
+
+def _assert_gate_contention_identified(text: str, field: str) -> None:
+    """Gate contention must name the gate instead of claiming low free space."""
+    if GATE_CONTENTION_TEXT not in text:
+        return
+    if LOW_FREE_SPACE_TEXT in text:
+        raise PoolStatusError(f"{field} reports gate contention as low free space: {text}")
+    if GATE_CONTENTION_IDENTITY not in text:
+        raise PoolStatusError(f"{field} does not identify capacity gate contention: {text}")
 
 
 def _integer(value: Any, field: str, *, minimum: int = 0) -> int:
@@ -237,6 +254,15 @@ def _decommission_info(entry: dict[str, Any]) -> dict[str, Any]:
         raise PoolStatusError(
             "decommissionInfo.waitingReason must be a string or null"
         )
+    capacity_reason = info.get("capacityBlockedReason")
+    if capacity_reason is not None:
+        if not isinstance(capacity_reason, str):
+            raise PoolStatusError(
+                "decommissionInfo.capacityBlockedReason must be a string or null"
+            )
+        _assert_gate_contention_identified(
+            capacity_reason, "decommissionInfo.capacityBlockedReason"
+        )
     unresolved = info.get("unresolvedEntries", [])
     if not isinstance(unresolved, list):
         raise PoolStatusError("decommissionInfo.unresolvedEntries must be an array")
@@ -424,6 +450,72 @@ def multipart_drain_failure_records(
             matches.append({**record, "node": node})
     if not matches:
         raise PoolStatusError("missing fresh MPU drain failure evidence for the owned bucket")
+    return matches
+
+
+def gate_contention_journal_records(
+    document: Any, *, since: str, node_count: int,
+) -> list[dict[str, Any]]:
+    """Validate every fresh gate-contention deferral the journal reports.
+
+    The pre-fix error claimed the target pool reached its minimum free-drive
+    threshold, which points an operator at free space instead of concurrency.
+    A contention record must instead name the capacity gate, and a fresh run
+    with high entry concurrency normally produces at least one.
+    """
+    if not isinstance(document, dict) or document.get("mode") != "decommission-journal" or document.get("since") != since:
+        raise PoolStatusError("decommission journal has the wrong collection identity")
+    nodes = document.get("nodes")
+    if not isinstance(nodes, dict) or len(nodes) != node_count or not all(isinstance(node, str) and node for node in nodes):
+        raise PoolStatusError("decommission journal omitted a node")
+    _timestamp(since, "decommission journal.since")
+    lower_bound = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    matches = []
+    fresh_decommission_records = 0
+    for node, output in nodes.items():
+        if not isinstance(output, str):
+            raise PoolStatusError("decommission journal node output must be text")
+        node_truncated = False
+        node_tail_reaches_window_start = False
+        for line in output.splitlines():
+            if line == LOG_TAIL_TRUNCATED_MARKER:
+                node_truncated = True
+                continue
+            if not line.startswith("{"):
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise PoolStatusError("decommission journal contains malformed JSON") from exc
+            if not isinstance(record, dict):
+                continue
+            _timestamp(record.get("timestamp"), "decommission journal timestamp")
+            observed = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+            if observed <= lower_bound:
+                node_tail_reaches_window_start = True
+            if observed < lower_bound:
+                continue
+            event = record.get("event")
+            if isinstance(event, str) and event.startswith(DECOMMISSION_EVENT_PREFIX):
+                fresh_decommission_records += 1
+            text = " ".join(
+                value
+                for value in (record.get("message"), record.get("error"))
+                if isinstance(value, str)
+            )
+            if GATE_CONTENTION_TEXT not in text:
+                continue
+            _assert_gate_contention_identified(text, "decommission journal gate contention")
+            matches.append({**record, "node": node})
+        if node_truncated and not node_tail_reaches_window_start:
+            # A capped file tail is harmless when it reaches or predates the
+            # collection window's start; fail only if the retained tail starts
+            # inside the window and may have lost relevant records.
+            raise PoolStatusError("decommission journal log tail truncated within the collection window")
+    if fresh_decommission_records == 0:
+        raise PoolStatusError("decommission journal has no fresh decommission records")
+    if not matches:
+        raise PoolStatusError("missing fresh gate-contention evidence")
     return matches
 
 

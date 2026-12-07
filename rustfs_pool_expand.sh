@@ -834,6 +834,12 @@ EOF
     printf 'RUST_LOG=warn,rustfs::ecstore=info,rustfs::rebalance=debug\n'
     printf 'RUSTFS_SCANNER_ENABLED=true\nRUSTFS_SCANNER_START_DELAY_SECS=0\nRUSTFS_SCANNER_CYCLE=2\n'
     printf 'HTTP_PROXY=\nHTTPS_PROXY=\nALL_PROXY=\nhttp_proxy=\nhttps_proxy=\nall_proxy=\n'
+    if [ -n "${RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY:-}" ]; then
+      printf 'RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY=%s\n' "${RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY}"
+    fi
+    if [ -n "${RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY:-}" ]; then
+      printf 'RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY=%s\n' "${RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY}"
+    fi
   fi
 }
 

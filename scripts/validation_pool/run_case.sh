@@ -148,15 +148,34 @@ disk_probe() {
 collect_decommission_logs() {
   local node="$1" since="$2"
   ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "
+    set -u
     SUDO=''; [ \"\$(id -u)\" -ne 0 ] && SUDO='sudo -n'
-    {
-      \${SUDO} journalctl -u ${RUSTFS_SERVICE} --since $(printf '%q' "${since}") \
-        --no-pager --output=cat -n 5000
-      for log_file in /var/log/rustfs/*.log; do
-        [ -f \"\${log_file}\" ] || continue
-        \${SUDO} tail -n 5000 \"\${log_file}\"
-      done
-    } 2>/dev/null || true
+    journal_ok=0
+    if \${SUDO} journalctl -u ${RUSTFS_SERVICE} --since $(printf '%q' "${since}") \
+        --no-pager --output=cat; then
+      journal_ok=1
+    fi
+    file_ok=0
+    for log_file in /var/log/rustfs/*.log; do
+      [ -f \"\${log_file}\" ] || continue
+      tail_file=\$(mktemp)
+      if ! \${SUDO} tail -n 200001 \"\${log_file}\" > \"\${tail_file}\"; then
+        rm -f \"\${tail_file}\"
+        exit 1
+      fi
+      if [ \"\$(\${SUDO} head -n 1 \"\${log_file}\")\" != \"\$(head -n 1 \"\${tail_file}\")\" ]; then
+        # The file has more lines than the tail window; the Python side
+        # ignores the marker when the oldest retained record predates --since.
+        echo '__RUSTFS_LOG_TAIL_TRUNCATED__'
+      fi
+      cat \"\${tail_file}\"
+      rm -f \"\${tail_file}\"
+      file_ok=1
+    done
+    [ \"\${journal_ok}\" = 1 ] || [ \"\${file_ok}\" = 1 ] || {
+      echo 'no decommission logs collected' >&2
+      exit 1
+    }
   "
 }
 
