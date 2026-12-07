@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise #9811 with ordinary S3 traffic on a fresh DNS-backed Docker cluster.
+# Exercise peer bootstrap and full-restart readiness on a DNS-backed Docker cluster.
 set -euo pipefail
 
 if [[ $# != 1 ]]; then
@@ -90,6 +90,35 @@ s3() {
     --aws-sigv4 'aws:amz:us-east-1:s3' --user "$access:$secret" "$@"
 }
 
+wait_for_ready() {
+  local endpoint=$1 deadline=$2 status
+  while (( SECONDS < deadline )); do
+    if status=$(curl --noproxy '*' -s --max-time 2 -o /dev/null -w '%{http_code}' "$endpoint/health/ready") &&
+      [[ "$status" == 200 ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  printf 'Readiness deadline exceeded for %s (last HTTP status %s)\n' "$endpoint" "${status:-000}" >&2
+  return 1
+}
+
+first_restart_list() {
+  local node=$1 endpoint=$2 started_at=$3 status
+  local body="$lab/$node-restart-list.xml"
+  wait_for_ready "$endpoint" "$((started_at + 120))" || return 1
+  if ! status=$(s3 --no-fail --retry 0 -D "$lab/$node-restart-list.headers" -o "$body" -w '%{http_code}' \
+    "$endpoint/$bucket?list-type=2&prefix=restart-marker"); then
+    printf '%s first signed ListObjectsV2 after readiness failed (HTTP %s)\n' "$node" "${status:-000}" >&2
+    return 1
+  fi
+  if [[ "$status" != 200 ]] || ! grep -Fq '<Key>restart-marker</Key>' "$body"; then
+    printf '%s first signed ListObjectsV2 after readiness returned HTTP %s or missed the seeded key\n' "$node" "$status" >&2
+    return 1
+  fi
+  printf '%s first signed ListObjectsV2 succeeded %ss after restart\n' "$node" "$((SECONDS - started_at))"
+}
+
 # These are regular S3 clients. A successful PUT must appear in LIST from another coordinator.
 worker() {
   local writer=$1 reader=$2 key=$3 deadline=$4 cycles=0 page
@@ -125,13 +154,7 @@ done
 
 ready_deadline=$((SECONDS + 120))
 for endpoint in "${endpoints[@]}"; do
-  until curl --noproxy '*' -fsS --max-time 2 "$endpoint/health/ready" > /dev/null 2>&1; do
-    if (( SECONDS >= ready_deadline )); then
-      printf 'Readiness deadline exceeded for %s\n' "$endpoint" >&2
-      exit 1
-    fi
-    sleep 0.2
-  done
+  wait_for_ready "$endpoint" "$ready_deadline"
 done
 s3 -X PUT "${endpoints[0]}/$bucket"
 
@@ -149,6 +172,30 @@ for pid in "${workers[@]}"; do
   wait "$pid" || failed=1
 done
 cat "$lab"/worker-*.log
+if (( failed )); then
+  exit 1
+fi
+
+printf 'restart marker\n' > "$lab/restart-marker.payload"
+s3 -T "$lab/restart-marker.payload" "${endpoints[0]}/$bucket/restart-marker"
+
+# Stop every process before starting any, preserving the acknowledged object on disk.
+dc stop --timeout 4
+restart_started_at=$SECONDS
+dc start
+restart_checks=()
+for node in "${nodes[@]}"; do
+  address=$(dc port "$node" 9000)
+  first_restart_list "$node" "http://$address" "$restart_started_at" > "$lab/$node-restart-list.log" 2>&1 &
+  restart_checks+=("$!")
+done
+failed=0
+for pid in "${restart_checks[@]}"; do
+  wait "$pid" || failed=1
+done
+for node in "${nodes[@]}"; do
+  cat "$lab/$node-restart-list.log"
+done
 if (( failed )); then
   exit 1
 fi

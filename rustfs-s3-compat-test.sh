@@ -332,6 +332,27 @@ topology_nodes() {
   esac
 }
 
+# The node probe waits for object admission; liveness only checks the listener.
+# Native restarts also require systemd to report every test node active.
+wait_for_s3_readiness() {
+  local deadline=$((SECONDS + SERVICE_TIMEOUT)) active node code
+  while (( SECONDS < deadline )); do
+    active=1
+    for node in "$@"; do
+      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || active=0
+    done
+    if [ "${active}" -eq 1 ] &&
+      code="$(curl --noproxy '*' -s --max-time 5 -o /dev/null -w '%{http_code}' "${ENDPOINT}/minio/health/ready")" &&
+      [ "${code}" = "200" ]; then
+      log "S3 endpoint ready: ${ENDPOINT}"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "S3 endpoint ${ENDPOINT} was not ready within ${SERVICE_TIMEOUT}s" >&2
+  return 1
+}
+
 env_setup() {
   local topo="$1" nodes_str nodes=() url script
   resolve_topology "${topo}"
@@ -378,19 +399,10 @@ EOF
   start_and_wait_nodes "${nodes[@]}"
 
   if [ "${DRY_RUN}" -eq 0 ]; then
-    # Wait for the S3 endpoint to answer.
-    local waited=0
-    while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-      if curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-        log "S3 endpoint ready: ${ENDPOINT}"; break
-      fi
-      sleep 5; waited=$((waited+5))
-    done
-    [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "S3 endpoint ${ENDPOINT} not ready"
+    wait_for_s3_readiness || die "S3 endpoint ${ENDPOINT} not ready"
 
     # rc alias (named "local" to match the backlog #2024 table) and AWS env.
-    # Retry briefly after /minio/health/live returns 200 to absorb the fresh-format
-    # credential initialization window (5xx Service error).
+    # Retry credential initialization after the node readiness probe succeeds.
     local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
     while :; do
       if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
@@ -445,34 +457,19 @@ set_server_domains() {
     fi
     printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
   } | run_remote_all_of "${nodes[@]}" || { echo "failed to set RUSTFS_SERVER_DOMAINS"; return 1; }
-  # The overlap crash (#7042) kills the process within ~1s of start, long
-  # before systemd gives up, so poll for real readiness, not just "active".
-  local waited=0 node
-  sleep 3
-  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-    local ready=1
-    for node in "${nodes[@]}"; do
-      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
-    done
-    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-      log "endpoint ready with RUSTFS_SERVER_DOMAINS='${domains}'"
-      return 0
-    fi
-    sleep 5; waited=$((waited+5))
-  done
-  echo "endpoint not ready after RUSTFS_SERVER_DOMAINS='${domains}' restart (waited ${waited}s)"
-  return 1
+  wait_for_s3_readiness "${nodes[@]}"
 }
 
-# Restart all nodes in the active topology and wait for live readiness without
+# Restart all nodes in the active topology and wait for S3 readiness without
 # mutating on-disk bucket data. Operators running outside systemd/SSH can supply
 # S3C_RESTART_HOOK to override the restart mechanism.
 restart_topology_nodes() {
   if [ -n "${S3C_RESTART_HOOK:-}" ]; then
     sh -c "${S3C_RESTART_HOOK}" || { echo "S3C_RESTART_HOOK failed"; return 1; }
-    return 0
+    wait_for_s3_readiness
+    return $?
   fi
-  local nodes=() waited=0 node
+  local nodes=()
   read -r -a nodes <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
   log "restarting ${RUSTFS_SERVICE} on ${nodes[*]}"
   {
@@ -480,20 +477,7 @@ restart_topology_nodes() {
     printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
     printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
   } | run_remote_all_of "${nodes[@]}" || { echo "failed to restart ${RUSTFS_SERVICE}"; return 1; }
-  sleep 3
-  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-    local ready=1
-    for node in "${nodes[@]}"; do
-      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
-    done
-    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-      log "endpoint ready after restart"
-      return 0
-    fi
-    sleep 5; waited=$((waited+5))
-  done
-  echo "endpoint not ready after restart (waited ${waited}s)"
-  return 1
+  wait_for_s3_readiness "${nodes[@]}"
 }
 
 # Like s3_signed_curl but sends a virtual-hosted-style Host header (<bucket>
