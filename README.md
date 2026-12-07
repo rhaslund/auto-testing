@@ -119,6 +119,12 @@ Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_p
 
 Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's wire framing and response assertions.
 
+## Delete recovery discovery of non-bucket directories
+
+Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The `delete-recovery-discovery-non-bucket-dirs` case starts one RustFS process on loopback with a disposable single-drive volume and creates `.rustfs/events` and `.rustfs/audit` in the volume root, as the image does. It creates a control bucket, stops the server, truncates the logs, and restarts on the same volume with info logging. It then requires a delete-recovery `discovery_complete` event with `deferred_sources=0`, `pending_keys=0` and `completed_scans>0`, and verifies the control object is unchanged after the sweep. A positive `deferred_sources` count, a completion without a scanned source, or a missing completion fails the case.
+
+Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
+
 ## Veeam SOSAPI capacity
 
 Run `python3 scripts/s3_veeam_sosapi_capacity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and `boto3>=1.36,<2`. The `s3.veeam-sosapi-capacity` case starts the supplied binary on loopback with the scanner disabled, writes a known payload, and requires the first signed `capacity.xml` GET to return 200 with numeric cluster capacity and free space and `Used=-1`. It then restarts the same disposable volume with scanning enabled and waits for the exact payload size and a new ETag. Both representations must have a body-derived ETag and Last-Modified. The runner emits one JSON result and cleans up both processes and their volume.
