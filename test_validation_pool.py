@@ -80,8 +80,30 @@ admin_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204;
         self.assertIn("--rawfile output1", script)
         self.assertNotIn('--arg output0 "${output0}"', script)
         self.assertNotIn("2>/dev/null || true", script)
-        self.assertIn("decommission log tail truncated", script)
+        self.assertIn("__RUSTFS_LOG_TAIL_TRUNCATED__", script)
         self.assertIn("no decommission logs collected", script)
+
+    def test_json_hook_keeps_stderr_separate(self) -> None:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.events = Mock()
+        harness.secrets = []
+        with tempfile.TemporaryDirectory() as temp:
+            harness.evidence_dir = Path(temp)
+            harness.case_dir = harness.evidence_dir / "cases"
+            harness.case_dir.mkdir()
+            command = json.dumps([
+                sys.executable,
+                "-c",
+                "import json,sys; print(json.dumps({'ok': True})); print('journal warning', file=sys.stderr)",
+            ])
+            reference = harness.hook("pool.decommission", "journal", command, separate_stderr=True)
+            self.assertEqual(
+                json.loads((harness.evidence_dir / reference).read_text(encoding="utf-8")),
+                {"ok": True},
+            )
+            stderr_logs = list(harness.case_dir.rglob("journal.stderr.log"))
+            self.assertEqual(1, len(stderr_logs))
+            self.assertIn("journal warning", stderr_logs[0].read_text(encoding="utf-8"))
 
     def test_catalog_drives_case_selection(self) -> None:
         self.assertEqual(16, len(POOL_CASE_IDS))
@@ -178,6 +200,29 @@ class GateContentionReasonTests(unittest.TestCase):
                 since=self.SINCE,
                 node_count=1,
             )
+
+    def test_truncated_tail_without_pre_window_records_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PoolStatusError, "truncated within the collection window"):
+            gate_contention_journal_records(
+                self.journal(
+                    self.record("decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy"),
+                    "__RUSTFS_LOG_TAIL_TRUNCATED__",
+                ),
+                since=self.SINCE,
+                node_count=1,
+            )
+
+    def test_truncated_tail_with_pre_window_records_is_accepted(self) -> None:
+        records = gate_contention_journal_records(
+            self.journal(
+                json.dumps({"timestamp": "2026-12-07T11:59:59Z", "event": "decommission_state", "state": "old"}),
+                "__RUSTFS_LOG_TAIL_TRUNCATED__",
+                self.record("decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy"),
+            ),
+            since=self.SINCE,
+            node_count=1,
+        )
+        self.assertEqual(1, len(records))
 
     def test_missing_contention_is_rejected(self) -> None:
         with self.assertRaisesRegex(PoolStatusError, "missing fresh gate-contention evidence"):

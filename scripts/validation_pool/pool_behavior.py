@@ -556,6 +556,7 @@ class PoolHarness:
         extra: tuple[str, ...] = (),
         *,
         timeout: float | None = None,
+        separate_stderr: bool = False,
     ) -> str:
         if not raw:
             raise RuntimeError(f"{name} requires a driver hook")
@@ -570,12 +571,20 @@ class PoolHarness:
         result = subprocess.run(
             [*command, *extra],
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
             text=True,
             check=False,
             timeout=timeout,
         )
         reference = self.save_text(case_id, f"{name}.log", result.stdout)
+        if separate_stderr and result.stderr:
+            self.save_text(case_id, f"{name}.stderr.log", result.stderr)
+            self.events.record(
+                "driver.hook_stderr",
+                case=case_id,
+                hook=name,
+                bytes=len(result.stderr),
+            )
         self.events.record(
             "driver.hook",
             case=case_id,
@@ -1864,6 +1873,7 @@ class PoolHarness:
             reference = self.hook(
                 case_id, "decommission-journal", self.args.diagnostic_hook,
                 ("--phase", "decommission-complete", "--since", since), timeout=60,
+                separate_stderr=True,
             )
             journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
             records = gate_contention_journal_records(
@@ -2256,6 +2266,7 @@ class PoolHarness:
         reference = self.hook(
             case_id, "mpu-drain-journal", self.args.diagnostic_hook,
             ("--phase", "mpu-drain-failure", "--since", since), timeout=60,
+            separate_stderr=True,
         )
         journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
         records = multipart_drain_failure_records(journal, bucket=bucket, since=since, node_count=len(self.args.node_endpoint))

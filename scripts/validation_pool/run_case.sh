@@ -159,14 +159,14 @@ collect_decommission_logs() {
     for log_file in /var/log/rustfs/*.log; do
       [ -f \"\${log_file}\" ] || continue
       tail_file=\$(mktemp)
-      if ! \${SUDO} tail -n 200000 \"\${log_file}\" > \"\${tail_file}\"; then
+      if ! \${SUDO} tail -n 200001 \"\${log_file}\" > \"\${tail_file}\"; then
         rm -f \"\${tail_file}\"
         exit 1
       fi
-      if [ \"\$(wc -l < \"\${tail_file}\")\" -ge 200000 ]; then
-        rm -f \"\${tail_file}\"
-        echo 'decommission log tail truncated' >&2
-        exit 1
+      if [ \"\$(wc -l < \"\${tail_file}\")\" -ge 200001 ]; then
+        # Mark a capped tail; the Python side ignores it when the oldest
+        # retained record predates --since.
+        echo '__RUSTFS_LOG_TAIL_TRUNCATED__'
       fi
       cat \"\${tail_file}\"
       rm -f \"\${tail_file}\"

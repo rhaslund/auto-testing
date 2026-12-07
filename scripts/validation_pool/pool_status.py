@@ -11,6 +11,7 @@ GATE_CONTENTION_TEXT = "capacity mutation gate is busy"
 GATE_CONTENTION_IDENTITY = "decommission_capacity_gate_busy"
 LOW_FREE_SPACE_TEXT = "minimum free drive threshold"
 DECOMMISSION_EVENT_PREFIX = "decommission"
+LOG_TAIL_TRUNCATED_MARKER = "__RUSTFS_LOG_TAIL_TRUNCATED__"
 
 
 class PoolStatusError(ValueError):
@@ -474,7 +475,12 @@ def gate_contention_journal_records(
     for node, output in nodes.items():
         if not isinstance(output, str):
             raise PoolStatusError("decommission journal node output must be text")
+        node_truncated = False
+        node_saw_pre_window = False
         for line in output.splitlines():
+            if line == LOG_TAIL_TRUNCATED_MARKER:
+                node_truncated = True
+                continue
             if not line.startswith("{"):
                 continue
             try:
@@ -485,6 +491,7 @@ def gate_contention_journal_records(
                 continue
             _timestamp(record.get("timestamp"), "decommission journal timestamp")
             if datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")) < lower_bound:
+                node_saw_pre_window = True
                 continue
             event = record.get("event")
             if isinstance(event, str) and event.startswith(DECOMMISSION_EVENT_PREFIX):
@@ -498,6 +505,11 @@ def gate_contention_journal_records(
                 continue
             _assert_gate_contention_identified(text, "decommission journal gate contention")
             matches.append({**record, "node": node})
+        if node_truncated and not node_saw_pre_window:
+            # A capped file tail is harmless when it starts before the
+            # collection window; fail only if the retained tail starts inside
+            # the window and may have lost relevant records.
+            raise PoolStatusError("decommission journal log tail truncated within the collection window")
     if fresh_decommission_records == 0:
         raise PoolStatusError("decommission journal has no fresh decommission records")
     if not matches:
