@@ -1032,20 +1032,43 @@ test_kms101() {
   printf '%s' "${body}" | grep -qiE 'running|healthy|ready|ok' || { echo "service-status unexpected: ${body}"; return 1; }
 }
 
-test_kms102() {
-  local cfg
+kms_backend_configure_body() {
+  # The configure request for the backend this run deployed, as the admin API
+  # expects it.
   if [ "${KMS_BACKEND}" = "local" ]; then
     # master_key must be omitted: the admin API refuses any non-empty value
     # (even an identical one) and carries the existing key over.
-    cfg="{\"backend_type\":\"Local\",\"key_dir\":\"/var/lib/rustfs/kms\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  else
-    cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
+    jq -cn --arg key_id "${KMS_DEFAULT_KEY_ID}" \
+      '{backend_type: "Local", key_dir: "/var/lib/rustfs/kms", default_key_id: $key_id}'
+    return
   fi
+  # A plain-HTTP Vault is accepted only with the development flag in the
+  # request itself: configure does not read RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS
+  # from the node environment for Vault backends, and rejects the request
+  # before persisting anything.
+  jq -cn --arg address "${VAULT_ADDRESS}" --arg token "${VAULT_TOKEN}" --arg kv_mount "${VAULT_KV_MOUNT}" \
+    --arg prefix "${VAULT_KEY_PATH_PREFIX}" --arg key_id "${KMS_DEFAULT_KEY_ID}" \
+    '{backend_type: "VaultKV2", address: $address, auth_method: {Token: {token: $token}}, kv_mount: $kv_mount,
+      key_path_prefix: $prefix, default_key_id: $key_id}
+     + (if ($address | startswith("http://")) then {allow_insecure_dev_defaults: true} else {} end)'
+}
+
+kms_configure_backend() {
+  # usage: kms_configure_backend LABEL
+  # A rejected configuration still answers HTTP 200, carrying success=false and
+  # the reason, and persists nothing. Only success=true means it was applied.
+  local label="$1" cfg body code
+  cfg="$(kms_backend_configure_body)" || { echo "${label}: could not build the request body"; return 1; }
+  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || { echo "${label} -> HTTP ${code}: ${body}"; return 1; }
+  printf '%s' "${body}" | jq -e '.success == true' >/dev/null 2>&1 || { echo "${label} rejected: ${body}"; return 1; }
+}
+
+test_kms102() {
   # stop first (ignored if already stopped) so configure -> start is observable
   rc_run admin kms stop local --yes || true
   local body code
-  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "configure -> HTTP ${code}: ${body}"; return 1; }
+  kms_configure_backend configure || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
   body="$(admin_api GET /rustfs/admin/v3/kms/status "")"; code="$(admin_api_code)"
@@ -1681,23 +1704,42 @@ test_kms106() {
 }
 
 test_kms107() {
-  local node="${NODES[0]}" host matched=0
+  local node="${NODES[0]}" host matched=0 persisted=0 probe
   local -a workers=()
   read -r -a workers <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
   # Persist an explicit configuration even when KMS-107 runs by itself.
   test_kms102 || return 1
+  # Remote exit status: 0 sealed marker found, 1 configuration present without
+  # the marker, 3 no persisted configuration on this host.
   for host in "${workers[@]}"; do
-    if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG'
+    probe=0
+    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG' || probe=$?
+present=0
 for config in /data/rustfs{1..4}/mnmd/.rustfs.sys/config/kms_config.json; do
   for shard in "$config/xl.meta" "$config"/*/part.*; do
-    [ -f "$shard" ] && grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
+    [ -f "$shard" ] || continue
+    present=1
+    grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
   done
 done
-exit 1
+[ "$present" -eq 1 ] && exit 1
+exit 3
 CHECK_CONFIG
-    then matched=1; break; fi
+    case "${probe}" in
+      0) matched=1; break ;;
+      1) persisted=1 ;;
+      3) ;;
+      *) echo "could not inspect the persisted KMS configuration on ${host} (exit ${probe})"; return 1 ;;
+    esac
   done
-  [ "${matched}" -eq 1 ] || { echo "sealed field missing from the persisted KMS configuration"; return 1; }
+  if [ "${matched}" -ne 1 ]; then
+    if [ "${persisted}" -eq 1 ]; then
+      echo "sealed field missing from the persisted KMS configuration"
+    else
+      echo "no persisted KMS configuration found on any drive"
+    fi
+    return 1
+  fi
   new_bucket kms107-sealed || return 1
   make_test_file "${TEST_TMP}/kms107-original" 4096
   aws_run s3api put-object --bucket kms107-sealed --key probe --body "${TEST_TMP}/kms107-original" \
@@ -1721,15 +1763,9 @@ CHECK_CONFIG
 }
 
 test_kms108() {
-  local body code node="${NODES[0]}" cfg
+  local body code node="${NODES[0]}"
   rc_run admin kms stop local --yes || true
-  if [ "${KMS_BACKEND}" = "local" ]; then
-    cfg="{\"backend_type\":\"Local\",\"key_dir\":\"/var/lib/rustfs/kms\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  else
-    cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  fi
-  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "configure -> HTTP ${code}: ${body}"; return 1; }
+  kms_configure_backend configure || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
   service_action restart "${node}" || return 1
@@ -1752,8 +1788,6 @@ test_kms109() {
     # configure only validates the schema and persists the config; Vault
     # connectivity is checked when the service (re)starts. An unreachable
     # address is therefore accepted here and must surface at restart.
-    local good_cfg
-    good_cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
     body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "{\"backend_type\":\"VaultKV2\",\"address\":\"http://127.0.0.1:1\",\"auth_method\":{\"Token\":{\"token\":\"x\"}},\"kv_mount\":\"k\",\"key_path_prefix\":\"p\"}")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ] && printf '%s' "${body}" | jq -e '.success == true' >/dev/null; then
       echo "configure accepted unreachable vault address (HTTP 200); expecting restart to fail"
@@ -1765,7 +1799,7 @@ test_kms109() {
         if [ "${RC_CODE}" -eq 0 ] && [ "${code}" = "200" ] && printf '%s' "${body}" | grep -qiE 'running|ready|healthy'; then
           echo "KMS restarted as running with unreachable vault address: ${body}"
           rc_run admin kms stop local --yes || true
-          admin_api POST /rustfs/admin/v3/kms/configure "" "${good_cfg}" >/dev/null || true
+          kms_configure_backend "restore configure" >/dev/null || true
           admin_api POST /rustfs/admin/v3/kms/start "" >/dev/null || true
           return 1
         fi
@@ -1773,8 +1807,7 @@ test_kms109() {
       fi
       # restore the working Vault configuration before continuing
       rc_run admin kms stop local --yes || true
-      body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${good_cfg}")"; code="$(admin_api_code)"
-      [ "${code}" = "200" ] || { echo "restore configure -> HTTP ${code}: ${body}"; return 1; }
+      kms_configure_backend "restore configure" || return 1
       body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
       [ "${code}" = "200" ] || { echo "restore start -> HTTP ${code}: ${body}"; return 1; }
     else
