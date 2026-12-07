@@ -224,6 +224,18 @@ class GateContentionReasonTests(unittest.TestCase):
         )
         self.assertEqual(1, len(records))
 
+    def test_truncated_tail_starting_at_the_window_is_accepted(self) -> None:
+        records = gate_contention_journal_records(
+            self.journal(
+                json.dumps({"timestamp": self.SINCE, "event": "decommission_state", "state": "start"}),
+                "__RUSTFS_LOG_TAIL_TRUNCATED__",
+                self.record("decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy"),
+            ),
+            since=self.SINCE,
+            node_count=1,
+        )
+        self.assertEqual(1, len(records))
+
     def test_missing_contention_is_rejected(self) -> None:
         with self.assertRaisesRegex(PoolStatusError, "missing fresh gate-contention evidence"):
             gate_contention_journal_records(

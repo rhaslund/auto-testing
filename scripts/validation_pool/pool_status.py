@@ -476,7 +476,7 @@ def gate_contention_journal_records(
         if not isinstance(output, str):
             raise PoolStatusError("decommission journal node output must be text")
         node_truncated = False
-        node_saw_pre_window = False
+        node_tail_reaches_window_start = False
         for line in output.splitlines():
             if line == LOG_TAIL_TRUNCATED_MARKER:
                 node_truncated = True
@@ -490,8 +490,10 @@ def gate_contention_journal_records(
             if not isinstance(record, dict):
                 continue
             _timestamp(record.get("timestamp"), "decommission journal timestamp")
-            if datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")) < lower_bound:
-                node_saw_pre_window = True
+            observed = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+            if observed <= lower_bound:
+                node_tail_reaches_window_start = True
+            if observed < lower_bound:
                 continue
             event = record.get("event")
             if isinstance(event, str) and event.startswith(DECOMMISSION_EVENT_PREFIX):
@@ -505,10 +507,10 @@ def gate_contention_journal_records(
                 continue
             _assert_gate_contention_identified(text, "decommission journal gate contention")
             matches.append({**record, "node": node})
-        if node_truncated and not node_saw_pre_window:
-            # A capped file tail is harmless when it starts before the
-            # collection window; fail only if the retained tail starts inside
-            # the window and may have lost relevant records.
+        if node_truncated and not node_tail_reaches_window_start:
+            # A capped file tail is harmless when it reaches or predates the
+            # collection window's start; fail only if the retained tail starts
+            # inside the window and may have lost relevant records.
             raise PoolStatusError("decommission journal log tail truncated within the collection window")
     if fresh_decommission_records == 0:
         raise PoolStatusError("decommission journal has no fresh decommission records")
