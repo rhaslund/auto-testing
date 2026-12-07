@@ -11303,6 +11303,31 @@
           }
         },
         {
+          "id": "source-procedure.kms.kms-610",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "With KMS enabled and no service default key, a keyless SSE-KMS PUT returns InvalidRequest, while an AES256 PUT and GET succeed with no KMS key ID and exact plaintext readback."
+          ],
+          "probes": {
+            "sourceCase": "KMS-610",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-kms-test.sh",
+            "topology": "configured-suite"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-kms-test.sh"
+            ],
+            "case_ids": [
+              "KMS-610"
+            ]
+          }
+        },
+        {
           "id": "source-procedure.kms.kms-401",
           "source_status": "procedure-ready",
           "priority": "P1",

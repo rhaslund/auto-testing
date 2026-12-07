@@ -46,6 +46,7 @@ The server of this suite runs KMS with the default key `kms-default` on the Loca
 | `KMS-607` | SsePutHeaderNegatives | Ten malformed SSE header combinations are refused with 400 InvalidArgument and a missing KMS key with 400 KMS.NotFoundException; a HEAD of each key answers 404. |
 | `KMS-608` | SseReadHeaderMismatch | Seven GET requests whose SSE headers do not match how the object was stored, an SSE-KMS object included, are refused with the exact error code and return no object bytes. |
 | `KMS-609` | ContextAndEtagNotEchoed | PUT, GET and HEAD keep the KMS encryption context private. Listings expose the content MD5 for new single-part SSE-S3 and plaintext objects, and opaque ETags for SSE-KMS and SSE-C. |
+| `KMS-610` | SseS3WithoutKmsDefault | With KMS enabled and the service default key unset, a keyless SSE-KMS PUT returns `InvalidRequest`. SSE-S3 returns `AES256` without a KMS key ID and reads back the original bytes. Run this case independently with `rustfs-kms-test.sh --cases KMS-610`. |
 
 ## Running one case
 

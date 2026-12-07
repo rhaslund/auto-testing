@@ -213,8 +213,10 @@ RUSTFS_SECRET_KEY=${SECRET_KEY}
 RUSTFS_VOLUMES="${volumes}"
 RUSTFS_KMS_ENABLE=true
 RUSTFS_KMS_BACKEND=${KMS_BACKEND}
-RUSTFS_KMS_DEFAULT_KEY_ID=${KMS_DEFAULT_KEY_ID}
 EOF
+  if [ -n "${KMS_DEFAULT_KEY_ID}" ]; then
+    printf 'RUSTFS_KMS_DEFAULT_KEY_ID=%s\n' "${KMS_DEFAULT_KEY_ID}"
+  fi
   case "${KMS_BACKEND}" in
     local)
       cat <<EOF
@@ -701,7 +703,9 @@ EOF
     export AWS_EC2_METADATA_DISABLED=true
     log "rc alias 'local' -> ${ENDPOINT}; aws env configured (region ${REGION})"
     # Create the configured default key so roundtrip / default-key flows work.
-    rc admin kms key create local --name "${KMS_DEFAULT_KEY_ID}" --json >/dev/null 2>&1 || true
+    if [ -n "${KMS_DEFAULT_KEY_ID}" ]; then
+      rc admin kms key create local --name "${KMS_DEFAULT_KEY_ID}" --json >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -884,6 +888,10 @@ KMS_KEY_NAME=""
 KMS_DEFAULT_KEY_ID_USED=""
 
 run_all_tests() {
+  if [ "${SELECTED_CASES}" = KMS-610 ]; then
+    run_test KMS-610 "SseS3WithoutKmsDefault" test_kms610
+    return
+  fi
   run_test KMS-101 "KmsStatus"              test_kms101
   run_test KMS-102 "DynamicConfigureStart"  test_kms102
   run_test KMS-103 "StopRestart"            test_kms103
@@ -968,6 +976,40 @@ test_kms606() { sse_contract_case KMS-606; }
 test_kms607() { sse_contract_case KMS-607; }
 test_kms608() { sse_contract_case KMS-608; }
 test_kms609() { sse_contract_case KMS-609; }
+
+test_kms610_roundtrip() {
+  local bucket="$1" fixture="${TEST_TMP}/kms610-object"
+  make_test_file "${fixture}" 71680 || return 1
+  aws_run s3api put-object --bucket "${bucket}" --key no-default --body "${fixture}" \
+    --server-side-encryption aws:kms
+  assert_aws_fails || return 1
+  if [[ "${AWS_OUT}" != *'(InvalidRequest)'* || "${AWS_OUT}" != *'KMS service has no default key'* ]]; then
+    echo "SSE-KMS did not report that its service default is unset: ${AWS_OUT}"
+    return 1
+  fi
+
+  aws_run s3api put-object --bucket "${bucket}" --key managed --body "${fixture}" \
+    --server-side-encryption AES256 --output json
+  assert_aws_ok || return 1
+  jq -e '.ServerSideEncryption == "AES256" and (.SSEKMSKeyId == null)' <<<"${AWS_OUT}" >/dev/null || return 1
+  aws_run s3api get-object --bucket "${bucket}" --key managed --output json "${TEST_TMP}/kms610-readback"
+  assert_aws_ok || return 1
+  jq -e '.ServerSideEncryption == "AES256" and (.SSEKMSKeyId == null)' <<<"${AWS_OUT}" >/dev/null || return 1
+  cmp "${fixture}" "${TEST_TMP}/kms610-readback"
+}
+
+test_kms610() {
+  local bucket="kms610-${RANDOM}-$$" rc=0 key
+  new_bucket "${bucket}" || return 1
+  test_kms610_roundtrip "${bucket}" || rc=$?
+  for key in no-default managed; do
+    aws_run s3api delete-object --bucket "${bucket}" --key "${key}"
+    assert_aws_ok || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  done
+  aws_run s3api delete-bucket --bucket "${bucket}"
+  assert_aws_ok || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  [ "${rc}" -eq 0 ] && [ "${VALIDATION_OBJECT_CLEANUP_STATUS}" = PASS ]
+}
 
 test_kms101() {
   rc_run admin kms status local --json
@@ -2433,6 +2475,7 @@ Usage:
   --ssh-user <user>         SSH user for the test nodes (default: azureuser)
   --log-file <path>         Tee output to a log file
   --dry-run                 Preview commands without executing them
+  --cases KMS-610           Run the isolated SSE-S3 case with no KMS default key
   --validation-case ID      Run only kms.sse-kms-round-trip (local, single-single)
   --validation-artifacts-dir DIR  Write canonical result and evidence
   --candidate-manifest FILE  Immutable candidate manifest
@@ -2514,6 +2557,17 @@ main() {
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
   IFS=',' read -r -a BACKENDS <<<"${backends_arg}"
   [ "${#BACKENDS[@]}" -gt 0 ] || die "no backends selected (--backends local,vault-kv2)"
+
+  if [[ ",${SELECTED_CASES}," == *,KMS-610,* ]]; then
+    [ "${SELECTED_CASES}" = KMS-610 ] || die "KMS-610 needs its own environment without a KMS default key"
+    if grep -qE '^RUSTFS_KMS_DEFAULT_KEY_ID(_FILE)?=' <<<"${KMS_EXTRA_ENV}"; then
+      die "KMS-610 requires the KMS default key to be unset"
+    fi
+    KMS_DEFAULT_KEY_ID=""
+    if ! grep -q '^RUSTFS_SSE_S3_MASTER_KEY=' <<<"${KMS_EXTRA_ENV}"; then
+      KMS_EXTRA_ENV="${KMS_EXTRA_ENV:+${KMS_EXTRA_ENV}$'\n'}RUSTFS_SSE_S3_MASTER_KEY=YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU="
+    fi
+  fi
 
   local _p
   for _p in /root/.local/bin /home/*/.local/bin /usr/local/bin; do
