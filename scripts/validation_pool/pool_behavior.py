@@ -39,6 +39,7 @@ from pool_status import (
     decommission_complete,
     decommission_entry,
     decommission_multipart_blocked,
+    gate_contention_journal_records,
     multipart_drain_failure_records,
     pool_entries,
     rc_failure_is_retryable,
@@ -1805,20 +1806,46 @@ class PoolHarness:
         self.assert_inventory(case_id, self.client, bucket, inventory + live, "rebalance-live-final")
 
     def case_decommission(self, case_id: str) -> None:
-        bucket, inventory = self.seed_and_expand(case_id)
-        self.start_decommission(case_id)
-        self.wait_decommission(
-            case_id, 0, "active", allow_fast_completion=True
-        )
-        self.wait_decommission(case_id, 0, "complete")
-        self.census(case_id, "after-decommission")
-        self.assert_inventory(
-            case_id,
-            self.retire_decommissioned_pool(case_id),
-            bucket,
-            inventory,
-            "decommission-survivor",
-        )
+        if not self.args.diagnostic_hook:
+            raise RuntimeError("decommission gate-contention verification requires the read-only journal hook")
+        # Exercise contention on the per-target capacity gate so any deferral
+        # reason is checked. Scope the override to this case so later cases
+        # build their server configuration from their own settings.
+        prior_entry_concurrency = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+        os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = "64"
+        try:
+            bucket, inventory = self.seed_and_expand(case_id)
+            since = utc_now()
+            self.start_decommission(case_id)
+            self.wait_decommission(
+                case_id, 0, "active", allow_fast_completion=True
+            )
+            self.wait_decommission(case_id, 0, "complete")
+            reference = self.hook(
+                case_id, "decommission-journal", self.args.diagnostic_hook,
+                ("--phase", "decommission-complete", "--since", since), timeout=60,
+            )
+            journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
+            records = gate_contention_journal_records(
+                journal, since=since, node_count=len(self.args.node_endpoint)
+            )
+            self.save_json(case_id, "decommission-gate-contention.json", {"since": since, "records": records})
+            self.events.record(
+                "decommission.gate-contention", case=case_id, since=since, records=len(records)
+            )
+            self.census(case_id, "after-decommission")
+            self.assert_inventory(
+                case_id,
+                self.retire_decommissioned_pool(case_id),
+                bucket,
+                inventory,
+                "decommission-survivor",
+            )
+        finally:
+            if prior_entry_concurrency is None:
+                os.environ.pop("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY", None)
+            else:
+                os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = prior_entry_concurrency
 
     def case_decommission_cancel_clear_resume(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(
