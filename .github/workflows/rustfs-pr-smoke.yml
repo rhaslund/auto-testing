@@ -13,6 +13,7 @@ on:
       - scripts/validation_scanner_all_in_one/**
       - scripts/validation_listing/**
       - scripts/validation_retention/**
+      - scripts/validation_range/**
       - scripts/validation_transport/**
       - scripts/validation_heal/mount_restart.sh
       - scripts/perf_gate/**
@@ -63,6 +64,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/validation_listing/slow_get_budget.sh
           bash -n scripts/validation_retention/retention_admission.sh
+          bash -n scripts/validation_range/warm_range_purge.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
           bash -n scripts/validation_heal/mount_restart.sh
           bash -n scripts/run_validation_case.sh \
@@ -114,6 +116,11 @@ jobs:
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
         run: scripts/validation_retention/retention_admission.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify warm Range GET and sample allocator faults
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_range/warm_range_purge.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify inter-node HTTP/2 during DNS-backed startup
         env:

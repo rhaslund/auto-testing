@@ -165,6 +165,16 @@ scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
 
+## Warm single-drive Range GET
+
+Case `s3.warm-range-purge` runs the same candidate image in four fresh single-drive containers, comparing the explicit immediate purge setting (`MIMALLOC_PURGE_DELAY=0`) and the image default in ABBA order. Each round warms thirty signed 4 MiB ranges from a 128 MiB object, then checks that the same reads share one HTTP/1.1 connection and return 206 with exact `Content-Range`, `Content-Length`, and payload bytes. The runner reports process minor faults, cgroup CPU, anonymous memory, physical read bytes, throttling and median time to first byte. The PR Smoke Gate runs the wire assertions and reports the allocator comparison when dispatched with a candidate image.
+
+```bash
+scripts/validation_range/warm_range_purge.sh <rustfs-candidate-image> --assert-fault-reduction
+```
+
+The strict allocator comparison requires zero measured physical reads, at least 128 minor faults per request in each immediate-purge control, and at least a 50% reduction in each image-default round compared with both controls. Run it on a quiet Linux Docker engine with cgroup v2 and curl with AWS SigV4 support. Latency and CPU time are recorded for diagnosis without pass thresholds. [Reported workload and baseline](https://github.com/rustfs/rustfs/issues/10059).
+
 ## Retention admission under concurrent updates
 
 Case `s3.retention-admission.cross-bucket-put` enables a one-request retention budget on a disposable single-drive candidate. A burst of retention updates must include successes and `503 SlowDown` rejections with `Retry-After: 1`. A normal PUT to another bucket must succeed and preserve its bytes. The case reads back an accepted retention, verifies that a rejected request published no retention, then retries it after the burst and reads it back.
