@@ -163,9 +163,9 @@ collect_decommission_logs() {
         rm -f \"\${tail_file}\"
         exit 1
       fi
-      if [ \"\$(wc -l < \"\${tail_file}\")\" -ge 200001 ]; then
-        # Mark a capped tail; the Python side ignores it when the oldest
-        # retained record predates --since.
+      if [ \"\$(\${SUDO} head -n 1 \"\${log_file}\")\" != \"\$(head -n 1 \"\${tail_file}\")\" ]; then
+        # The file has more lines than the tail window; the Python side
+        # ignores the marker when the oldest retained record predates --since.
         echo '__RUSTFS_LOG_TAIL_TRUNCATED__'
       fi
       cat \"\${tail_file}\"
