@@ -7871,18 +7871,18 @@
           }
         },
         {
-          "id": "s3.compatibility.s3c-1408",
+          "id": "s3.compatibility.s3c-1420",
           "source_status": "procedure-ready",
           "priority": "P1",
           "channels": [
             "s3-api"
           ],
           "assertions": [
-            "UnsupportedBucketConfigDelete executes the existing isolated compatibility procedure for S3C-1408.",
-            "DELETE returns HTTP 501 NotImplemented for notification, logging, requestPayment, and accelerate. Each refused operation preserves the stored configuration, and the fixture object bytes match after all configuration operations. Supported PUT clears notification and logging, resets payment to BucketOwner, and suspends acceleration. Ordinary object and bucket cleanup returns HTTP 204."
+            "BucketConfigurationDelete uses a fresh bucket and object to verify configuration-only deletion.",
+            "A GET confirms each fixture configuration before DELETE. Notification and logging DELETE return empty HTTP 204 responses and a subsequent GET confirms the configuration is absent after each individual attempt. Request payment and acceleration DELETE return 501 NotImplemented and preserve the stored configuration. Supported PUT clears or resets all four configurations, and the fixture object bytes remain unchanged. Ordinary cleanup returns HTTP 204, followed by 404 NoSuchBucket for both supported configuration deletes."
           ],
           "probes": {
-            "sourceCase": "S3C-1408",
+            "sourceCase": "S3C-1420",
             "executionMode": "configured-endpoint",
             "runner": "rustfs-s3-compat-test.sh",
             "topology": "single-1disk"
@@ -7892,7 +7892,7 @@
               "rustfs-s3-compat-test.sh"
             ],
             "case_ids": [
-              "S3C-1408"
+              "S3C-1420"
             ]
           }
         },
