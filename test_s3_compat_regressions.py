@@ -156,13 +156,18 @@ def _make_handler(state: _MockS3State):
                     self._xml_err(404, "NoSuchBucket")
                     return
 
+                copy_src = self.headers.get("x-amz-copy-source")
+
                 # Conditional If-Match on current delete marker (#9081)
                 if_match = self.headers.get("If-Match")
                 existing = state.objects[bucket].get(key, [])
                 latest = existing[-1] if existing else None
                 if if_match:
                     if latest is None or latest.get("delete_marker"):
-                        if state.defect != "if_match_delete_marker_200":
+                        if state.defect == "if_match_marker_adds_version" and latest:
+                            extra = {**existing[0], "version_id": state.next_id("v")}
+                            existing.insert(-1, extra)
+                        if state.defect != ("if_match_marker_copy_200" if copy_src else "if_match_marker_put_200"):
                             self._xml_err(404, "NoSuchKey")
                             return
                     elif latest["etag"] != if_match:
@@ -170,7 +175,6 @@ def _make_handler(state: _MockS3State):
                         return
 
                 # CopyObject
-                copy_src = self.headers.get("x-amz-copy-source")
                 if copy_src:
                     if self.headers.get("x-amz-copy-source-if-match") and state.defect != "copy_if_match_200":
                         self._xml_err(412, "PreconditionFailed")
@@ -477,16 +481,23 @@ def _make_handler(state: _MockS3State):
                         self._xml_err(403, "AccessDenied")
                     return
                 hist = state.objects.get(bucket, {}).get(key, [])
-                if not hist or hist[-1].get("delete_marker"):
+                if "versionId" in q:
+                    rec = next((item for item in hist if item["version_id"] == q["versionId"]), None)
+                    if rec is None:
+                        self._xml_err(404, "NoSuchVersion")
+                        return
+                else:
+                    rec = hist[-1] if hist else None
+                if not rec or rec["delete_marker"]:
                     self._xml_err(404, "NoSuchKey")
                     return
-                rec = hist[-1]
                 hdrs = {"ETag": rec["etag"]}
                 hdrs.update(rec["meta"])
                 hdrs.update(self._cors_headers(bucket))
                 if rec["expires"] and state.defect != "missing_expires":
                     hdrs["Expires"] = rec["expires"]
-                self._send(200, rec["body"], hdrs)
+                body = b"altered version" if "versionId" in q and state.defect == "wrong_version_bytes" else rec["body"]
+                self._send(200, body, hdrs)
 
         def do_DELETE(self):
             if not self._check_amz_date():
@@ -515,9 +526,12 @@ def _make_handler(state: _MockS3State):
                     self._xml_err(400, "InvalidArgument", f"unsupported query: {unsupported}")
                     return
                 if bucket in state.buckets and state.buckets[bucket]["versioning"] and "versionId" not in q:
+                    marker_id = state.next_id("dm")
                     state.objects[bucket].setdefault(key, []).append(
-                        {"delete_marker": True, "version_id": state.next_id("dm"), "body": b"", "etag": "", "meta": {}, "expires": None, "tag_count": 0, "mpu": False}
+                        {"delete_marker": True, "version_id": marker_id, "body": b"", "etag": "", "meta": {}, "expires": None, "tag_count": 0, "mpu": False}
                     )
+                    self._send(204, headers={"x-amz-delete-marker": "true", "x-amz-version-id": marker_id})
+                    return
                 else:
                     state.objects.get(bucket, {}).pop(key, None)
                 self._send(204)
@@ -580,9 +594,19 @@ class S3CompatRegressionsTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_conditional_writes_require_rejection_and_unchanged_versions(self):
+        for defect, message in (
+            ("if_match_marker_put_200", "If-Match PUT on delete marker"),
+            ("if_match_marker_copy_200", "If-Match CopyObject on delete marker"),
+            ("if_match_marker_adds_version", "changed the version history"),
+            ("wrong_version_bytes", "changed the original version"),
+        ):
+            with self.subTest(defect=defect):
+                with self.assertRaisesRegex(CaseFailed, message):
+                    self._run_with_stub("S3C-1408", defect=defect)
+
     def test_mutations_fail_every_oracle(self):
         mutations = [
-            ("S3C-1408", "if_match_delete_marker_200"),
             ("S3C-1409", "drop_hoisted_meta"),
             ("S3C-1410", "empty_mpu_version_etag"),
             ("S3C-1411", "leading_slash_invalid_arg"),

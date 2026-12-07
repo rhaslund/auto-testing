@@ -118,6 +118,56 @@ class S3CompatibilityCatalogTests(unittest.TestCase):
             self.assertEqual("configured-endpoint", case["probes"]["executionMode"])
             self.assertEqual("rustfs-s3-compat-test.sh", case["probes"]["runner"])
 
+    def test_conditional_write_and_bucket_config_delete_dispatch_separately(self) -> None:
+        shell = """
+            source "$1"
+            run_test() {
+                case "$1" in S3C-1408|S3C-1420) printf '%s %s %s\\n' "$@";; esac
+                return 0
+            }
+            run_all_tests
+            run_s3_regression_cases
+            s3_compat_regression_case() { printf 'wire regression %s\\n' "$1"; }
+            s3_signed_curl() { printf 000; }
+            test_s3c1408
+        """
+        result = subprocess.run(
+            ["bash", "-c", shell, "_", str(SCRIPT)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "S3C-1420 BucketConfigurationDelete test_s3c1420",
+            "S3C-1408 ConditionalIfMatchOnDeleteMarker test_s3c1408",
+            "wire regression S3C-1408",
+        ])
+
+    def test_duplicate_case_registration_fails_before_topology_setup(self) -> None:
+        shell = """
+            source "$1"
+            if [ -n "$2" ]; then S3_COMPAT_REGRESSION_ENTRIES+=("$2"); fi
+            need_cmd() { :; }
+            env_setup() { echo 'setup reached'; exit 0; }
+            if main --dry-run --topology single-single --cases S3C-1409; then exit 0; else exit "$?"; fi
+        """
+        for entry, error in (
+            ("", ""),
+            ("S3C-1408:UnsupportedBucketConfigDelete:test_s3c1408", "duplicate S3 case ID: S3C-1408"),
+            ("S3C-1499:OtherRegression:test_s3c1420", "duplicate S3 case handler: test_s3c1420"),
+        ):
+            with self.subTest(entry=entry):
+                result = subprocess.run(
+                    ["bash", "-c", shell, "_", str(SCRIPT), entry],
+                    text=True, capture_output=True,
+                )
+                if error:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(error, result.stderr)
+                    self.assertNotIn("setup reached", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("setup reached", result.stdout)
+
     def test_validation_dispatch_accepts_compatibility_case_prefix(self) -> None:
         dispatcher = (ROOT / "scripts/run_validation_case.sh").read_text(encoding="utf-8")
         self.assertIn("s3.compatibility.*", dispatcher)

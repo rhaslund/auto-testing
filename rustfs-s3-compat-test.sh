@@ -1242,6 +1242,19 @@ run_all_tests() {
   run_test SNW-114 "ResponseAndChecksum"     test_snw114
 }
 
+# Check both case lists before selecting tests or setting up a topology.
+validate_case_registry() (
+  local ids=" " handlers=" "
+  run_test() {
+    [[ "${ids}" != *" $1 "* ]] || die "duplicate S3 case ID: $1"
+    [[ "${handlers}" != *" $3 "* ]] || die "duplicate S3 case handler: $3 ($1)"
+    ids+="$1 "
+    handlers+="$3 "
+  }
+  run_all_tests
+  run_s3_regression_cases
+)
+
 # Keep the validation fixture together so CRUD, ETag, metadata, and errors
 # describe the same object rather than separate S3C-* fixtures.
 test_validation_s3_basic_object_round_trip() {
@@ -4211,6 +4224,7 @@ main() {
     fi
   fi
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
+  validate_case_registry || return 1
   # aws may be installed under a user-local bin not present in the default PATH.
   local _p
   for _p in /root/.local/bin /home/*/.local/bin /usr/local/bin; do

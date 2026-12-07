@@ -153,40 +153,54 @@ def case_s3c_1408(ctx: S3CompatContext) -> dict[str, Any]:
     _create_bucket(client, bucket)
     try:
         _enable_versioning(client, bucket)
-        put1 = client.request("PUT", f"/{bucket}/target.txt", body=b"initial-version")
-        require_status(put1, 200, "initial PUT")
-        etag1 = put1.header("etag")
-        if not etag1:
-            raise CaseFailed("initial PUT missing ETag")
+        source = f"/{bucket}/source.txt"
+        require_status(client.request("PUT", source, body=b"copy-source-data"), 200, "copy source PUT")
 
-        # Put a source object for conditional CopyObject as well.
-        src = client.request("PUT", f"/{bucket}/source.txt", body=b"copy-source-data")
-        require_status(src, 200, "copy source PUT")
+        original = b"initial-version"
+        statuses = {}
+        failures = []
+        for operation, key, headers, body in (
+            ("PUT", "put-target.txt", {}, b"should-not-overwrite"),
+            ("CopyObject", "copy-target.txt", {"x-amz-copy-source": source}, b""),
+        ):
+            path = f"/{bucket}/{key}"
+            try:
+                put = client.request("PUT", path, body=original)
+                require_status(put, 200, f"{operation} fixture PUT")
+                etag = put.header("etag")
+                version_id = put.header("x-amz-version-id")
+                if not etag or not version_id or version_id == "null":
+                    raise CaseFailed(f"{operation} fixture PUT did not return an ETag and a version ID")
 
-        # Delete target.txt to place a delete marker as the current version.
-        del_resp = client.request("DELETE", f"/{bucket}/target.txt")
-        require_status(del_resp, (200, 204), "create delete marker")
+                deleted = client.request("DELETE", path)
+                require_status(deleted, 204, f"{operation} create delete marker")
+                marker_id = deleted.header("x-amz-version-id")
+                if deleted.header("x-amz-delete-marker") != "true" or not marker_id or marker_id == version_id:
+                    raise CaseFailed(f"{operation} fixture DELETE did not create a distinct delete marker")
 
-        # Conditional PUT with If-Match against the deleted key MUST fail with 404 (not 200).
-        cond_put = client.request(
-            "PUT",
-            f"/{bucket}/target.txt",
-            body=b"should-not-overwrite",
-            headers={"If-Match": etag1},
-        )
-        require_error(cond_put, 404, ("NoSuchKey",), "If-Match PUT on delete marker")
+                response = client.request("PUT", path, body=body, headers={**headers, "If-Match": etag})
+                require_error(response, 404, ("NoSuchKey",), f"If-Match {operation} on delete marker")
 
-        # Conditional CopyObject with destination If-Match against the deleted key MUST fail with 404.
-        cond_copy = client.request(
-            "PUT",
-            f"/{bucket}/target.txt",
-            headers={"x-amz-copy-source": f"/{bucket}/source.txt", "If-Match": etag1},
-        )
-        require_error(cond_copy, 404, ("NoSuchKey",), "If-Match CopyObject on delete marker")
+                require_status(client.request("HEAD", path), 404, f"HEAD after rejected {operation}")
+                listing = client.request("GET", f"/{bucket}", query={"versions": "", "prefix": key})
+                require_status(listing, 200, f"ListObjectVersions after rejected {operation}")
+                history = listing.xml()
+                versions = [xml_find_text(item, "VersionId") for item in xml_find_all(history, "Version")]
+                markers = [xml_find_text(item, "VersionId") for item in xml_find_all(history, "DeleteMarker")]
+                if versions != [version_id] or markers != [marker_id]:
+                    raise CaseFailed(f"Rejected {operation} changed the version history: {versions=}, {markers=}")
 
-        head_after = client.request("HEAD", f"/{bucket}/target.txt")
-        require_status(head_after, 404, "HEAD after rejected conditional writes")
-        return {"bucket": bucket, "etag": etag1, "put_status": cond_put.status, "copy_status": cond_copy.status}
+                previous = client.request("GET", path, query={"versionId": version_id})
+                require_status(previous, 200, f"GET original version after rejected {operation}")
+                if previous.body != original or previous.header("etag") != etag:
+                    raise CaseFailed(f"Rejected {operation} changed the original version")
+                statuses[operation] = response.status
+            except CaseFailed as exc:
+                failures.append(f"{operation}: {exc}")
+
+        if failures:
+            raise CaseFailed(" | ".join(failures))
+        return {"bucket": bucket, "put_status": statuses["PUT"], "copy_status": statuses["CopyObject"]}
     finally:
         _cleanup_bucket(client, bucket)
 

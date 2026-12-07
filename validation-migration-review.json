@@ -10,7 +10,7 @@
     "docs/source-test-migration-inventory.md": "ac434d583c69f9c2a1128e4a84eb52d9bf46395f3fe22383b2a2d5ce9a0bddd5",
     "docs/validation-migration-map.md": "b8dd536df1f1e14324f27bbe61cb3ea796aeb3f7220876c36a828e9d80a9dffc",
     "rustfs-kms-test.sh": "65313670ff76c804345a883d27b8e15f6e5bb0be7e79ccdbedb2e318eaa03404",
-    "rustfs-s3-compat-test.sh": "e2a3445b2a2e56bca910ea2edf579db90390090d48c89c0c65dc97ceb5387712",
+    "rustfs-s3-compat-test.sh": "989c71f2deec0695f2a0b05c16dada89b943c7c9c12b6e838568aadbdc17c6b0",
     "rustfs-security-test.sh": "5de4fb67fb5587b0595cd8120364e955af8bb0210a82c9e068794408b7f99ae6",
     "rustfs-storage-test.sh": "fc5692b0d9424a723662dd8d4007b1ca3406a89c08a9a5e3e6cae77f7958a66c",
     "rustfs-table-test.sh": "e6f8a1a171c546f41b0fc611f1f6eb753aa7149fa79142215cec3fc6b69bbb91",
@@ -134,7 +134,7 @@
     "test_validation_ilm.py": "f4d361850f278a5be965f05ff8950d91347907be2253bfa31a1864ae5b2a730c",
     "test_validation_pool.py": "da1ef26b9d53f371656bbb4e6f9af600c3f1726fe10b4d07ac45745580fb522f",
     "test_validation_replication.py": "3fe52990470926ef4b9e9f72ab9a0ae5f79c501dad9461ff7d037fc8b7bbe8ec",
-    "test_validation_s3_compatibility.py": "23390cc463cea7156b1377bb54cc9639bc0b55177a58b471a1c7cf8a4ecbbbf5",
+    "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
     "test_validation_scanner_usage.py": "52153a44bf38546f3f2f3746b755e25a265eabfa2e07a9634340bfbc3b9e8cfd",
     "validation-cases.json": "e8491b415286ee32df1ca3ffe3786f6532c0a1183dedca316c638b059f230296"
   },
