@@ -75,6 +75,13 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 ADMIN_PREFIX = "/rustfs/admin/v3"
 EXTRA_POOL_CASE_IDS = ("pool.multi-pool-bulk-delete-contention",)
 ALL_POOL_CASE_IDS = CASE_IDS + EXTRA_POOL_CASE_IDS
+# pool.decommission must create enough concurrent bucket/set work that the
+# per-target capacity gate is actually contended. Eight buckets keep the
+# fixture small while exceeding the two-worker-per-set model in 1.0.7.
+DECOMMISSION_CONTENTION_BUCKETS = 8
+DECOMMISSION_CONTENTION_OBJECTS = 8
+DECOMMISSION_CONTENTION_OBJECT_BYTES = 2 * 1024 * 1024
+DECOMMISSION_CONTENTION_BUCKET_CONCURRENCY = "8"
 
 
 def select_pool_cases(requested_cases: list[str] | None) -> tuple[str, ...]:
@@ -762,8 +769,8 @@ class PoolHarness:
         digest = hashlib.sha256(f"{self.args.run_id}:{case_id}".encode()).hexdigest()[:14]
         return f"rv-pool-{digest}"
 
-    def create_bucket(self, case_id: str) -> str:
-        bucket = self.bucket_name(case_id)
+    def create_bucket(self, case_id: str, *, suffix: str | None = None) -> str:
+        bucket = self.bucket_name(case_id if suffix is None else f"{case_id}:{suffix}")
         self.client.create_bucket(Bucket=bucket)
         self.created_buckets.add(bucket)
         self.events.record("bucket.created", case=case_id, bucket=bucket)
@@ -1533,6 +1540,34 @@ class PoolHarness:
         )
         return bucket, inventory
 
+    def seed_decommission_contention_buckets(self, case_id: str) -> list[tuple[str, list[dict[str, Any]]]]:
+        """Seed several owned buckets before expansion so decommission runs
+        more entry work than the per-set worker floor, whatever candidate
+        version is under test."""
+        buckets = []
+        for index in range(DECOMMISSION_CONTENTION_BUCKETS):
+            bucket = self.create_bucket(case_id, suffix=f"decommission-{index}")
+            inventory = self.put_inventory(
+                case_id,
+                bucket,
+                count=DECOMMISSION_CONTENTION_OBJECTS,
+                size=DECOMMISSION_CONTENTION_OBJECT_BYTES,
+                prefix=f"decommission-{index}",
+            )
+            self.assert_inventory(
+                case_id, self.client, bucket, inventory, f"before-expansion-bucket-{index}"
+            )
+            buckets.append((bucket, inventory))
+        self.census(case_id, "before-decommission-expansion")
+        self.apply_topology(case_id, "expanded")
+        self.pool_snapshot(case_id, "decommission-after-expansion", 2)
+        retained = self.retained_pool_client()
+        for index, (bucket, inventory) in enumerate(buckets):
+            self.assert_inventory(
+                case_id, retained, bucket, inventory, f"after-expansion-bucket-{index}"
+            )
+        return buckets
+
     def case_status(self, case_id: str) -> None:
         bucket = self.create_bucket(case_id)
         body = deterministic_payload(case_id, 8193)
@@ -1809,12 +1844,17 @@ class PoolHarness:
         if not self.args.diagnostic_hook:
             raise RuntimeError("decommission gate-contention verification requires the read-only journal hook")
         # Exercise contention on the per-target capacity gate so any deferral
-        # reason is checked. Scope the override to this case so later cases
-        # build their server configuration from their own settings.
+        # reason is checked. Multiple buckets matter: the 1.0.7 worker model
+        # caps entry workers per set, while current main uses the entry limit.
+        # Scope both overrides to this case so later cases build their server
+        # configuration from their own settings, and restore them before the
+        # retired topology is written.
         prior_entry_concurrency = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+        prior_bucket_concurrency = os.environ.get("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY")
         os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = "64"
+        os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = DECOMMISSION_CONTENTION_BUCKET_CONCURRENCY
         try:
-            bucket, inventory = self.seed_and_expand(case_id)
+            buckets = self.seed_decommission_contention_buckets(case_id)
             since = utc_now()
             self.start_decommission(case_id)
             self.wait_decommission(
@@ -1829,23 +1869,33 @@ class PoolHarness:
             records = gate_contention_journal_records(
                 journal, since=since, node_count=len(self.args.node_endpoint)
             )
-            self.save_json(case_id, "decommission-gate-contention.json", {"since": since, "records": records})
-            self.events.record(
-                "decommission.gate-contention", case=case_id, since=since, records=len(records)
-            )
-            self.census(case_id, "after-decommission")
-            self.assert_inventory(
+            self.save_json(
                 case_id,
-                self.retire_decommissioned_pool(case_id),
-                bucket,
-                inventory,
-                "decommission-survivor",
+                "decommission-gate-contention.json",
+                {"since": since, "buckets": len(buckets), "records": records},
+            )
+            self.events.record(
+                "decommission.gate-contention",
+                case=case_id,
+                since=since,
+                buckets=len(buckets),
+                records=len(records),
             )
         finally:
             if prior_entry_concurrency is None:
                 os.environ.pop("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY", None)
             else:
                 os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = prior_entry_concurrency
+            if prior_bucket_concurrency is None:
+                os.environ.pop("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY", None)
+            else:
+                os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = prior_bucket_concurrency
+        self.census(case_id, "after-decommission")
+        survivor = self.retire_decommissioned_pool(case_id)
+        for index, (bucket, inventory) in enumerate(buckets):
+            self.assert_inventory(
+                case_id, survivor, bucket, inventory, f"decommission-survivor-bucket-{index}"
+            )
 
     def case_decommission_cancel_clear_resume(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(

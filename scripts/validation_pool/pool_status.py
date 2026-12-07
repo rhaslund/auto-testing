@@ -500,6 +500,8 @@ def gate_contention_journal_records(
             matches.append({**record, "node": node})
     if fresh_decommission_records == 0:
         raise PoolStatusError("decommission journal has no fresh decommission records")
+    if not matches:
+        raise PoolStatusError("missing fresh gate-contention evidence")
     return matches
 
 

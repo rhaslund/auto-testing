@@ -79,6 +79,9 @@ admin_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204;
         self.assertIn("--rawfile output0", script)
         self.assertIn("--rawfile output1", script)
         self.assertNotIn('--arg output0 "${output0}"', script)
+        self.assertNotIn("2>/dev/null || true", script)
+        self.assertIn("decommission log tail truncated", script)
+        self.assertIn("no decommission logs collected", script)
 
     def test_catalog_drives_case_selection(self) -> None:
         self.assertEqual(16, len(POOL_CASE_IDS))
@@ -163,18 +166,26 @@ class GateContentionReasonTests(unittest.TestCase):
             )
 
     def test_records_before_the_collection_window_are_ignored(self) -> None:
-        records = gate_contention_journal_records(
-            self.journal(
-                json.dumps({"timestamp": self.SINCE, "event": "decommission_state", "state": "routine_started"}),
-                self.record(
-                    "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy",
-                    timestamp="2026-12-07T11:59:59Z",
+        with self.assertRaisesRegex(PoolStatusError, "missing fresh gate-contention evidence"):
+            gate_contention_journal_records(
+                self.journal(
+                    json.dumps({"timestamp": self.SINCE, "event": "decommission_state", "state": "routine_started"}),
+                    self.record(
+                        "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy",
+                        timestamp="2026-12-07T11:59:59Z",
+                    ),
                 ),
-            ),
-            since=self.SINCE,
-            node_count=1,
-        )
-        self.assertEqual([], records)
+                since=self.SINCE,
+                node_count=1,
+            )
+
+    def test_missing_contention_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PoolStatusError, "missing fresh gate-contention evidence"):
+            gate_contention_journal_records(
+                self.journal(json.dumps({"timestamp": self.SINCE, "event": "decommission_state", "state": "routine_started"})),
+                since=self.SINCE,
+                node_count=1,
+            )
 
     def test_empty_journal_is_rejected(self) -> None:
         with self.assertRaisesRegex(PoolStatusError, "no fresh decommission records"):
@@ -202,7 +213,7 @@ class GateContentionReasonTests(unittest.TestCase):
 
 
 class DecommissionContentionCaseTests(unittest.TestCase):
-    def test_case_scopes_entry_concurrency_and_validates_the_journal(self) -> None:
+    def test_case_scopes_both_concurrency_knobs_and_validates_the_journal(self) -> None:
         harness = PoolHarness.__new__(PoolHarness)
         harness.args = SimpleNamespace(diagnostic_hook='["journal-hook"]', node_endpoint=("http://node-1",))
         harness.events = Mock()
@@ -211,46 +222,68 @@ class DecommissionContentionCaseTests(unittest.TestCase):
         harness.wait_decommission = Mock()
         harness.census = Mock()
         harness.assert_inventory = Mock()
-        harness.retire_decommissioned_pool = Mock(return_value=Mock())
         observed: dict[str, object] = {}
 
-        def seed(case_id: str) -> tuple[str, list]:
+        def seed(case_id: str) -> list[tuple[str, list]]:
             observed["entry_concurrency"] = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
-            return "bucket", []
+            observed["bucket_concurrency"] = os.environ.get("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY")
+            return [("bucket", [])]
 
-        harness.seed_and_expand = Mock(side_effect=seed)
+        def retire(case_id: str) -> Mock:
+            observed["retire_entry_concurrency"] = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+            observed["retire_bucket_concurrency"] = os.environ.get("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY")
+            return Mock()
+
+        harness.seed_decommission_contention_buckets = Mock(side_effect=seed)
+        harness.retire_decommissioned_pool = Mock(side_effect=retire)
         since = "2026-12-07T12:00:00Z"
         with tempfile.TemporaryDirectory() as temp:
             harness.evidence_dir = Path(temp)
+            journal_lines = [
+                json.dumps({"timestamp": since, "event": "decommission_state", "state": "routine_started"}),
+                json.dumps({
+                    "timestamp": since,
+                    "event": "decommission_entry",
+                    "state": "entry_deferred",
+                    "error": "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy",
+                }),
+            ]
             (harness.evidence_dir / "journal.json").write_text(json.dumps({
                 "mode": "decommission-journal",
                 "since": since,
-                "nodes": {"node-1": json.dumps({
-                    "timestamp": since,
-                    "event": "decommission_state",
-                    "state": "routine_started",
-                })},
+                "nodes": {"node-1": "\n".join(journal_lines)},
             }), encoding="utf-8")
             harness.hook = Mock(return_value="journal.json")
-            prior = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+            prior_entry = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+            prior_bucket = os.environ.get("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY")
             os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = "7"
+            os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = "3"
             try:
                 with patch("pool_behavior.utc_now", return_value=since):
                     harness.case_decommission("pool.decommission")
                 self.assertEqual("7", os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"])
+                self.assertEqual("3", os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"])
             finally:
-                if prior is None:
+                if prior_entry is None:
                     os.environ.pop("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY", None)
                 else:
-                    os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = prior
+                    os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = prior_entry
+                if prior_bucket is None:
+                    os.environ.pop("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY", None)
+                else:
+                    os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = prior_bucket
         self.assertEqual("64", observed["entry_concurrency"])
+        self.assertEqual("8", observed["bucket_concurrency"])
+        self.assertEqual("7", observed["retire_entry_concurrency"])
+        self.assertEqual("3", observed["retire_bucket_concurrency"])
         self.assertEqual(
             ("--phase", "decommission-complete", "--since", since),
             harness.hook.call_args.args[3],
         )
         saved = harness.save_json.call_args.args
         self.assertEqual("decommission-gate-contention.json", saved[1])
-        self.assertEqual([], saved[2]["records"])
+        self.assertEqual(1, saved[2]["buckets"])
+        self.assertEqual(1, len(saved[2]["records"]))
 
     def test_case_requires_the_journal_hook(self) -> None:
         harness = PoolHarness.__new__(PoolHarness)
