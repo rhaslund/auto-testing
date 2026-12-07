@@ -10,6 +10,7 @@ from typing import Any
 GATE_CONTENTION_TEXT = "capacity mutation gate is busy"
 GATE_CONTENTION_IDENTITY = "decommission_capacity_gate_busy"
 LOW_FREE_SPACE_TEXT = "minimum free drive threshold"
+DECOMMISSION_EVENT_PREFIX = "decommission"
 
 
 class PoolStatusError(ValueError):
@@ -469,6 +470,7 @@ def gate_contention_journal_records(
     _timestamp(since, "decommission journal.since")
     lower_bound = datetime.fromisoformat(since.replace("Z", "+00:00"))
     matches = []
+    fresh_decommission_records = 0
     for node, output in nodes.items():
         if not isinstance(output, str):
             raise PoolStatusError("decommission journal node output must be text")
@@ -481,6 +483,12 @@ def gate_contention_journal_records(
                 raise PoolStatusError("decommission journal contains malformed JSON") from exc
             if not isinstance(record, dict):
                 continue
+            _timestamp(record.get("timestamp"), "decommission journal timestamp")
+            if datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")) < lower_bound:
+                continue
+            event = record.get("event")
+            if isinstance(event, str) and event.startswith(DECOMMISSION_EVENT_PREFIX):
+                fresh_decommission_records += 1
             text = " ".join(
                 value
                 for value in (record.get("message"), record.get("error"))
@@ -488,11 +496,10 @@ def gate_contention_journal_records(
             )
             if GATE_CONTENTION_TEXT not in text:
                 continue
-            _timestamp(record.get("timestamp"), "decommission journal timestamp")
-            if datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")) < lower_bound:
-                continue
             _assert_gate_contention_identified(text, "decommission journal gate contention")
             matches.append({**record, "node": node})
+    if fresh_decommission_records == 0:
+        raise PoolStatusError("decommission journal has no fresh decommission records")
     return matches
 
 

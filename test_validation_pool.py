@@ -164,14 +164,37 @@ class GateContentionReasonTests(unittest.TestCase):
 
     def test_records_before_the_collection_window_are_ignored(self) -> None:
         records = gate_contention_journal_records(
-            self.journal(self.record(
-                "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy",
-                timestamp="2026-12-07T11:59:59Z",
-            )),
+            self.journal(
+                json.dumps({"timestamp": self.SINCE, "event": "decommission_state", "state": "routine_started"}),
+                self.record(
+                    "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy",
+                    timestamp="2026-12-07T11:59:59Z",
+                ),
+            ),
             since=self.SINCE,
             node_count=1,
         )
         self.assertEqual([], records)
+
+    def test_empty_journal_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PoolStatusError, "no fresh decommission records"):
+            gate_contention_journal_records(self.journal(), since=self.SINCE, node_count=1)
+
+    def test_non_json_journal_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PoolStatusError, "no fresh decommission records"):
+            gate_contention_journal_records(
+                self.journal("plain log line without a structured record"),
+                since=self.SINCE,
+                node_count=1,
+            )
+
+    def test_journal_without_fresh_decommission_events_is_rejected(self) -> None:
+        with self.assertRaisesRegex(PoolStatusError, "no fresh decommission records"):
+            gate_contention_journal_records(
+                self.journal(json.dumps({"timestamp": self.SINCE, "event": "startup", "state": "ready"})),
+                since=self.SINCE,
+                node_count=1,
+            )
 
     def test_fixed_pause_reason_is_accepted(self) -> None:
         fixed = "decommission_capacity_gate_busy: target pool 1 capacity mutation gate is busy"
@@ -202,7 +225,11 @@ class DecommissionContentionCaseTests(unittest.TestCase):
             (harness.evidence_dir / "journal.json").write_text(json.dumps({
                 "mode": "decommission-journal",
                 "since": since,
-                "nodes": {"node-1": ""},
+                "nodes": {"node-1": json.dumps({
+                    "timestamp": since,
+                    "event": "decommission_state",
+                    "state": "routine_started",
+                })},
             }), encoding="utf-8")
             harness.hook = Mock(return_value="journal.json")
             prior = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
