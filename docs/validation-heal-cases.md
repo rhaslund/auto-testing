@@ -1799,6 +1799,8 @@ Source assertions:
 - Requests from multiple sources stress the bounded queue, mixing duplicate tasks, different priorities, and multiple buckets
 - Full/Dropped/Merged semantics match the actual tasks; a drop must not drop durable responsibility; within the predeclared load window there is no unbounded buildup and no false health report.
 
+Native branch `quorum-cooldown` (rustfs/rustfs#10164): Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA quorum-cooldown`. Two distinct errors from one erasure set open a finite cooldown. Repeated failures of one object cannot cool the set, an in-flight failure cannot extend a cooldown, and rotation must reach work behind the failing prefix. A queued repair in that set stays pending while a healthy set dispatches, becomes eligible again after expiry, and keeps its durable MRF responsibility. This branch records native scheduler and replay evidence. The H1/H2 fleet procedure above is a separate acceptance result.
+
 First save the failure scene and the physical and state evidence, stop this case's writes and in-flight tasks, then undo this case's fault per RECOVER. When a concurrent version has already changed, do not blindly restore the old xl.meta; recovery must not serve as a product fix. Mark an unrestored environment DIRTY, and keep this case's backup and the original failure result.
 
 Manually review after each item satisfies the design's common contract, that branch's steps, and the additional assertions. Missing resources are BLOCKED, a window miss is NOT_OBSERVED, a product error is FAIL, and a tool or recovery error is INFRA_ERROR; a case that did not run is not recorded as PASS.

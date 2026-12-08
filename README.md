@@ -123,6 +123,8 @@ Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's w
 
 Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The `delete-recovery-discovery-non-bucket-dirs` case starts one RustFS process on loopback with a disposable single-drive volume and creates `.rustfs/events` and `.rustfs/audit` in the volume root, as the image does. It creates a control bucket, stops the server, truncates the logs, and restarts on the same volume with info logging. It then requires a delete-recovery `discovery_complete` event with `deferred_sources=0`, `pending_keys=0` and `completed_scans>0`, and verifies the control object is unchanged after the sweep. A positive `deferred_sources` count, a completion without a scanned source, or a missing completion fails the case.
 
+For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustfs/issues/9853), run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA raw-discovery-admission`. This native case occupies the disk's background slot, asserts raw discovery waits, cancels that blocked request, and checks a fresh page can proceed after the slot is released. It records native disk admission evidence. A fleet run is needed to measure the effect of a cancelled bucket heal on active peer RPCs and foreground latency.
+
 Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
 
 ## Veeam SOSAPI capacity
