@@ -197,6 +197,14 @@ scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS cand
 
 Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
 
+## Multipart UploadPart ETag spelling over HTTP/1
+
+Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
+
+    scripts/validation_transport/upload_part_etag_case.sh <rustfs-candidate-image>
+
+Run it with Docker, jq, and curl with AWS SigV4 support, or dispatch the PR Smoke Gate with a candidate image and `http1_etag_case` enabled. Add `--expect-lowercase` for a historical baseline known to emit `etag`.
+
 ## Multipart cancellation after a member rejoins
 
 The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.

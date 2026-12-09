@@ -28,6 +28,11 @@ on:
         type: string
         required: false
         default: ''
+      http1_etag_case:
+        description: Verify exact ETag spelling on an HTTP/1-compatible candidate
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -66,6 +71,7 @@ jobs:
           bash -n scripts/validation_retention/retention_admission.sh
           bash -n scripts/validation_range/warm_range_purge.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
+          bash -n scripts/validation_transport/upload_part_etag_case.sh
           bash -n scripts/validation_heal/mount_restart.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
@@ -106,6 +112,12 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+
+      - name: Verify multipart ETag spelling over HTTP/1
+        if: ${{ inputs.http1_etag_case }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_transport/upload_part_etag_case.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify LIST admission while a slow GET holds its slot
         env:
