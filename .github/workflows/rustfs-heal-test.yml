@@ -79,6 +79,7 @@ jobs:
             printf 'FUNCTIONAL_ARTIFACTS_DIR=%s\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
             printf 'LOG_FILE=%s/suite.log\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
             printf 'RUSTFS_WARP_LOG_FILE=%s/warp.log\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
+            printf 'RUSTFS_HEAL_MRF_FIXTURE_DIR=%s/mrf\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
             printf 'REPORT_FILE=%s/report.md\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
             printf 'TMPDIR=%s-scratch\n' "${FUNCTIONAL_ARTIFACTS_DIR}"
           } >> "${GITHUB_ENV}"
@@ -375,6 +376,9 @@ jobs:
             ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/suite.log
             ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/warp.log
             ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/steps.md
+            ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/mrf/*.json
+            ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/mrf/put-observation.log
+            ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}/mrf/bucket-gone
           if-no-files-found: error
 
       - name: Cleanup environment (after)

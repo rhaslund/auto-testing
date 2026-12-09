@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - rustfs_heal_test.sh
+      - scripts/heal_mrf_responsibility.py
+      - scripts/lib/s3_sigv4.py
+      - test_rustfs_heal.py
       - rustfs_pool_expand.sh
       - rustfs_performance_test.sh
       - test_rustfs_pool_expand.sh
@@ -14,6 +17,9 @@ on:
     branches: [main]
     paths:
       - rustfs_heal_test.sh
+      - scripts/heal_mrf_responsibility.py
+      - scripts/lib/s3_sigv4.py
+      - test_rustfs_heal.py
       - rustfs_pool_expand.sh
       - rustfs_performance_test.sh
       - test_rustfs_pool_expand.sh
@@ -39,5 +45,7 @@ jobs:
           done
       - name: Test package installation without a server
         run: bash test_rustfs_pool_expand.sh
+      - name: Test heal assertions
+        run: python3 -B -m unittest -v test_rustfs_heal.py
       - name: Test capacity stop decisions
         run: python3 -B -m unittest -v test_storage_capacity.py

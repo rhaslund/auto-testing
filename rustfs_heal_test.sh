@@ -5,7 +5,7 @@
 #
 # Based on the Obsidian note "RustFS Heal Test Steps". Full workflow:
 #   1. Download the RustFS package on all nodes
-#   2. Install RustFS on all nodes (dpkg -i), write the 3x4 single-pool
+#   2. Install RustFS on all nodes (dpkg -i), write the 4x4 single-pool
 #      config, start all nodes in parallel and verify the topology via the
 #      admin API
 #   3. Write data (warp); when the surviving nodes reach STOP_NODE_AT_GB
@@ -32,7 +32,7 @@
 #   - SSH user defaults to azureuser (passwordless sudo on the nodes);
 #     pass --ssh-user root if your nodes accept root login.
 #   - The script talks to the RustFS admin API directly with SigV4-signed
-#     requests (no rc required). jq, openssl and curl must be installed on the
+#     requests. Python 3, jq, openssl and curl with SigV4 support must be installed on the
 #     admin host; warp is needed for the data-write step.
 #   - Credentials default to rustfs@test / rustfs@test (the config written on
 #     the nodes); override via RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY.
@@ -74,7 +74,7 @@ API_REQUEST_TIMEOUT=60
 # command-substitution subshell exits ($$ is identical inside the subshell).
 ADMIN_API_CODE_FILE="${TMPDIR:-/tmp}/rustfs-heal-test-api-code.$$"
 
-# 3x4 topology (3 nodes x 4 disks each), same expression on every node:
+# 4x4 topology (4 nodes x 4 disks each), same expression on every node:
 # http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd
 VOLUMES="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
 
@@ -93,6 +93,9 @@ RUSTFS_OBS_LOGGER_LEVEL=error
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs/"
 
 # Data writing & monitoring (step 3)
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MRF_FIXTURE_DIR="${RUSTFS_HEAL_MRF_FIXTURE_DIR:-}"
+MRF_WAIT_SECONDS="${RUSTFS_HEAL_MRF_WAIT_SECONDS:-180}"
 WARP_BUCKET="test-10mb"
 WARP_OBJ_SIZE="100MiB"
 WARP_CONCURRENT=32
@@ -973,7 +976,7 @@ EOF
 }
 
 step2_install_and_start() {
-  log "step 2: install rustfs, write the 3x4 config, start all nodes simultaneously"
+  log "step 2: install rustfs, write the 4x4 config, start all nodes simultaneously"
   confirm "About to dpkg -i and start rustfs on all nodes. Continue?"
   local script
   script="$(
@@ -1002,6 +1005,187 @@ EOF
   verify_pools 1
 }
 
+# The fixture uses one unversioned key in a fresh bucket. The manifest and
+# captured responsibility stay on the controller, including across step reruns.
+mrf_load_fixture() {
+  local manifest="${MRF_FIXTURE_DIR:-}/fixture.json"
+  [[ -n ${MRF_FIXTURE_DIR:-} && -f $manifest ]] ||
+    die "HEAL-STEP 8 needs the fixture prepared in step 3; pass its --mrf-fixture-dir"
+  MRF_BUCKET=$(jq -er --arg endpoint "${API_ENDPOINT%/}" '
+    select(.endpoint == $endpoint and .object == "degraded-object") | .bucket |
+    strings | select(test("^heal-mrf-[0-9a-f]{32}$"))
+  ' "$manifest") || die "Invalid fixture manifest or endpoint mismatch: $manifest"
+  MRF_OBJECT=degraded-object
+}
+
+mrf_s3_request() {
+  local method=$1 suffix=$2 output=$3
+  shift 3
+  curl --silent --show-error --connect-timeout 5 --max-time "${API_REQUEST_TIMEOUT}" \
+    --aws-sigv4 "aws:amz:${SIGV4_REGION}:s3" --user "${ACCESS_KEY}:${SECRET_KEY}" \
+    -o "$output" -w '%{http_code}' -X "$method" "$@" "${API_ENDPOINT%/}/${MRF_BUCKET}${suffix}"
+}
+
+mrf_prepare_fixture() {
+  need_cmd python3 "MRF management client"
+  need_cmd flock "exclusive MRF fixture verification"
+  [[ -r $SCRIPT_DIR/scripts/heal_mrf_responsibility.py ]] || die "Missing MRF management helper in $SCRIPT_DIR/scripts"
+  if [[ -z $MRF_FIXTURE_DIR ]]; then
+    local parent_dir="${TMPDIR:-/tmp}"
+    if [[ -n $LOG_FILE ]]; then parent_dir=$(dirname -- "$LOG_FILE"); fi
+    MRF_FIXTURE_DIR=$(mktemp -d "$parent_dir/heal-mrf.XXXXXXXX")
+  else
+    (umask 077; mkdir -p -- "$MRF_FIXTURE_DIR")
+    [[ -z $(ls -A -- "$MRF_FIXTURE_DIR") ]] || die "Step 3 needs an empty fixture directory: $MRF_FIXTURE_DIR"
+  fi
+  # Reserve this directory once. Never reuse another run's fixture or identity.
+  mkdir -m 700 -- "$MRF_FIXTURE_DIR/preparing" ||
+    die "Fixture directory already used; select a new --mrf-fixture-dir for step 3"
+  MRF_BUCKET="heal-mrf-$(openssl rand -hex 16)"
+  MRF_OBJECT=degraded-object
+  jq -n --arg endpoint "${API_ENDPOINT%/}" --arg bucket "$MRF_BUCKET" --arg object "$MRF_OBJECT" \
+    '{endpoint:$endpoint,bucket:$bucket,object:$object}' >"$MRF_FIXTURE_DIR/fixture.json"
+  openssl rand -out "$MRF_FIXTURE_DIR/payload" 2097152
+  log "MRF fixture bucket=$MRF_BUCKET object=$MRF_OBJECT; resume with --mrf-fixture-dir $MRF_FIXTURE_DIR"
+  local code reply="$MRF_FIXTURE_DIR/create-response"
+  code=$(mrf_s3_request GET '?location=' "$reply")
+  [[ $code == 404 ]] && grep -q '<Code>NoSuchBucket</Code>' "$reply" ||
+    die "MRF fixture bucket absence unconfirmed (HTTP $code); see $reply"
+  code=$(mrf_s3_request PUT '' "$reply")
+  [[ $code == 200 ]] || die "MRF fixture bucket creation failed (HTTP $code); see $reply"
+  touch "$MRF_FIXTURE_DIR/created"
+}
+
+mrf_write_degraded_fixture() (
+  mrf_load_fixture
+  [[ -f $MRF_FIXTURE_DIR/created && -s $MRF_FIXTURE_DIR/payload ]] || die "MRF fixture is not prepared"
+  exec 9>>"$MRF_FIXTURE_DIR/verify.lock"
+  flock -n 9 || die "MRF fixture busy: $MRF_FIXTURE_DIR"
+  [[ ! -d $MRF_FIXTURE_DIR/object-deletion ]] || die "MRF fixture verification has already begun"
+  if [[ -f $MRF_FIXTURE_DIR/written ]]; then return 0; fi
+  local node="${NODES[${OUTAGE_NODE_INDEX}]}" operation=PUT retry=0 max_retries=4
+  local response code rc detail reply="$MRF_FIXTURE_DIR/put-response" observation="$MRF_FIXTURE_DIR/put-outage.json"
+  local -a request_args
+  while :; do
+    # A resumed or delayed request must still exercise the original outage.
+    mrf_service_observation "$node" >"$observation" || die "Cannot confirm $node outage for degraded write"
+    jq -e '(.activeState == "inactive" or .activeState == "failed") and .mainPid == 0' "$observation" >/dev/null ||
+      die "$node is no longer confirmed offline: $(cat "$observation")"
+    request_args=(--max-time 15 --dump-header -)
+    if [[ $operation == PUT ]]; then
+      if [[ -d $MRF_FIXTURE_DIR/write-started ]]; then
+        request_args+=(-H 'If-None-Match: *')
+      else
+        # Reserve the first ordinary PUT before sending it. Even a lost
+        # acknowledgement or interrupted process must never issue it again.
+        mkdir -m 700 -- "$MRF_FIXTURE_DIR/write-started" || die "Cannot reserve first MRF fixture write"
+      fi
+      request_args+=(--upload-file "$MRF_FIXTURE_DIR/payload")
+    fi
+    rc=0
+    response=$(mrf_s3_request "$operation" "/$MRF_OBJECT" "$reply" "${request_args[@]}") || rc=$?
+    # curl writes response headers followed by the final numeric status. Keep
+    # only the two diagnostic fields from the final 503 response in evidence.
+    code=${response##*$'\n'}
+    detail=""
+    if [[ $code == 503 ]]; then
+      detail=$(awk '
+        /^HTTP\// {cause=""; request_id=""}
+        {sub(/\r$/, "")}
+        tolower($1) == "x-rustfs-error-cause:" {cause=$2}
+        tolower($1) == "x-amz-request-id:" {request_id=$2}
+        END {printf " x-rustfs-error-cause=%s x-amz-request-id=%s", cause ? cause : "-", request_id ? request_id : "-"}
+      ' <<< "$response")
+    fi
+    printf '%s %s HTTP=%s curl_rc=%s retry=%s%s\n' "$(date -u +%FT%TZ)" "$operation" "${code:-000}" "$rc" "$retry" "$detail" \
+      >>"$MRF_FIXTURE_DIR/put-observation.log"
+    if [[ $rc == 0 && $code == 200 ]]; then
+      if [[ $operation == GET ]] && ! cmp -s "$MRF_FIXTURE_DIR/payload" "$reply"; then
+        die "MRF fixture conditional PUT encountered different object bytes; no overwrite attempted"
+      fi
+      printf '%s HTTP 200\n' "$operation" >"$MRF_FIXTURE_DIR/written"
+      return 0
+    fi
+    if [[ $rc == 0 && $operation == PUT && $code == 412 ]]; then
+      # A previous PUT may have committed before its acknowledgement was lost.
+      operation=GET
+      continue
+    fi
+    case "$rc:$code" in
+      0:503|7:*|18:*|28:*|52:*|55:*|56:*|92:*) ;;
+      *) die "MRF degraded $operation failed (HTTP ${code:-000}, curl $rc); see $reply" ;;
+    esac
+    if (( retry >= max_retries )); then
+      die "MRF degraded $operation exhausted $max_retries retries (HTTP ${code:-000}, curl $rc); see $MRF_FIXTURE_DIR/put-observation.log"
+    fi
+    retry=$((retry + 1))
+    warn "MRF degraded $operation retry $retry/$max_retries (HTTP ${code:-000}, curl $rc)"
+    sleep 2
+  done
+)
+
+mrf_responsibility() {
+  AWS_ACCESS_KEY_ID="$ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SECRET_KEY" AWS_SESSION_TOKEN= AWS_DEFAULT_REGION="$SIGV4_REGION" \
+    python3 "$SCRIPT_DIR/scripts/heal_mrf_responsibility.py" "$1" \
+    --endpoint "${API_ENDPOINT%/}" --bucket "$MRF_BUCKET" --object "$MRF_OBJECT" \
+    --expected-nodes "${#NODES[@]}" --timeout-seconds "$MRF_WAIT_SECONDS" \
+    --identity-file "$MRF_FIXTURE_DIR/identity.json"
+}
+
+mrf_verify_deleted_fixture() (
+  mrf_load_fixture
+  [[ -f $MRF_FIXTURE_DIR/written ]] || die "HEAL-STEP 8 has no confirmed degraded PUT from step 3"
+  need_cmd flock "exclusive MRF fixture verification"
+  exec 9>>"$MRF_FIXTURE_DIR/verify.lock"
+  flock -n 9 || die "HEAL-STEP 8 fixture busy; another process is verifying $MRF_FIXTURE_DIR"
+  if [[ -f $MRF_FIXTURE_DIR/heal-token ]] && [[ $(cat "$MRF_FIXTURE_DIR/heal-token") != "$HEAL_CLIENT_TOKEN" ]]; then
+    die "HEAL-STEP 8 fixture and requested heal token belong to different runs"
+  fi
+  local code reply="$MRF_FIXTURE_DIR/delete-response"
+  if [[ ! -f $MRF_FIXTURE_DIR/bucket-gone && ! -d $MRF_FIXTURE_DIR/object-deletion ]]; then
+    mrf_responsibility capture || die "HEAL-STEP 8 did not capture the fixture's held responsibility"
+    mkdir -m 700 -- "$MRF_FIXTURE_DIR/object-deletion"
+  fi
+  [[ -s $MRF_FIXTURE_DIR/identity.json ]] || die "Missing persisted MRF identity; refusing fixture deletion"
+  if [[ ! -f $MRF_FIXTURE_DIR/bucket-gone ]]; then
+    if [[ ! -d $MRF_FIXTURE_DIR/bucket-deletion ]]; then
+      code=$(mrf_s3_request GET "/$MRF_OBJECT" "$reply")
+      if [[ $code == 200 ]] && cmp -s "$MRF_FIXTURE_DIR/payload" "$reply"; then
+        code=$(mrf_s3_request DELETE "/$MRF_OBJECT" "$reply")
+        [[ $code == 204 ]] || die "HEAL-STEP 8 fixture object deletion failed (HTTP $code)"
+        # Only this confirmed delete authorizes a first DeleteBucket in this invocation.
+        mkdir -m 700 -- "$MRF_FIXTURE_DIR/bucket-deletion"
+        code=$(mrf_s3_request DELETE '' "$reply")
+        [[ $code == 204 ]] || die "HEAL-STEP 8 fixture bucket deletion failed (HTTP $code); see $reply"
+        printf '%s\n' 'DeleteBucket 204' >"$MRF_FIXTURE_DIR/bucket-gone"
+      elif [[ $code != 404 ]] || ! grep -qE '<Code>NoSuch(Key|Bucket)</Code>' "$reply"; then
+        die "HEAL-STEP 8 could not verify the owned fixture object (HTTP $code)"
+      fi
+    fi
+    if [[ ! -f $MRF_FIXTURE_DIR/bucket-gone ]]; then
+      # A stopped verifier may have lost either DELETE response. An extant bucket
+      # without our object could be a later incarnation and must never be deleted.
+      code=$(mrf_s3_request GET '?location=' "$reply")
+      [[ $code == 404 ]] && grep -q '<Code>NoSuchBucket</Code>' "$reply" ||
+        die "HEAL-STEP 8 ambiguous recovery: original bucket deletion unconfirmed (HTTP $code); no further DELETE issued"
+      printf '%s\n' 'GetBucketLocation 404 NoSuchBucket' >"$MRF_FIXTURE_DIR/bucket-gone"
+    fi
+  fi
+  mrf_responsibility verify-absent || die "HEAL-STEP 8 could not confirm absence of the captured MRF responsibility"
+  log "HEAL-STEP 8 passed: captured MRF responsibility absent after deletion of $MRF_BUCKET"
+)
+
+mrf_service_observation() {
+  local node=$1 properties
+  properties=$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" \
+    "systemctl show -p ActiveState -p MainPID -p Result ${RUSTFS_SERVICE}") || return 1
+  jq -Ren --arg node "$node" --arg time "$(date -u +%FT%TZ)" '
+    [inputs | capture("^(?<key>ActiveState|MainPID|Result)=(?<value>.*)$")] | from_entries |
+    select((.MainPID | test("^[0-9]+$")) and (.ActiveState | length > 0) and has("Result")) |
+    {node:$node,observedAt:$time,activeState:.ActiveState,mainPid:(.MainPID|tonumber),result:.Result}
+  ' <<< "$properties"
+}
+
 step3_write_data_with_node_outage() {
   log "step 3: write data with warp; stop ${NODES[${OUTAGE_NODE_INDEX}]} at ${STOP_NODE_AT_GB}GB, stop warp at ${WARP_STOP_AT_GB}GB"
   need_cmd warp "warp benchmark tool"
@@ -1015,6 +1199,7 @@ step3_write_data_with_node_outage() {
   local survived_a survived_b used_a used_b used_c waited=0 node_stopped=0 target_reached=0
 
   wait_s3_ready
+  mrf_prepare_fixture
 
   warp_log="${WARP_LOG_FILE:-$(mktemp "${TMPDIR:-/tmp}/rustfs-warp.XXXXXX.log")}"
   log "starting warp writes (background), log: ${warp_log}"
@@ -1050,15 +1235,21 @@ step3_write_data_with_node_outage() {
 
     if [ "${node_stopped}" -eq 0 ] \
       && [ "${used_a}" -ge "${STOP_NODE_AT_GB}" ] && [ "${used_b}" -ge "${STOP_NODE_AT_GB}" ]; then
+      local before="$MRF_FIXTURE_DIR/outage-before.json" after="$MRF_FIXTURE_DIR/outage.json"
+      mrf_service_observation "$outage_node" >"$before" || die "cannot confirm $outage_node service state before stop"
+      jq -e '.activeState == "active" and .mainPid > 0' "$before" >/dev/null ||
+        die "$outage_node was not running before the planned outage: $(cat "$before")"
       log "surviving nodes reached ${STOP_NODE_AT_GB}GB; stopping ${outage_node}"
       service_action stop "${outage_node}"
+      mrf_service_observation "$outage_node" >"$after" || die "cannot confirm $outage_node service state after stop"
+      jq -e '(.activeState == "inactive" or .activeState == "failed") and .mainPid == 0' "$after" >/dev/null ||
+        die "$outage_node has not stopped: $(cat "$after")"
       node_stopped=1
-      # Fail closed: the outage node must actually be down before continuing.
-      if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${outage_node}" \
-          "systemctl is-active ${RUSTFS_SERVICE} 2>/dev/null" | grep -q active; then
-        die "${outage_node} is still active after systemctl stop; cannot continue the outage scenario"
+      if jq -e '.activeState == "failed"' "$after" >/dev/null; then
+        warn "$outage_node exited abnormally during the requested stop: $(cat "$after")"
       fi
-      log "${outage_node} service is down"
+      log "$outage_node service is down; stop evidence: $before, $after"
+      mrf_write_degraded_fixture
     fi
 
     if [ "${used_a}" -ge "${WARP_STOP_AT_GB}" ] && [ "${used_b}" -ge "${WARP_STOP_AT_GB}" ]; then
@@ -1132,6 +1323,9 @@ step5_start_heal() {
     if [ "${code}" = "200" ]; then
       if [ -n "${body}" ]; then
         HEAL_CLIENT_TOKEN="$(printf '%s' "${body}" | jq -r '.clientToken // empty')"
+        if [[ -n $MRF_FIXTURE_DIR && -f $MRF_FIXTURE_DIR/written ]]; then
+          printf '%s\n' "$HEAL_CLIENT_TOKEN" >"$MRF_FIXTURE_DIR/heal-token"
+        fi
         log "heal started: clientToken=${HEAL_CLIENT_TOKEN}"
       else
         log "heal start accepted (empty response)"
@@ -1279,27 +1473,9 @@ step7_analyze_results() {
 
   if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done)$' \
     && [ "${failed_n}" -eq 0 ]; then
-    log "heal test PASSED: cluster heal complete, 0 failed, data read-back OK, ${NODES[${OUTAGE_NODE_INDEX}]}_used=${outage_used}GB"
+    log "cluster heal complete, 0 failed, data read-back OK, ${NODES[${OUTAGE_NODE_INDEX}]}_used=${outage_used}GB"
 
-    # HEAL-STEP 8: MRF intent cleanup for deleted buckets (backlog#8590).
-    # Legacy durable PartialWrite intents whose bucket has been deleted must
-    # not remain active: the heal scheduler retries them indefinitely against
-    # a nonexistent bucket (rustfs/backlog#8590). The bucket names live in the
-    # full heal-status body, not in the summary status string; `|| true`
-    # keeps an empty grep from tripping the ERR trap under pipefail — that
-    # regression turned a PASSED heal into a step-7 FAIL (run 40303804842).
-    local mrf_leak heal_endpoint="${ENDPOINT:-${API_ENDPOINT}}"
-    mrf_leak="$(printf '%s' "${body}" | grep -oE '"bucket":"[^"]*"' | sort -u | while read -r bq; do
-      bq_name=$(printf '%s' "${bq}" | sed 's/"bucket":"//;s/"//')
-      if ! AWS_ACCESS_KEY_ID="${ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${SECRET_KEY}" \
-        AWS_DEFAULT_REGION="${SIGV4_REGION}" AWS_EC2_METADATA_DISABLED=true \
-        aws --endpoint-url "${heal_endpoint}" s3api head-bucket --bucket "${bq_name}" 2>/dev/null; then
-        printf 'MRF intent references deleted bucket: %s\n' "${bq_name}"
-      fi
-    done || true)"
-    if [ -n "${mrf_leak}" ]; then
-      die "HEAL-STEP 8 MRF intent leak: ${mrf_leak}"
-    fi
+    mrf_verify_deleted_fixture
 
     # HEAL-STEP 9: inline-object heal rollback backups and overwrite-abort
     # receipts must not be stranded (rustfs#8608, rustfs#9892). A leftover
@@ -1351,6 +1527,7 @@ Options:
   --warp-stop-gb N           Stop warp when surviving nodes reach N GiB (default 40)
   --warp-duration D          warp run duration; the usage monitor is the real stop (default 180m)
   --heal-token TOKEN         clientToken of a heal started earlier (for steps 6/7 reruns)
+  --mrf-fixture-dir DIR      Empty directory for step 3; reuse its evidence for a step 7 rerun
   --warp-timeout N           Write phase timeout in seconds (default 3600)
   --heal-timeout N           Heal wait timeout in seconds (default 86400)
   --service-timeout N        Service start wait timeout in seconds (default 300)
@@ -1363,7 +1540,7 @@ Options:
 Examples:
   ./rustfs-heal-test.sh --all
   ./rustfs-heal-test.sh --all -y --package-url https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb
-  ./rustfs-heal-test.sh --steps 5,6,7
+  ./rustfs_heal_test.sh --steps 5,6,7 --mrf-fixture-dir /path/from/step3
   ./rustfs-heal-test.sh --all --dry-run
 USAGE
 }
@@ -1390,7 +1567,7 @@ run_steps() {
   # them next to each step's result.
   local -A STEP_DESC=(
     [1]="download package on all nodes"
-    [2]="install rustfs, write 3x4 config, start all nodes"
+    [2]="install rustfs, write 4x4 config, start all nodes"
     [3]="write data with warp; stop one node mid-write"
     [4]="restart the outage node"
     [5]="start cluster heal"
@@ -1451,6 +1628,7 @@ main() {
       --warp-stop-gb) WARP_STOP_AT_GB="$1"; shift ;;
       --warp-duration) WARP_DURATION="$1"; shift ;;
       --heal-token) HEAL_CLIENT_TOKEN="$1"; shift ;;
+      --mrf-fixture-dir) MRF_FIXTURE_DIR="$1"; shift ;;
       --warp-timeout) WARP_TIMEOUT="$1"; shift ;;
       --heal-timeout) HEAL_TIMEOUT="$1"; shift ;;
       --service-timeout) SERVICE_TIMEOUT="$1"; shift ;;
