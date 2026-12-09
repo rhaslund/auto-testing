@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import hashlib
 import json
@@ -26,6 +26,7 @@ SUPPORTED_SUITES: tuple[str, ...] = (
     "crash-consistency",
     "ecosystem",
     "release-cert",
+    "pool-expansion",
 )
 
 
@@ -61,6 +62,15 @@ class RunSettings:
     python_bin: str = "python3"
     soak_duration_hours: float = 0.25
     cert_profile: str = "custom"
+    price_limits: dict[str, Decimal] = field(default_factory=dict)
+    staged_expansion: bool = False
+    allow_mixed_stripe_width: bool = False
+    expansion_objects_per_stage: int = 16
+
+    def bid_for(self, instance_type: str | None) -> Decimal:
+        if instance_type and instance_type in self.price_limits:
+            return self.price_limits[instance_type]
+        return self.bid
 
     @classmethod
     def load(cls, config: dict, search: Search, args) -> "RunSettings":
@@ -78,14 +88,20 @@ class RunSettings:
         if reserve is None or reserve >= budget.lifetime_minutes:
             raise ValueError("The cleanup reserve must fit within the run lifetime.")
         spot = section(section(config, "cloud"), "spot")
-        bid = money(section(spot, "price_limit_per_type").get(search.instance_types[0]), "cloud.spot.price_limit_per_type")
-        if (
-            len(search.instance_types) != 1
-            or search.strategy != "SpotWithPriceLimit"
-            or bid is None
-            or bid != bid.quantize(Decimal("0.001"))
-        ):
-            raise ValueError("Run requires one selected instance type and a SpotWithPriceLimit bid with up to three decimals.")
+        configured_limits = section(spot, "price_limit_per_type")
+        if search.strategy != "SpotWithPriceLimit" or not search.instance_types:
+            raise ValueError(
+                "Run requires SpotWithPriceLimit and at least one instance type with a bid of up to three decimals."
+            )
+        price_limits: dict[str, Decimal] = {}
+        for instance_type in search.instance_types:
+            type_bid = money(configured_limits.get(instance_type), f"cloud.spot.price_limit_per_type.{instance_type}")
+            if type_bid is None or type_bid != type_bid.quantize(Decimal("0.001")):
+                raise ValueError(
+                    f"Run requires a SpotWithPriceLimit bid with up to three decimals for {instance_type}."
+                )
+            price_limits[instance_type] = type_bid
+        bid = price_limits[search.instance_types[0]]
         transport = run.get("artifact_transport", "ssh-upload")
         if transport not in ("ssh-upload", "public-download"):
             raise ValueError("run.artifact_transport must be ssh-upload or public-download.")
@@ -127,6 +143,20 @@ class RunSettings:
         if soak_hours <= 0:
             raise ValueError("run.soak_duration_hours must be a positive number.")
         cert_profile = str(run.get("cert_profile", "custom"))
+        raw_staged = run.get("staged_expansion", False)
+        if type(raw_staged) is not bool:
+            raise ValueError("run.staged_expansion must be a boolean.")
+        staged_expansion = bool(getattr(args, "staged_expansion", False) or raw_staged or suite == "pool-expansion")
+        raw_allow_mixed = run.get("allow_mixed_stripe_width", False)
+        if type(raw_allow_mixed) is not bool:
+            raise ValueError("run.allow_mixed_stripe_width must be a boolean.")
+        allow_mixed_stripe_width = bool(getattr(args, "allow_mixed_stripe_width", False) or raw_allow_mixed)
+        expansion_objects = positive_integer(
+            run.get("expansion_objects_per_stage", 16),
+            "run.expansion_objects_per_stage",
+        )
+        if expansion_objects is None:
+            raise ValueError("run.expansion_objects_per_stage must be a positive integer.")
         return cls(
             region,
             zone,
@@ -150,6 +180,10 @@ class RunSettings:
             python_bin=python_bin,
             soak_duration_hours=soak_hours,
             cert_profile=cert_profile,
+            price_limits=price_limits,
+            staged_expansion=staged_expansion,
+            allow_mixed_stripe_width=allow_mixed_stripe_width,
+            expansion_objects_per_stage=expansion_objects,
         )
 
     @property
@@ -178,6 +212,14 @@ def check_programs(settings: RunSettings, profile: str) -> dict:
         programs = check_protocol(settings.s3chaos)
         session_profile(profile)
         return {"session_cli": session_cli, **programs}
+
+    if settings.suite == "pool-expansion":
+        session_profile(profile)
+        return {
+            "session_cli": session_cli,
+            "suite": "pool-expansion",
+            "staged_expansion": True,
+        }
 
     if settings.suite == "scanner":
         result = subprocess.run([settings.aws, "--no-cli-pager", "--version"], capture_output=True, text=True, timeout=12)

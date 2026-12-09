@@ -233,9 +233,10 @@ class MultiNodeSpotTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "exceeds the configured limit"):
             validate_run_topology(parse_topology("12x4"), Limits(max_nodes=8))
-        with self.assertRaisesRegex(ValueError, "single-cluster, single-pool"):
-            validate_run_topology(parse_topology("2x4+2x4"), Limits(max_nodes=8))
-        with self.assertRaisesRegex(ValueError, "single-cluster, single-pool"):
+        self.assertEqual(validate_run_topology(parse_topology("2x4+2x4"), Limits(max_nodes=8)), (4, 4))
+        with self.assertRaisesRegex(ValueError, "Mixed erasure stripe widths"):
+            validate_run_topology(parse_topology("2x4+1x4"), Limits(max_nodes=8))
+        with self.assertRaisesRegex(ValueError, "single-cluster topology"):
             validate_run_topology(parse_topology("2*4x4"), Limits(max_nodes=16))
         with self.assertRaisesRegex(ValueError, "up to 16 data disks"):
             validate_run_topology(parse_topology("4x24"), Limits(max_nodes=8))

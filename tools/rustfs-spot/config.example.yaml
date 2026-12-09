@@ -45,3 +45,6 @@ topology:
   default_disks_per_node: null
   presets:
     4x100nodes: 4*100n
+    multipool-3x2: 3x2+3x2
+    multipool-4x4: 4x4+4x4
+    multipool-hetero: 4x4+4x8+8x8

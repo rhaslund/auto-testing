@@ -1,6 +1,19 @@
 #!/bin/bash
 set -Eeuo pipefail
 
+if [[ ${1:-} == "--reconfigure" ]]; then
+  umask 077
+  install -d -m 700 /var/lib/rustfs-spot
+  install -m 600 /home/spotrun/service.env /var/lib/rustfs-spot/env
+  rm -f /home/spotrun/service.env
+  binary=/opt/rustfs-spot/package/usr/bin/rustfs
+  [[ -x $binary ]]
+  systemctl stop rustfs-spot-test 2>/dev/null || true
+  systemctl reset-failed rustfs-spot-test 2>/dev/null || true
+  systemd-run --quiet --unit rustfs-spot-test --property User=spotrun --property EnvironmentFile=/var/lib/rustfs-spot/env "$binary"
+  exit 0
+fi
+
 package_hash=$1
 candidate_hash=$2
 disk_bytes=$3

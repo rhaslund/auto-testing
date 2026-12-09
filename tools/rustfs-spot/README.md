@@ -2,12 +2,14 @@
 
 This tool parses RustFS cluster layouts and queries Alibaba Cloud Spot inventory
 and hourly prices using an existing local `aliyun` CLI profile. The `run`
-command deploys an isolated ephemeral single-pool Spot cluster (`1x4`, `3x2`,
-`4x2`, `3x4`, `4x4`, up to `limits.max_nodes`), runs validation or release
-certification suites, and verifies zero-residual resource release. The `sweep`
-command audits and cleans up leaked `managed_by=rustfs-spot` cloud resources
-and emits a machine-readable zero-residual proof JSON. The planning commands
-use read-only cloud operations.
+command deploys an isolated ephemeral single- or multi-pool Spot cluster
+(`1x4`, `3x2`, `4x2`, `3x4`, `4x4`, `3x2+3x2`, `4x4+4x4`, `4x4+4x8+8x8`, up to
+`limits.max_nodes`), optionally performs staged pool expansion with bit-exact
+SHA-256 dataset verification (`--staged-expansion` / `--suite pool-expansion`),
+runs validation or release certification suites, and verifies zero-residual
+resource release. The `sweep` command audits and cleans up leaked
+`managed_by=rustfs-spot` cloud resources and emits a machine-readable
+zero-residual proof JSON. The planning commands use read-only cloud operations.
 
 ## Install and run
 
@@ -61,16 +63,66 @@ inventory or pricing, or a quote exceeding the configured budget limits. The
 JSON `issues` array records unavailable or failed candidates so a partial
 result can be reviewed.
 
-## Run ephemeral Spot validation and certification suites
+## Run ephemeral Spot validation, multi-pool expansion, and certification suites
 
-`run` supports single-pool cluster topologies (`1x4`, `3x2`, `4x2`, `3x4`,
-`4x4`, up to `limits.max_nodes` and 16 data disks per node) in one availability
-zone with mandatory Aliyun `AutoReleaseTime`, mandatory `managed_by=rustfs-spot`
-and `run_id` tags, per-node disk naming, and `cluster-inventory.json` output
-consumable by `rustfs/Jepsen` (`scripts/run-spot-jepsen.sh`) and `soak_runner.py`.
+`run` supports single-cluster single-pool (`1x4`, `3x2`, `4x2`, `3x4`, `4x4`)
+and multi-pool (`3x2+3x2`, `4x4+4x4`, `4x4+4x8`, `4x4+4x8+8x8`, up to
+`limits.max_nodes` and 16 data disks per node) topologies in one availability
+zone with mandatory Aliyun `AutoReleaseTime`, mandatory `managed_by=rustfs-spot`,
+`run_id`, and `pool_index` tags, per-pool `InstanceType` and disk sizing, and
+`cluster-inventory.json` output (including per-pool metadata) consumable by
+`rustfs/Jepsen` (`scripts/run-spot-jepsen.sh`) and `soak_runner.py`.
 
 Supported `--suite` choices: `scanner`, `s3chaos-protocol`, `jepsen`, `soak`,
-`crash-consistency`, `ecosystem`, and `release-cert`.
+`crash-consistency`, `ecosystem`, `release-cert`, and `pool-expansion`.
+
+### Multi-pool presets and uniform erasure stripe-width contract
+
+`config.example.yaml` includes ready-to-use multi-pool presets:
+
+- `multipool-3x2` (`3x2+3x2`): 6 nodes, 12 data disks, uniform stripe width `W=6` (2 pools x 1 set of 6).
+- `multipool-4x4` (`4x4+4x4`): 8 nodes, 32 data disks, uniform stripe width `W=16` (2 pools x 1 set of 16).
+- `multipool-hetero` (`4x4+4x8+8x8`): 16 nodes, 112 data disks across 3 pools, uniform stripe width `W=16` (`16` = 1x16, `32` = 2x16, `64` = 4x16).
+
+When `len(pools) > 1`, `rustfs-spot run` enforces RustFS's uniform erasure
+stripe-width expansion contract by default and fails closed on mixed-width
+layouts (such as `2x4+1x4` or `1x1+1x4`) unless `--allow-mixed-stripe-width` is
+explicitly passed. For heterogeneous pools that require different instance
+disk limits (for example `ecs.c7.large` for 4-disk nodes and `ecs.g7.xlarge`
+for 8-disk nodes), list every candidate instance type in
+`deployment.instance_types` and set its bid under
+`cloud.spot.price_limit_per_type`.
+
+### Staged pool expansion (`--staged-expansion`)
+
+Use `--staged-expansion` (or `--suite pool-expansion`) with any multi-pool
+topology to verify live pool expansion stage by stage:
+
+```bash
+rustfs-spot run --config /path/to/multipool-run.yaml \
+  -t 4x4+4x8+8x8 \
+  --suite pool-expansion \
+  --staged-expansion \
+  --artifact /path/to/rustfs.deb \
+  --candidate-manifest /path/to/candidate.json \
+  --results-dir /path/to/test-results \
+  --yes
+```
+
+1. **Stage 0 (Pool 0)**: Deploys Pool 0 (`p0n1..p0n4`), waits for `/health/ready`,
+   and writes and SHA-256 verifies a deterministic pre-expansion dataset.
+2. **Stage `k` (Pools `1..P-1`)**: Brings Pool `k` online with newly formatted
+   disks, reconfigures Pools `0..k-1` without reformatting their drives using
+   the expanded multi-pool `RUSTFS_VOLUMES` expression (for example
+   `http://p0n{1...4}:9000/mnt/rustfs-spot/disk{1...4} http://p1n{1...4}:9000/mnt/rustfs-spot/disk{1...8} http://p2n{1...8}:9000/mnt/rustfs-spot/disk{1...8}`),
+   verifies `/health/ready` across all active nodes, verifies zero loss and
+   bit-exact SHA-256 integrity of every object written in all prior stages,
+   writes and verifies a new batch across the expanded cluster, and records
+   structured evidence under `pool-expansion/stage-{k}.json`,
+   `pool-expansion/expansion-evidence.json`, and `cluster-inventory.json`.
+3. Passing `--staged-expansion` together with another suite (such as
+   `--suite jepsen` or `--suite soak`) runs that suite against the fully
+   expanded cluster once all stages pass.
 
 Install AWS CLI **v2** (for `scanner`), the RustFS `rc` CLI, Alibaba Cloud CLI, and the official
 `ali-instance-cli` Session Manager client on the control machine. Supply an

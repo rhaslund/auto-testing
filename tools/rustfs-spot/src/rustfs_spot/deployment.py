@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import http.client
 from importlib.resources import as_file, files
 import json
 import os
@@ -20,12 +21,25 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
+from .expansion import (
+    SpotS3Client,
+    expansion_bucket_name,
+    sanitize_dataset_manifest,
+    stage_dataset,
+    verify_dataset_integrity,
+    write_and_verify_stage_batch,
+)
 from .journal import write_json
 from .lifecycle import wait_for
 from .plan import entries, now
 from .process import bounded
 from .protocol import run_protocol
 from .run_config import session_profile
+from .topology import (
+    default_stripe_width,
+    format_multipool_rustfs_volumes,
+    format_pool_volume_expression,
+)
 
 
 SCANNER_CASES = {"scanner.usage-01-static-accounting", "scanner.usage-20-versions-and-prefix-keys"}
@@ -91,9 +105,76 @@ def build_cluster_inventory(
     nodes: list[dict],
     ssh_user: str = "spotrun",
     ssh_key_path: str | None = None,
+    pools: list[dict] | None = None,
+    topology_expression: str | None = None,
+    rustfs_volumes: str | None = None,
+    stripe_contract: dict | None = None,
+    staged_expansion: bool = False,
+    expansion_stage: int | None = None,
 ) -> dict:
-    """Build machine-readable cluster-inventory.json for Jepsen, Soak, and Crash runners."""
+    """Build machine-readable cluster-inventory.json for Jepsen, Soak, Crash, and Pool Expansion runners."""
     node_count = len(nodes)
+    pool_entries: list[dict] = []
+    if pools:
+        for fallback_idx, pool in enumerate(pools):
+            p_idx = int(pool.get("pool_index", fallback_idx))
+            p_nodes_list = [node for node in nodes if node.get("pool_index", 0) == p_idx]
+            p_node_count = int(pool.get("nodes") or len(p_nodes_list))
+            p_disks = int(pool.get("disks_per_node") or disks_per_node)
+            total_drives = p_node_count * p_disks
+            width = int(pool.get("stripe_width") or default_stripe_width(total_drives))
+            pool_entries.append(
+                {
+                    "pool_index": p_idx,
+                    "nodes": p_node_count,
+                    "disks_per_node": p_disks,
+                    "total_drives": total_drives,
+                    "stripe_width": width,
+                    "erasure_sets": int(pool.get("erasure_sets") or (total_drives // width)),
+                    "instance_type": pool.get("instance_type"),
+                    "volume_expression": format_pool_volume_expression(p_idx, p_node_count, p_disks),
+                    "node_names": [node["name"] for node in p_nodes_list],
+                    "instance_ids": [node["instance_id"] for node in p_nodes_list],
+                    "endpoints": [node["s3_endpoint"] for node in p_nodes_list],
+                    "local_endpoints": [
+                        node["local_s3_endpoint"] for node in p_nodes_list if node.get("local_s3_endpoint")
+                    ],
+                }
+            )
+    else:
+        total_drives = max(1, node_count) * max(1, disks_per_node)
+        width = default_stripe_width(total_drives)
+        pool_entries.append(
+            {
+                "pool_index": 0,
+                "nodes": node_count,
+                "disks_per_node": disks_per_node,
+                "total_drives": node_count * disks_per_node,
+                "stripe_width": width,
+                "erasure_sets": (node_count * disks_per_node) // width if node_count > 0 else 0,
+                "instance_type": None,
+                "volume_expression": (
+                    format_pool_volume_expression(0, node_count, disks_per_node) if node_count > 0 else ""
+                ),
+                "node_names": [node["name"] for node in nodes],
+                "instance_ids": [node["instance_id"] for node in nodes],
+                "endpoints": [node["s3_endpoint"] for node in nodes],
+                "local_endpoints": [node["local_s3_endpoint"] for node in nodes if node.get("local_s3_endpoint")],
+            }
+        )
+
+    is_multipool = len(pool_entries) > 1
+    resolved_topology = topology_expression or (
+        "+".join(f"{entry['nodes']}x{entry['disks_per_node']}" for entry in pool_entries)
+        if is_multipool
+        else f"{node_count}x{disks_per_node}"
+    )
+    resolved_volumes = rustfs_volumes or (
+        format_multipool_rustfs_volumes(pool_entries)
+        if is_multipool
+        else build_rustfs_volumes(nodes, disks_per_node)
+    )
+    total_data_disks = sum(entry["total_drives"] for entry in pool_entries)
     inventory: dict = {
         "schema_version": 1,
         "generated_at_utc": now(),
@@ -103,20 +184,28 @@ def build_cluster_inventory(
         "vpc_id": vpc_id,
         "vswitch_id": vswitch_id,
         "security_group_id": security_group_id,
-        "topology": f"{node_count}x{disks_per_node}",
+        "topology": resolved_topology,
         "node_count": node_count,
         "disks_per_node": disks_per_node,
+        "pool_count": len(pool_entries),
+        "total_data_disks": total_data_disks,
+        "pools": pool_entries,
         "auto_release_time_utc": auto_release_time_utc,
         "candidate": dict(candidate),
         "ssh_user": ssh_user,
         "ssh_port": 22,
         "s3_port": 9000,
         "data_glob": "/mnt/rustfs-spot/disk*",
-        "rustfs_volumes": build_rustfs_volumes(nodes, disks_per_node),
+        "rustfs_volumes": resolved_volumes,
         "endpoints": [node["s3_endpoint"] for node in nodes],
         "local_endpoints": [node["local_s3_endpoint"] for node in nodes if node.get("local_s3_endpoint")],
         "nodes": nodes,
     }
+    if stripe_contract is not None:
+        inventory["stripe_contract"] = stripe_contract
+    if staged_expansion:
+        inventory["staged_expansion"] = True
+        inventory["expansion_stage"] = expansion_stage
     if ssh_key_path is not None:
         inventory["ssh_key_path"] = ssh_key_path
     return inventory
@@ -352,6 +441,12 @@ class DeploymentRunner:
             self.instances = [lifecycle.resources["instance"]]
         self.instance = self.instances[0]
         self.disks_per_node = _int_attr(lifecycle, "disks_per_node", 4)
+        raw_pools = lifecycle.state.get("pools") if isinstance(getattr(lifecycle, "state", None), dict) else None
+        if isinstance(raw_pools, list) and raw_pools:
+            self.pool_specs = list(raw_pools)
+        else:
+            self.pool_specs = [{"pool_index": 0, "nodes": len(self.instances), "disks_per_node": self.disks_per_node}]
+        self.pool_count = len(self.pool_specs)
 
     def remaining(self, maximum: int) -> int:
         available = int(self.deadline - time.monotonic())
@@ -362,13 +457,14 @@ class DeploymentRunner:
     def run_command(self, command, logfile, seconds, **extra):
         bounded(command, self.logs / logfile, self.remaining(seconds), **extra)
 
-    def available_disks(self, instance_id: str | None = None):
+    def available_disks(self, instance_id: str | None = None, *, expected_disks: int | None = None):
         target = instance_id or self.instance
-        rows = self.life.disks(InstanceId=target)
+        disks_expected = self.disks_per_node if expected_disks is None else expected_disks
+        rows = self.life.disks(InstanceId=target, PageSize=100)
         self.life.record_disks(rows)
         system = [disk for disk in rows if disk.get("Type") == "system"]
         data = [disk for disk in rows if disk.get("Type") == "data"]
-        if len(system) != 1 or len(data) != self.disks_per_node or any(not disk.get("Device") for disk in data):
+        if len(system) != 1 or len(data) != disks_expected or any(not disk.get("Device") for disk in data):
             return None
         is_owned = getattr(self.life, "is_owned_disk_name", None)
         if callable(is_owned):
@@ -377,7 +473,7 @@ class DeploymentRunner:
         elif {disk.get("DiskName") for disk in rows} != set(self.life.disk_names()):
             raise ValueError("The attached disks do not match this run's named disks.")
         if not all(disk.get("DeleteWithInstance") is True for disk in rows):
-            raise ValueError(f"All {self.disks_per_node + 1} ECS disks must be set to release with the instance.")
+            raise ValueError(f"All {disks_expected + 1} ECS disks must be set to release with the instance.")
         mapping = [f"{disk['DiskId']}:{disk['Device']}" for disk in sorted(data, key=lambda row: row["Device"])]
         if not all(re.fullmatch(r"d-[a-z0-9]+:/dev/[a-z0-9]+", entry) for entry in mapping):
             raise ValueError("ECS returned an unexpected disk device mapping.")
@@ -477,7 +573,25 @@ class DeploymentRunner:
             raise ValueError("ECS did not confirm the configured auto-release deadline.")
         return release
 
-    def _write_inventories(self, nodes: list[dict]) -> tuple[Path, Path]:
+    def _write_inventories(
+        self,
+        nodes: list[dict],
+        *,
+        pools: list[dict] | None = None,
+        rustfs_volumes: str | None = None,
+        staged_expansion: bool = False,
+        expansion_stage: int | None = None,
+    ) -> tuple[Path, Path]:
+        active_pools = pools if pools is not None else (self.pool_specs if self.pool_count > 1 else None)
+        topology_expr = (
+            "+".join(f"{p['nodes']}x{p['disks_per_node']}" for p in active_pools)
+            if active_pools and len(active_pools) > 1
+            else (
+                f"{active_pools[0]['nodes']}x{active_pools[0]['disks_per_node']}"
+                if active_pools and len(active_pools) == 1
+                else None
+            )
+        )
         public_inventory = build_cluster_inventory(
             run_id=str(self.life.state.get("run_id", "")),
             region=str(self.life.state.get("region", self.settings.region)),
@@ -489,6 +603,12 @@ class DeploymentRunner:
             disks_per_node=self.disks_per_node,
             candidate=self.candidate,
             nodes=nodes,
+            pools=active_pools,
+            topology_expression=topology_expr,
+            rustfs_volumes=rustfs_volumes,
+            stripe_contract=self.life.state.get("stripe_contract"),
+            staged_expansion=staged_expansion,
+            expansion_stage=expansion_stage,
         )
         public_path = self.logs / "cluster-inventory.json"
         write_json(public_path, public_inventory)
@@ -498,8 +618,352 @@ class DeploymentRunner:
         write_json(private_path, private_inventory)
         return public_path, private_path
 
+    def _pool_node_plan(self) -> list[dict]:
+        """Resolve ordered per-node placement metadata across all pools."""
+        plan: list[dict] = []
+        is_multipool = self.pool_count > 1
+        pool_instances = self.life.resources.get("pool_instances")
+        if is_multipool and isinstance(pool_instances, dict) and pool_instances:
+            global_index = 0
+            for fallback_idx, pool in enumerate(self.pool_specs):
+                p_idx = int(pool.get("pool_index", fallback_idx))
+                p_disks = int(pool.get("disks_per_node") or self.disks_per_node)
+                p_ids = list(pool_instances.get(str(p_idx), []))
+                for local_idx, iid in enumerate(p_ids, 1):
+                    global_index += 1
+                    plan.append(
+                        {
+                            "index": global_index,
+                            "pool_index": p_idx,
+                            "pool_node_index": local_idx,
+                            "name": f"p{p_idx}n{local_idx}",
+                            "instance_id": iid,
+                            "disks_per_node": p_disks,
+                            "instance_type": pool.get("instance_type"),
+                        }
+                    )
+            if plan:
+                return plan
+        if is_multipool:
+            cursor = 0
+            global_index = 0
+            for fallback_idx, pool in enumerate(self.pool_specs):
+                p_idx = int(pool.get("pool_index", fallback_idx))
+                p_nodes = int(pool.get("nodes", 1))
+                p_disks = int(pool.get("disks_per_node") or self.disks_per_node)
+                for local_idx in range(1, p_nodes + 1):
+                    if cursor >= len(self.instances):
+                        break
+                    global_index += 1
+                    plan.append(
+                        {
+                            "index": global_index,
+                            "pool_index": p_idx,
+                            "pool_node_index": local_idx,
+                            "name": f"p{p_idx}n{local_idx}",
+                            "instance_id": self.instances[cursor],
+                            "disks_per_node": p_disks,
+                            "instance_type": pool.get("instance_type"),
+                        }
+                    )
+                    cursor += 1
+            if plan:
+                return plan
+        for idx, iid in enumerate(self.instances, 1):
+            plan.append(
+                {
+                    "index": idx,
+                    "pool_index": 0,
+                    "pool_node_index": idx,
+                    "name": f"node-{idx}",
+                    "instance_id": iid,
+                    "disks_per_node": self.disks_per_node,
+                    "instance_type": self.pool_specs[0].get("instance_type") if self.pool_specs else None,
+                }
+            )
+        return plan
+
+    def _sync_cluster_hosts(self, active_handles: list[dict], *, stage_suffix: str = "") -> None:
+        """Write deterministic /etc/hosts entries for multi-pool symbolic hostnames (p{pool}n{idx})."""
+        hosts_block = "\n".join(
+            [
+                "# BEGIN rustfs-spot-hosts",
+                *(f"{h['meta']['private_ip']} {h['meta']['name']}" for h in active_handles),
+                "# END rustfs-spot-hosts",
+                "",
+            ]
+        )
+        for handle in active_handles:
+            name = handle["meta"]["name"]
+            idx = handle["meta"]["index"]
+            cmd_body = (
+                "set -euo pipefail; "
+                "tmp=$(mktemp); "
+                "awk '/^# BEGIN rustfs-spot-hosts$/{skip=1;next}/^# END rustfs-spot-hosts$/{skip=0;next}!skip{print}' "
+                "/etc/hosts > \"$tmp\"; "
+                "cat >> \"$tmp\"; "
+                "sudo install -m 644 \"$tmp\" /etc/hosts; "
+                "rm -f \"$tmp\"; "
+                f"(sudo hostnamectl set-hostname {shlex.quote(name)} 2>/dev/null || "
+                f"sudo hostname {shlex.quote(name)} 2>/dev/null || true)"
+            )
+            self.run_command(
+                [*handle["ssh"], f"bash -lc {shlex.quote(cmd_body)}"],
+                f"hosts-node{idx}{stage_suffix}.log",
+                30,
+                stdin=hosts_block,
+            )
+
+    def _deploy_cluster_node(
+        self,
+        handle: dict,
+        script: Path,
+        service_env: str,
+        *,
+        reconfigure: bool = False,
+        stage_suffix: str = "",
+    ) -> None:
+        idx = handle["meta"]["index"]
+        iid = handle["meta"]["instance_id"]
+        ssh = handle["ssh"]
+        scp = handle["scp"]
+        target = "spotrun@127.0.0.1"
+        if not reconfigure:
+            if self.settings.bootstrap == "public-download":
+                self.download(ssh, instance_id=iid)
+            else:
+                self.run_command(
+                    [*scp, str(self.settings.artifact), f"{target}:/home/spotrun/rustfs.deb"],
+                    f"package-upload-node{idx}{stage_suffix}.log",
+                    self.settings.download_seconds,
+                )
+            self.run_command(
+                [*scp, str(script), f"{target}:/home/spotrun/deploy.sh"],
+                f"script-upload-node{idx}{stage_suffix}.log",
+                35,
+            )
+        self.run_command(
+            [*ssh, "umask 077; cat > service.env"],
+            f"service-config-node{idx}{stage_suffix}.log",
+            30,
+            stdin=service_env,
+        )
+        if reconfigure:
+            self.run_command(
+                [*ssh, "sudo bash /home/spotrun/deploy.sh --reconfigure"],
+                f"reconfigure-node{idx}{stage_suffix}.log",
+                120,
+            )
+            return
+        arguments = (
+            self.candidate["package_sha256"],
+            self.candidate["binary_sha256"],
+            str(self.disk_config.size_gib * 1024**3),
+            *handle["meta"]["disks"],
+        )
+        self.run_command(
+            [*ssh, "sudo bash /home/spotrun/deploy.sh " + shlex.join(arguments)],
+            f"deploy-node{idx}{stage_suffix}.log",
+            240,
+        )
+
+    def _wait_nodes_ready(
+        self,
+        handles: list[dict],
+        *,
+        s3_client: SpotS3Client | None = None,
+        health_path: str = "/health/ready",
+    ) -> list[str]:
+        opener = build_opener(ProxyHandler({}))
+        checked: list[str] = []
+        for handle in handles:
+            endpoint = handle["meta"]["local_s3_endpoint"]
+            master = handle["master"]
+
+            def healthy(ep=endpoint, m=master):
+                if m is not None and m.poll() is not None:
+                    raise ValueError("A cluster SSH forward exited unexpectedly.")
+                if s3_client is not None and health_path == "/health/ready":
+                    return s3_client.check_health_ready(ep)
+                try:
+                    with opener.open(ep + health_path, timeout=3) as response:
+                        return response.status == 200
+                except (OSError, http.client.HTTPException):
+                    return False
+
+            wait_for(healthy, self.remaining(120), f"RustFS readiness ({health_path}) on {handle['meta']['name']}")
+            checked.append(endpoint)
+        return checked
+
+    def _run_staged_expansion(
+        self,
+        node_handles: list[dict],
+        script: Path,
+        access: str,
+        secret: str,
+    ) -> tuple[Path, dict]:
+        """Deploy Pool 0, then expand Pools 1..P-1 in stages with zero-loss SHA-256 verification."""
+        if self.pool_count < 2:
+            raise ValueError("Staged pool expansion requires at least 2 pools.")
+        expansion_dir = self.logs / "pool-expansion"
+        expansion_dir.mkdir(parents=True, exist_ok=True)
+        run_id = str(self.life.state.get("run_id", "spot-run"))
+        bucket = expansion_bucket_name(run_id)
+        objects_per_stage = max(1, int(getattr(self.settings, "expansion_objects_per_stage", 16)))
+        client = SpotS3Client(access, secret)
+        committed_objects: list[dict] = []
+        stage_reports: list[dict] = []
+        private_inventory: Path = self.private / "cluster-inventory.json"
+
+        self.life.state["test"] = "running"
+        self.life.journal.save()
+
+        for stage in range(self.pool_count):
+            stage_suffix = f"-stage{stage}"
+            active_pools = self.pool_specs[: stage + 1]
+            active_handles = [h for h in node_handles if h["meta"]["pool_index"] <= stage]
+            new_handles = [h for h in node_handles if h["meta"]["pool_index"] == stage]
+            existing_handles = [h for h in node_handles if h["meta"]["pool_index"] < stage]
+            stage_volumes = format_multipool_rustfs_volumes(active_pools)
+
+            self._sync_cluster_hosts(active_handles, stage_suffix=stage_suffix)
+            service_env = (
+                f"RUSTFS_ACCESS_KEY={access}\n"
+                f"RUSTFS_SECRET_KEY={secret}\n"
+                "RUSTFS_ADDRESS=0.0.0.0:9000\n"
+                "RUSTFS_CONSOLE_ENABLE=false\n"
+                f"RUSTFS_VOLUMES={stage_volumes}\n"
+                "RUSTFS_OBS_LOGGER_LEVEL=warn\n"
+            )
+            for handle in new_handles:
+                self._deploy_cluster_node(handle, script, service_env, reconfigure=False, stage_suffix=stage_suffix)
+            for handle in existing_handles:
+                self._deploy_cluster_node(handle, script, service_env, reconfigure=True, stage_suffix=stage_suffix)
+
+            checked_endpoints = self._wait_nodes_ready(active_handles, s3_client=client, health_path="/health/ready")
+            active_nodes_meta = [h["meta"] for h in active_handles]
+            _, private_inventory = self._write_inventories(
+                active_nodes_meta,
+                pools=active_pools,
+                rustfs_volumes=stage_volumes,
+                staged_expansion=True,
+                expansion_stage=stage,
+            )
+            self._private_inventory_path = private_inventory
+
+            if stage == 0:
+                write_json(self.logs / "deployed-candidate.json", self.candidate)
+                client.ensure_bucket(checked_endpoints[0], bucket)
+                prior_check = {"checked": 0, "verified": 0, "missing": 0, "corrupted": 0, "failures": []}
+            else:
+                # Start reading from the newly added pool's first endpoint to exercise cross-pool routing.
+                new_pool_offset = len(existing_handles)
+                prior_check = verify_dataset_integrity(
+                    client,
+                    checked_endpoints,
+                    bucket,
+                    committed_objects,
+                    endpoint_offset=new_pool_offset,
+                )
+
+            batch = stage_dataset(run_id, stage, count=objects_per_stage)
+            if prior_check["missing"] == 0 and prior_check["corrupted"] == 0:
+                new_check = write_and_verify_stage_batch(client, checked_endpoints, bucket, batch)
+            else:
+                new_check = {"written": 0, "checked": 0, "verified": 0, "missing": 0, "corrupted": 0, "failures": []}
+
+            stage_passed = (
+                prior_check["missing"] == 0
+                and prior_check["corrupted"] == 0
+                and new_check["written"] == len(batch)
+                and new_check["verified"] == len(batch)
+                and new_check["missing"] == 0
+                and new_check["corrupted"] == 0
+            )
+            if stage_passed:
+                committed_objects.extend(batch)
+
+            stage_report = {
+                "stage": stage,
+                "pool_index": stage,
+                "active_pools": len(active_pools),
+                "active_nodes": len(active_handles),
+                "active_drives": sum(int(p["nodes"]) * int(p["disks_per_node"]) for p in active_pools),
+                "rustfs_volumes": stage_volumes,
+                "health_ready_verified": True,
+                "health_checked_endpoints": checked_endpoints,
+                "prior_objects_checked": prior_check["checked"],
+                "prior_objects_verified": prior_check["verified"],
+                "prior_objects_missing": prior_check["missing"],
+                "prior_objects_corrupted": prior_check["corrupted"],
+                "prior_failures": prior_check["failures"],
+                "new_objects_written": new_check["written"],
+                "new_objects_verified": new_check["verified"],
+                "new_objects_missing": new_check["missing"],
+                "new_objects_corrupted": new_check["corrupted"],
+                "new_failures": new_check["failures"],
+                "total_dataset_objects": len(committed_objects),
+                "dataset_manifest": sanitize_dataset_manifest(batch),
+                "status": "passed" if stage_passed else "failed",
+                "completed_at_utc": now(),
+            }
+            stage_reports.append(stage_report)
+            write_json(expansion_dir / f"stage-{stage}.json", stage_report)
+
+            if not stage_passed:
+                evidence = {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "topology": self.life.state.get("topology"),
+                    "pool_count": self.pool_count,
+                    "bucket": bucket,
+                    "stages": stage_reports,
+                    "zero_loss_verified": False,
+                    "bit_exact_sha256_verified": False,
+                    "status": "failed",
+                    "completed_at_utc": now(),
+                }
+                write_json(expansion_dir / "expansion-evidence.json", evidence)
+                self.life.state["pool_expansion"] = evidence
+                self.life.journal.save()
+                raise ValueError(
+                    f"Staged pool expansion failed integrity verification at stage {stage}: "
+                    f"prior_missing={prior_check['missing']}, prior_corrupted={prior_check['corrupted']}, "
+                    f"new_missing={new_check['missing']}, new_corrupted={new_check['corrupted']}."
+                )
+
+        evidence = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "topology": self.life.state.get("topology"),
+            "pool_count": self.pool_count,
+            "total_nodes": len(node_handles),
+            "total_data_disks": sum(int(p["nodes"]) * int(p["disks_per_node"]) for p in self.pool_specs),
+            "stripe_contract": self.life.state.get("stripe_contract"),
+            "bucket": bucket,
+            "final_rustfs_volumes": format_multipool_rustfs_volumes(self.pool_specs),
+            "stages": stage_reports,
+            "total_objects_verified": len(committed_objects),
+            "zero_loss_verified": True,
+            "bit_exact_sha256_verified": True,
+            "status": "passed",
+            "completed_at_utc": now(),
+        }
+        write_json(expansion_dir / "expansion-evidence.json", evidence)
+        self.life.state["pool_expansion"] = {
+            "status": "passed",
+            "bucket": bucket,
+            "stages_completed": len(stage_reports),
+            "total_objects_verified": len(committed_objects),
+            "zero_loss_verified": True,
+            "bit_exact_sha256_verified": True,
+            "evidence_path": str(expansion_dir / "expansion-evidence.json"),
+        }
+        self.life.journal.save()
+        return private_inventory, evidence
+
     def run(self):
-        if len(self.instances) > 1:
+        if len(self.instances) > 1 or self.pool_count > 1:
             self._run_multi_node()
             return
         mapping = wait_for(self.available_disks, self.remaining(120), "data disks and their release flags")
@@ -633,12 +1097,15 @@ class DeploymentRunner:
                     pass
 
     def _run_multi_node(self) -> None:
+        node_plan = self._pool_node_plan()
         node_mappings: dict[str, list[str]] = {}
         node_statuses: dict[str, dict] = {}
         observed_releases: dict[str, str] = {}
-        for iid in self.instances:
+        for spec in node_plan:
+            iid = spec["instance_id"]
+            expected_disks = int(spec["disks_per_node"])
             node_mappings[iid] = wait_for(
-                lambda iid=iid: self.available_disks(iid),
+                lambda iid=iid, exp=expected_disks: self.available_disks(iid, expected_disks=exp),
                 self.remaining(120),
                 f"data disks for {iid}",
             )
@@ -653,7 +1120,8 @@ class DeploymentRunner:
         self.life.state["automatic_release_observed_utc"] = observed_releases
         self.life.journal.save()
 
-        for iid in self.instances:
+        for spec in node_plan:
+            iid = spec["instance_id"]
             wait_for(
                 lambda iid=iid: self.cloud_assistant_ready(iid),
                 self.remaining(240),
@@ -688,7 +1156,12 @@ class DeploymentRunner:
         with ExitStack() as stack:
             socket_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="rustfs-spot-", dir="/tmp"))
             script = stack.enter_context(as_file(files("rustfs_spot") / "deploy.sh"))
-            for idx, iid in enumerate(self.instances, 1):
+            for spec in node_plan:
+                idx = spec["index"]
+                p_idx = spec["pool_index"]
+                local_idx = spec["pool_node_index"]
+                iid = spec["instance_id"]
+                p_disks = int(spec["disks_per_node"])
                 ssh_port, s3_port = local_port(), local_port()
                 private_ip = extract_private_ip(node_statuses[iid])
                 local_endpoint = f"http://127.0.0.1:{s3_port}"
@@ -749,45 +1222,58 @@ class DeploymentRunner:
                     return res.returncode == 0
 
                 wait_for(ready, self.remaining(150), f"SSH over Session Manager for node {idx}")
+                if self.pool_count > 1:
+                    disk_names = self.life.disk_names(local_idx, pool_index=p_idx, disks_per_node=p_disks)
+                else:
+                    disk_names = self.life.disk_names(idx)
                 node_meta = {
                     "index": idx,
-                    "name": f"node-{idx}",
+                    "pool_index": p_idx,
+                    "pool_node_index": local_idx,
+                    "name": spec["name"],
                     "instance_id": iid,
+                    "instance_type": spec.get("instance_type"),
                     "private_ip": private_ip,
                     "s3_endpoint": f"http://{private_ip}:9000",
                     "local_ssh_port": ssh_port,
                     "local_s3_port": s3_port,
                     "local_s3_endpoint": local_endpoint,
+                    "disks_per_node": p_disks,
                     "disks": node_mappings[iid],
-                    "disk_names": self.life.disk_names(idx),
+                    "disk_names": disk_names,
                 }
                 nodes_meta.append(node_meta)
                 node_handles.append({"meta": node_meta, "ssh": ssh, "scp": scp, "master": master})
 
-            _, private_inventory = self._write_inventories(nodes_meta)
-            self._private_inventory_path = private_inventory
-
             access, secret = "rustfs" + secrets.token_hex(8), secrets.token_hex(22)
-            volumes_expr = build_rustfs_volumes(nodes_meta, self.disks_per_node)
+            staged = bool(getattr(self.settings, "staged_expansion", False) or self.settings.suite == "pool-expansion")
             try:
-                for handle in node_handles:
-                    idx = handle["meta"]["index"]
-                    iid = handle["meta"]["instance_id"]
-                    ssh = handle["ssh"]
-                    scp = handle["scp"]
-                    if self.settings.bootstrap == "public-download":
-                        self.download(ssh, instance_id=iid)
-                    else:
-                        self.run_command(
-                            [*scp, str(self.settings.artifact), f"{target}:/home/spotrun/rustfs.deb"],
-                            f"package-upload-node{idx}.log",
-                            self.settings.download_seconds,
+                if staged:
+                    private_inventory, _ = self._run_staged_expansion(node_handles, script, access, secret)
+                    if self.settings.suite != "pool-expansion":
+                        endpoints = [h["meta"]["local_s3_endpoint"] for h in node_handles]
+                        ssh_nodes = [f"127.0.0.1:{h['meta']['local_ssh_port']}" for h in node_handles]
+                        self.dispatch_suite(
+                            endpoints,
+                            ssh_nodes,
+                            access,
+                            secret,
+                            private_inventory,
+                            ssh=node_handles[0]["ssh"],
+                            scp=node_handles[0]["scp"],
                         )
-                    self.run_command(
-                        [*scp, str(script), f"{target}:/home/spotrun/deploy.sh"],
-                        f"script-upload-node{idx}.log",
-                        35,
+                    self.life.state["test"] = "passed"
+                    self.life.journal.save()
+                else:
+                    volumes_expr = (
+                        format_multipool_rustfs_volumes(self.pool_specs)
+                        if self.pool_count > 1
+                        else build_rustfs_volumes(nodes_meta, self.disks_per_node)
                     )
+                    _, private_inventory = self._write_inventories(nodes_meta, rustfs_volumes=volumes_expr)
+                    self._private_inventory_path = private_inventory
+                    if self.pool_count > 1:
+                        self._sync_cluster_hosts(node_handles)
                     service_env = (
                         f"RUSTFS_ACCESS_KEY={access}\n"
                         f"RUSTFS_SECRET_KEY={secret}\n"
@@ -796,56 +1282,28 @@ class DeploymentRunner:
                         f"RUSTFS_VOLUMES={volumes_expr}\n"
                         "RUSTFS_OBS_LOGGER_LEVEL=warn\n"
                     )
-                    self.run_command(
-                        [*ssh, "umask 077; cat > service.env"],
-                        f"service-config-node{idx}.log",
-                        30,
-                        stdin=service_env,
+                    for handle in node_handles:
+                        self._deploy_cluster_node(handle, script, service_env, reconfigure=False)
+
+                    health_path = "/health/ready" if self.pool_count > 1 else "/minio/health/live"
+                    self._wait_nodes_ready(node_handles, health_path=health_path)
+
+                    write_json(self.logs / "deployed-candidate.json", self.candidate)
+                    self.life.state["test"] = "running"
+                    self.life.journal.save()
+                    endpoints = [h["meta"]["local_s3_endpoint"] for h in node_handles]
+                    ssh_nodes = [f"127.0.0.1:{h['meta']['local_ssh_port']}" for h in node_handles]
+                    self.dispatch_suite(
+                        endpoints,
+                        ssh_nodes,
+                        access,
+                        secret,
+                        private_inventory,
+                        ssh=node_handles[0]["ssh"],
+                        scp=node_handles[0]["scp"],
                     )
-                    arguments = (
-                        self.candidate["package_sha256"],
-                        self.candidate["binary_sha256"],
-                        str(self.disk_config.size_gib * 1024**3),
-                        *handle["meta"]["disks"],
-                    )
-                    self.run_command(
-                        [*ssh, "sudo bash /home/spotrun/deploy.sh " + shlex.join(arguments)],
-                        f"deploy-node{idx}.log",
-                        240,
-                    )
-
-                opener = build_opener(ProxyHandler({}))
-                for handle in node_handles:
-                    endpoint = handle["meta"]["local_s3_endpoint"]
-                    master = handle["master"]
-
-                    def healthy(ep=endpoint, m=master):
-                        if m is not None and m.poll() is not None:
-                            raise ValueError("A cluster SSH forward exited unexpectedly.")
-                        try:
-                            with opener.open(ep + "/minio/health/live", timeout=3) as response:
-                                return response.status == 200
-                        except OSError:
-                            return False
-
-                    wait_for(healthy, self.remaining(120), f"RustFS health on {handle['meta']['name']}")
-
-                write_json(self.logs / "deployed-candidate.json", self.candidate)
-                self.life.state["test"] = "running"
-                self.life.journal.save()
-                endpoints = [h["meta"]["local_s3_endpoint"] for h in node_handles]
-                ssh_nodes = [f"127.0.0.1:{h['meta']['local_ssh_port']}" for h in node_handles]
-                self.dispatch_suite(
-                    endpoints,
-                    ssh_nodes,
-                    access,
-                    secret,
-                    private_inventory,
-                    ssh=node_handles[0]["ssh"],
-                    scp=node_handles[0]["scp"],
-                )
-                self.life.state["test"] = "passed"
-                self.life.journal.save()
+                    self.life.state["test"] = "passed"
+                    self.life.journal.save()
             finally:
                 for handle in node_handles:
                     idx = handle["meta"]["index"]
@@ -886,7 +1344,7 @@ class DeploymentRunner:
             try:
                 with opener.open(endpoint + "/minio/health/live", timeout=3) as response:
                     return response.status == 200
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 return False
 
         wait_for(healthy, self.remaining(90), "RustFS health")

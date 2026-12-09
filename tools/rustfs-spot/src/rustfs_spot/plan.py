@@ -313,12 +313,12 @@ def zone_plans(api: Aliyun, search: Search, deployment: Deployment, topology: To
             if any(not prices.get((disks, currency)) for disks in required):
                 continue
             pools = []
-            for pool in topology.pools:
+            for pool_index, pool in enumerate(topology.pools):
                 quote = min(
                     prices[(pool.disks_per_node, currency)],
                     key=lambda item: (item["per_node_hourly_cost"], item["instance_type"]),
                 )
-                pools.append({**quote, "nodes_per_cluster": pool.nodes,
+                pools.append({**quote, "pool_index": pool_index, "nodes_per_cluster": pool.nodes,
                               "all_clusters_hourly_cost": quote["per_node_hourly_cost"] * pool.nodes * topology.clusters})
             total = sum((pool["all_clusters_hourly_cost"] for pool in pools), Decimal(0))
             plans.append({"region": region, "zone": zone, "currency": currency, "pools": pools,

@@ -15,7 +15,7 @@ from .aliyun import Aliyun, CloudError
 from .config import Budget, ECS_MAX_DATA_DISKS, Limits, Search, load_config, positive_integer, section
 from .plan import Deployment, inventory, now, verify_identity, zone_plans
 from .run_config import SUPPORTED_SUITES
-from .topology import Topology, parse_topology
+from .topology import Topology, parse_topology, validate_multipool_stripe_contract
 
 
 def parser() -> argparse.ArgumentParser:
@@ -35,7 +35,12 @@ def parser() -> argparse.ArgumentParser:
         sub = subcommands.add_parser(name, aliases=aliases, help=description, description=description)
         sub.set_defaults(operation=name)
         sub.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
-        sub.add_argument("-t", "--topology", required=True, help="e.g. 1x4, 3x2, 4x4, 16x24+8x4 or 4*100n")
+        sub.add_argument(
+            "-t",
+            "--topology",
+            required=True,
+            help="e.g. 1x4, 3x2, 4x4, 3x2+3x2, 4x4+4x4, 4x4+4x8+8x8, 16x24+8x4 or 4*100n",
+        )
         if name != "parse":
             sub.add_argument("--profile", help="Override the configured Alibaba Cloud CLI profile")
             sub.add_argument("--region", action="append", help="Limit queries to a configured region (repeatable)")
@@ -49,7 +54,8 @@ def parser() -> argparse.ArgumentParser:
 
     run = subcommands.add_parser(
         "run",
-        help="Dry run, deploy, test and release an ephemeral single-pool Spot cluster (e.g. 1x4, 3x2, 4x4)",
+        help="Dry run, deploy, expand, test and release an ephemeral single- or multi-pool Spot cluster "
+        "(e.g. 1x4, 4x4, 3x2+3x2, 4x4+4x4, 4x4+4x8+8x8)",
     )
     run.set_defaults(operation="run")
     run.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
@@ -63,6 +69,16 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--jepsen-repo", type=Path, help="Checkout containing rustfs/Jepsen Spot runner")
     run.add_argument("--suite", choices=SUPPORTED_SUITES, default="scanner")
     run.add_argument("--results-dir", type=Path, help="Parent directory for per-run journals and evidence")
+    run.add_argument(
+        "--staged-expansion",
+        action="store_true",
+        help="Deploy pool 0 first, verify SHA-256 dataset, then expand subsequent pools stage by stage",
+    )
+    run.add_argument(
+        "--allow-mixed-stripe-width",
+        action="store_true",
+        help="Explicitly override RustFS's uniform erasure stripe-width check for multi-pool topologies",
+    )
     run.add_argument("--dry-run", action="store_true", help="Verify ECS parameters without creating instances")
     run.add_argument("--yes", action="store_true", help="Acknowledge the configured node confirmation threshold")
 
@@ -195,6 +211,10 @@ def execute(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     topology = resolve_topology(config, args.topology)
     result = {"topology": topology.as_dict()}
+    if topology.data_disks is not None:
+        result["stripe_contract"] = validate_multipool_stripe_contract(
+            topology, allow_mixed_stripe_width=True
+        )
     if args.operation == "parse":
         emit(result)
         return 0
