@@ -2,14 +2,20 @@
 # Verify acknowledged transactional deletes across abrupt Docker restarts.
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-  echo "Usage: $0 <locally available Linux RustFS candidate image>" >&2
+if [[ $# -lt 1 || $# -gt 2 || ($# == 2 && $2 != --heal-repair) ]]; then
+  echo "Usage: $0 <locally available Linux RustFS candidate image> [--heal-repair]" >&2
   exit 2
 fi
 
 image=$(docker image inspect "$1" --format '{{.Id}}')
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-delete-log.XXXXXXXX")
 volume="delete-log-${evidence##*.}"
+heal_repair=0
+drives=(/data)
+if [[ $# == 2 ]]; then
+  heal_repair=1
+  drives=(/data/disk{1..4})
+fi
 bucket=delete-log-restart
 single='deleted-by-single-request'
 batch_first='deleted-by-multi-first'
@@ -21,17 +27,19 @@ versioned_keys=(versioned-first versioned-second)
 access=delete-log-fixture
 secret=$(openssl rand -hex 24)
 containers=()
-volume_id=
+volume_ids=()
+mounts=()
 
 cleanup() {
-  local name
+  local name id
+  set +u
   for name in "${containers[@]}"; do
     docker logs "$name" > "$evidence/$name.log" 2>&1 || true
     docker rm -f "$name" >/dev/null || true
   done
-  if [[ -n $volume_id ]]; then
-    docker volume rm "$volume_id" >/dev/null || true
-  fi
+  for id in "${volume_ids[@]}"; do
+    docker volume rm "$id" >/dev/null || true
+  done
 }
 trap cleanup EXIT
 
@@ -47,16 +55,21 @@ inconclusive() {
 
 start() {
   local enabled=$1 phase=$2 deadline
+  local args=(-p 127.0.0.1::9000 "${mounts[@]}")
+  if (( heal_repair )); then
+    # The volumes share a host device. Leave replica repair to the explicit Heal request.
+    args+=(-e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true -e RUSTFS_SCANNER_ENABLED=false -e RUSTFS_HEAL_AUTO_HEAL_ENABLE=false)
+  fi
   container="$volume-$phase"
   docker run --pull never --detach --name "$container" \
-    -p 127.0.0.1::9000 --mount "type=volume,src=$volume_id,dst=/data" \
+    "${args[@]}" \
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
     -e http_proxy= -e https_proxy= -e all_proxy= \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" \
     -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
-    -e RUSTFS_DURABILITY_MODE=strict -e RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict -e RUSTFS_VOLUMES=/data \
+    -e RUSTFS_DURABILITY_MODE=strict -e RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict -e RUSTFS_VOLUMES="${drives[*]}" \
     -e RUSTFS_DELETE_LOG_ENABLE="$enabled" -e RUSTFS_DELETE_LOG_SEGMENT_MIB=1 \
-    "$image" /data >/dev/null
+    "$image" "${drives[@]}" >/dev/null
   containers+=("$container")
   endpoint="http://$(docker port "$container" 9000/tcp)"
   deadline=$((SECONDS + 90))
@@ -155,9 +168,45 @@ verify_prior_versions() {
   expect_listed_keys "$versioned_bucket" "${versioned_keys[@]}"
 }
 
+heal_replayed_bucket() {
+  local dry_run=$1 label=$2 route="$endpoint/rustfs/admin/v3/heal/$bucket"
+  local request hash token summary deadline
+  printf -v request '{"recursive":true,"dryRun":%s,"remove":false,"scanMode":0}' "$dry_run"
+  hash=$(printf '%s' "$request" | openssl dgst -sha256 -r | awk '{print $1}')
+  expect_status 200 -X POST -H 'Content-Type: application/json' \
+    -H "x-amz-content-sha256: $hash" --data-binary "$request" "$route"
+  cp "$evidence/response" "$evidence/$label-heal-start.json"
+  token=$(jq -er '.clientToken | select(type == "string" and test("^[A-Za-z0-9._-]+$"))' "$evidence/response") ||
+    fail "Admin Heal did not return a valid client token"
+
+  deadline=$((SECONDS + 90))
+  while :; do
+    expect_status 200 -X POST "$route?clientToken=$token"
+    summary=$(jq -er '.summary | strings' "$evidence/response") || fail "Admin Heal status is missing"
+    [[ $summary == running ]] || break
+    (( SECONDS < deadline )) || fail "Timed out waiting for the replay bucket's Admin Heal"
+    sleep 1
+  done
+  cp "$evidence/response" "$evidence/$label-heal-terminal.json"
+  jq -e --arg bucket "$bucket" --arg replaced "$replaced" --arg survivor "$survivor" --argjson dryRun "$dry_run" '
+    .summary == "finished" and
+    .settings.dryRun == $dryRun and
+    .outcome.execution.state == "completed" and
+    .outcome.coverage == "complete" and
+    .outcome.counters.failed == 0 and
+    .outcome.objectsTruncated == false and
+    any(.outcome.objects[]; .identity.bucket == $bucket and .identity.object == $replaced) and
+    any(.outcome.objects[]; .identity.bucket == $bucket and .identity.object == $survivor)
+  ' "$evidence/$label-heal-terminal.json" >/dev/null || fail "Admin Heal did not cover both surviving keys"
+}
+
 echo "Evidence directory: $evidence"
 printf '%s\n' "$image" > "$evidence/image-id"
-volume_id=$(docker volume create "$volume")
+for drive in "${drives[@]}"; do
+  id=$(docker volume create "$volume-${drive##*/}")
+  volume_ids+=("$id")
+  mounts+=(--mount "type=volume,src=$id,dst=$drive")
+done
 start true writer
 
 expect_status 200 -X PUT "$endpoint/$versioned_bucket"
@@ -200,11 +249,24 @@ expect_deleted_keys "$batch_first" "$batch_second"
 
 # Capture the log before the first restart can replay it.
 copy_status=0
-docker cp "$container:/data/.rustfs.sys/delete-log" "$evidence/delete-log" > "$evidence/log-copy" 2>&1 || copy_status=$?
+mkdir "$evidence/delete-log"
+for drive in "${drives[@]}"; do
+  docker cp "$container:$drive/.rustfs.sys/delete-log" "$evidence/delete-log/${drive##*/}" >> "$evidence/log-copy" 2>&1 || copy_status=$?
+done
 
 start false replay
 verify_objects
 verify_prior_versions
+if (( heal_repair )); then
+  replica="${drives[0]}/$bucket/$replaced/xl.meta"
+  docker exec "$container" test -s "$replica" || fail "Replacement metadata replica is missing before fault injection"
+  docker exec "$container" rm -- "$replica" || fail "Could not remove the replacement metadata replica"
+  heal_replayed_bucket true replay-dry-run
+  docker exec "$container" test ! -e "$replica" || fail "Dry-run Heal changed the missing metadata replica"
+  heal_replayed_bucket false replay
+  docker exec "$container" test -s "$replica" || fail "Admin Heal did not restore the replacement metadata replica"
+  verify_objects
+fi
 crash
 start false replay-again
 verify_objects
@@ -216,9 +278,16 @@ if (( copy_status != 0 )); then
   cat "$evidence/log-copy" >&2
   inconclusive "no delete-log snapshot was captured"
 fi
-LC_ALL=C grep -aqrF RFSDLOG "$evidence/delete-log" || inconclusive "no delete-log segment was retained"
-for key in "$single" "$batch_first" "$batch_second" "$replaced" "${versioned_keys[@]}"; do
-  LC_ALL=C grep -aqrF -- "$key" "$evidence/delete-log" || inconclusive "no log record for $key was retained"
+for drive in "${drives[@]}"; do
+  disk=${drive##*/}
+  LC_ALL=C grep -aqrF RFSDLOG "$evidence/delete-log/$disk" || inconclusive "no delete-log segment was retained on $disk"
+  for key in "$single" "$batch_first" "$batch_second" "$replaced" "${versioned_keys[@]}"; do
+    LC_ALL=C grep -aqrF -- "$key" "$evidence/delete-log/$disk" || inconclusive "no log record for $key was retained on $disk"
+  done
 done
 
-echo "PASS: both versioned batch attempts succeeded, deleted objects and versions stayed absent, and surviving payloads matched."
+if (( heal_repair )); then
+  echo "PASS: batch deletes, scoped Heal, and restarts preserved deletions and exact surviving payloads."
+else
+  echo "PASS: both versioned batch attempts succeeded, deleted objects and versions stayed absent, and surviving payloads matched."
+fi
