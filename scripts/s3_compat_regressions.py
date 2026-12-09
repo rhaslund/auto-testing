@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1419).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1419, S3C-1421..S3C-1424).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -34,12 +34,15 @@ from scripts.lib.s3_sigv4 import (
     CaseFailed,
     Response,
     SigV4Client,
+    crc32_ieee_b64,
     deterministic_bytes,
     hmac_sha256,
     require_error,
     require_status,
     run_case_suite,
+    sha256_b64,
     sign_v4_headers,
+    ssec_headers_for_key,
     unique_bucket,
     xml_find_all,
     xml_find_text,
@@ -54,6 +57,7 @@ class S3CompatContext:
     xl_meta_versions: int = 32
     xl_meta_header_bytes: int = 2048
     large_meta_min_total_bytes: int = 0
+    mpu_part1_bytes: int = 5 * 1024 * 1024 + 137
 
 
 def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = False) -> Response:
@@ -130,12 +134,16 @@ def _upload_part(
     return etag
 
 
-def _complete_mpu_xml(parts: Sequence[tuple[int, str, str | None]]) -> bytes:
+def _complete_mpu_xml(
+    parts: Sequence[tuple[int, str, str | None]],
+    *,
+    checksum_tag: str = "ChecksumSHA256",
+) -> bytes:
     chunks = ['<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">']
-    for part_num, etag, sha256_b64 in parts:
+    for part_num, etag, checksum_b64 in parts:
         chunks.append(f"<Part><PartNumber>{part_num}</PartNumber><ETag>{etag}</ETag>")
-        if sha256_b64:
-            chunks.append(f"<ChecksumSHA256>{sha256_b64}</ChecksumSHA256>")
+        if checksum_b64:
+            chunks.append(f"<{checksum_tag}>{checksum_b64}</{checksum_tag}>")
         chunks.append("</Part>")
     chunks.append("</CompleteMultipartUpload>")
     return "".join(chunks).encode("utf-8")
@@ -892,6 +900,313 @@ def case_s3c_1419(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
+    """0-byte object suffix Range bytes=-1 / bytes=-64 returns HTTP 416 InvalidRange (#10056)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1421")
+    _create_bucket(client, bucket)
+    try:
+        require_status(client.request("PUT", f"/{bucket}/zero.bin", body=b""), 200, "PUT 0-byte object")
+        for rng in ("bytes=-1", "bytes=-64"):
+            resp = client.request("GET", f"/{bucket}/zero.bin", headers={"Range": rng})
+            require_error(resp, 416, ("InvalidRange",), f"0-byte suffix Range {rng}")
+
+        require_status(client.request("PUT", f"/{bucket}/nonempty.bin", body=b"abcdefghij"), 200, "PUT 10-byte object")
+        ok_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=-4"})
+        require_status(ok_rng, 206, "non-empty suffix Range bytes=-4")
+        if ok_rng.body != b"ghij":
+            raise CaseFailed(f"non-empty suffix Range bytes=-4 mismatch: got {ok_rng.body!r}, expected b'ghij'")
+        oob_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=20-30"})
+        require_error(oob_rng, 416, ("InvalidRange",), "out-of-bounds Range bytes=20-30")
+        return {"bucket": bucket, "zero_byte_ranges_416": True}
+    finally:
+        _cleanup_bucket(client, bucket)
+
+
+def case_s3c_1422(ctx: S3CompatContext) -> dict[str, Any]:
+    """SSE-C + additional checksum MPU requires customer key on Complete, reports per-part checksums (#10081), and supports cross-part seam Range GET (#10114/#10126)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1422")
+    _create_bucket(client, bucket)
+    active_uploads: list[tuple[str, str]] = []
+    try:
+        algorithms = (
+            ("CRC32", "x-amz-checksum-crc32", "ChecksumCRC32", crc32_ieee_b64),
+            ("SHA256", "x-amz-checksum-sha256", "ChecksumSHA256", sha256_b64),
+        )
+        verified: dict[str, dict[str, Any]] = {}
+        for algo, cksum_hdr, xml_tag, cksum_fn in algorithms:
+            key_name = f"ssec-mpu-{algo.lower()}.bin"
+            ssec_key = hashlib.sha256(f"s3c1422-{algo}".encode("utf-8")).digest()
+            ssec_hdrs = ssec_headers_for_key(ssec_key)
+            p1 = deterministic_bytes(f"1422-{algo}-p1", max(1024, ctx.mpu_part1_bytes))
+            p2 = deterministic_bytes(f"1422-{algo}-p2", 4096)
+            ck1 = cksum_fn(p1)
+            ck2 = cksum_fn(p2)
+
+            upload_id = _create_mpu(
+                client,
+                bucket,
+                key_name,
+                headers={"x-amz-checksum-algorithm": algo, **ssec_hdrs},
+            )
+            active_uploads.append((key_name, upload_id))
+            etag1 = _upload_part(
+                client,
+                bucket,
+                key_name,
+                upload_id,
+                1,
+                p1,
+                headers={cksum_hdr: ck1, "x-amz-sdk-checksum-algorithm": algo, **ssec_hdrs},
+            )
+            etag2 = _upload_part(
+                client,
+                bucket,
+                key_name,
+                upload_id,
+                2,
+                p2,
+                headers={cksum_hdr: ck2, "x-amz-sdk-checksum-algorithm": algo, **ssec_hdrs},
+            )
+            comp_body = _complete_mpu_xml([(1, etag1, ck1), (2, etag2, ck2)], checksum_tag=xml_tag)
+
+            # Keyless CompleteMultipartUpload MUST be rejected with HTTP 400 InvalidRequest.
+            keyless = client.request(
+                "POST",
+                f"/{bucket}/{key_name}",
+                query={"uploadId": upload_id},
+                headers={"Content-Type": "application/xml"},
+                body=comp_body,
+            )
+            if keyless.status >= 500 or keyless.status == 200:
+                raise CaseFailed(
+                    f"{algo} keyless SSE-C+Checksum CompleteMultipartUpload returned {keyless.status} (expected 400)"
+                )
+            require_error(
+                keyless,
+                400,
+                ("InvalidRequest", "InvalidArgument"),
+                f"{algo} keyless SSE-C+Checksum CompleteMultipartUpload",
+            )
+
+            # CompleteMultipartUpload WITH SSE-C customer key headers MUST succeed.
+            comp = client.request(
+                "POST",
+                f"/{bucket}/{key_name}",
+                query={"uploadId": upload_id},
+                headers={"Content-Type": "application/xml", **ssec_hdrs},
+                body=comp_body,
+            )
+            require_status(comp, 200, f"{algo} SSE-C+Checksum CompleteMultipartUpload")
+            active_uploads.remove((key_name, upload_id))
+
+            # Verify per-part checksums via ?partNumber=1 (HEAD) and ?partNumber=2 (GET) (#10081).
+            read_hdrs = {"x-amz-checksum-mode": "ENABLED", **ssec_hdrs}
+            hp1 = client.request("HEAD", f"/{bucket}/{key_name}", query={"partNumber": "1"}, headers=read_hdrs)
+            require_status(hp1, (200, 206), f"{algo} HEAD ?partNumber=1")
+            got_ck1 = hp1.header(cksum_hdr)
+            if got_ck1 is None or got_ck1 != ck1:
+                raise CaseFailed(f"{algo} HEAD ?partNumber=1 returned {cksum_hdr}={got_ck1!r}, expected {ck1!r}")
+
+            gp2 = client.request("GET", f"/{bucket}/{key_name}", query={"partNumber": "2"}, headers=read_hdrs)
+            require_status(gp2, (200, 206), f"{algo} GET ?partNumber=2")
+            if gp2.body != p2:
+                raise CaseFailed(f"{algo} GET ?partNumber=2 body mismatch: {len(gp2.body)}B vs {len(p2)}B")
+            got_ck2 = gp2.header(cksum_hdr)
+            if got_ck2 is None or got_ck2 != ck2:
+                raise CaseFailed(f"{algo} GET ?partNumber=2 returned {cksum_hdr}={got_ck2!r}, expected {ck2!r}")
+
+            # Verify cross-part seam SSE-C Range GET (#10114/#10126).
+            seam_start = len(p1) - 128
+            seam_end = len(p1) + 127
+            seam_hdr = f"bytes={seam_start}-{seam_end}"
+            seam = client.request(
+                "GET",
+                f"/{bucket}/{key_name}",
+                headers={"Range": seam_hdr, **ssec_hdrs},
+            )
+            require_status(seam, 206, f"{algo} cross-part seam SSE-C Range {seam_hdr}")
+            expected_seam = p1[-128:] + p2[:128]
+            if seam.body != expected_seam:
+                raise CaseFailed(
+                    f"{algo} cross-part seam Range mismatch: got {len(seam.body)}B, expected {len(expected_seam)}B"
+                )
+
+            keyless_get = client.request("GET", f"/{bucket}/{key_name}")
+            if keyless_get.status == 200 or keyless_get.status >= 500:
+                raise CaseFailed(f"{algo} keyless GET of SSE-C MPU returned {keyless_get.status}")
+            verified[algo] = {
+                "keyless_complete_status": keyless.status,
+                "part1_checksum_checked": True,
+                "part2_checksum_checked": True,
+                "part2_bytes": len(gp2.body),
+                "seam_bytes": len(seam.body),
+            }
+        return {"bucket": bucket, "algorithms": verified}
+    finally:
+        for k, uid in active_uploads:
+            try:
+                client.request("DELETE", f"/{bucket}/{k}", query={"uploadId": uid})
+            except Exception:
+                pass
+        _cleanup_bucket(client, bucket)
+
+
+def _delete_objects_xml(items: Sequence[tuple[str, str | None]]) -> bytes:
+    chunks = ['<?xml version="1.0" encoding="UTF-8"?><Delete>']
+    for k, vid in items:
+        chunks.append(f"<Object><Key>{k}</Key>")
+        if vid:
+            chunks.append(f"<VersionId>{vid}</VersionId>")
+        chunks.append("</Object>")
+    chunks.append("</Delete>")
+    return "".join(chunks).encode("utf-8")
+
+
+def case_s3c_1423(ctx: S3CompatContext) -> dict[str, Any]:
+    """Batch DeleteObjects with unordered, duplicate, and non-existent keys succeeds idempotently (BUG-NEW-1 / #10119)."""
+    client = ctx.client
+    plain_bucket = unique_bucket("s3c1423-plain")
+    ver_bucket = unique_bucket("s3c1423-ver")
+    _create_bucket(client, plain_bucket)
+    _create_bucket(client, ver_bucket)
+    try:
+        # 1. Unversioned unordered + duplicate + missing keys
+        for k in ("z-key", "a-key", "m-key", "keep-key"):
+            require_status(client.request("PUT", f"/{plain_bucket}/{k}", body=k.encode("ascii")), 200, f"PUT {k}")
+
+        plain_batch = [
+            ("z-key", None),
+            ("missing-alpha", None),
+            ("a-key", None),
+            ("z-key", None),
+            ("m-key", None),
+            ("a-key", None),
+            ("missing-omega", None),
+        ]
+        plain_xml = _delete_objects_xml(plain_batch)
+        plain_md5 = base64.b64encode(hashlib.md5(plain_xml).digest()).decode("ascii")
+        del_plain = client.request(
+            "POST",
+            f"/{plain_bucket}",
+            query={"delete": ""},
+            headers={"Content-Type": "application/xml", "Content-MD5": plain_md5},
+            body=plain_xml,
+        )
+        require_status(del_plain, 200, "unordered duplicate DeleteObjects (unversioned)")
+        plain_root = del_plain.xml()
+        if xml_find_all(plain_root, "Error"):
+            raise CaseFailed(
+                f"unversioned DeleteObjects returned <Error>: {[xml_find_text(e, 'Code') for e in xml_find_all(plain_root, 'Error')]}"
+            )
+        for gone in ("z-key", "a-key", "m-key"):
+            require_status(client.request("HEAD", f"/{plain_bucket}/{gone}"), 404, f"HEAD deleted {gone}")
+        require_status(client.request("GET", f"/{plain_bucket}/keep-key"), 200, "GET survivor keep-key")
+
+        # 2. Versioned unordered + duplicate (key, vid) + duplicate (key, None) + missing key
+        _enable_versioning(client, ver_bucket)
+        put_v1 = client.request("PUT", f"/{ver_bucket}/v-a", body=b"v1-body")
+        require_status(put_v1, 200, "PUT v-a v1")
+        v1_id = put_v1.header("x-amz-version-id")
+        if not v1_id or v1_id == "null":
+            raise CaseFailed("versioned PUT v-a did not return versionId")
+        put_v2 = client.request("PUT", f"/{ver_bucket}/v-a", body=b"v2-body")
+        require_status(put_v2, 200, "PUT v-a v2")
+        require_status(client.request("PUT", f"/{ver_bucket}/v-b", body=b"vb-body"), 200, "PUT v-b")
+        require_status(client.request("PUT", f"/{ver_bucket}/v-keep", body=b"vkeep-body"), 200, "PUT v-keep")
+
+        ver_batch = [
+            ("v-b", None),
+            ("v-a", v1_id),
+            ("missing-v", None),
+            ("v-a", v1_id),
+            ("v-b", None),
+        ]
+        ver_xml = _delete_objects_xml(ver_batch)
+        ver_md5 = base64.b64encode(hashlib.md5(ver_xml).digest()).decode("ascii")
+        del_ver = client.request(
+            "POST",
+            f"/{ver_bucket}",
+            query={"delete": ""},
+            headers={"Content-Type": "application/xml", "Content-MD5": ver_md5},
+            body=ver_xml,
+        )
+        require_status(del_ver, 200, "unordered duplicate DeleteObjects (versioned)")
+        ver_root = del_ver.xml()
+        if xml_find_all(ver_root, "Error"):
+            raise CaseFailed(
+                f"versioned DeleteObjects returned <Error>: {[xml_find_text(e, 'Code') for e in xml_find_all(ver_root, 'Error')]}"
+            )
+        require_status(client.request("GET", f"/{ver_bucket}/v-a", query={"versionId": v1_id}), 404, "GET deleted v-a v1")
+        get_v2 = client.request("GET", f"/{ver_bucket}/v-a")
+        require_status(get_v2, 200, "GET surviving v-a v2")
+        if get_v2.body != b"v2-body":
+            raise CaseFailed("surviving v-a v2 body corrupted")
+        require_status(client.request("GET", f"/{ver_bucket}/v-b"), 404, "GET delete-marked v-b")
+        require_status(client.request("GET", f"/{ver_bucket}/v-keep"), 200, "GET survivor v-keep")
+
+        list_ver = client.request("GET", f"/{ver_bucket}", query={"list-type": "2"})
+        require_status(list_ver, 200, "ListObjectsV2 after versioned batch delete")
+        live_keys = [xml_find_text(c, "Key") for c in xml_find_all(list_ver.xml(), "Contents")]
+        if sorted(k for k in live_keys if k) != ["v-a", "v-keep"]:
+            raise CaseFailed(f"unexpected live keys after versioned batch delete: {live_keys}")
+
+        return {"plain_bucket": plain_bucket, "ver_bucket": ver_bucket, "live_keys": live_keys}
+    finally:
+        _cleanup_bucket(client, plain_bucket)
+        _cleanup_bucket(client, ver_bucket)
+
+
+def case_s3c_1424(ctx: S3CompatContext) -> dict[str, Any]:
+    """ListObjectsV2 with Delimiter='/' + StartAfter obeys AWS S3 folded CommonPrefixes ordering."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1424")
+    _create_bucket(client, bucket)
+    try:
+        for k in ("dir/a/b/c/deep", "dir/a/b/c/deep2", "dir/a/d/leaf", "dir/a/z.txt"):
+            require_status(client.request("PUT", f"/{bucket}/{k}", body=k.encode("ascii")), 200, f"PUT {k}")
+
+        checks = [
+            ("dir/a/b/c/deep", ["dir/a/d/"], ["dir/a/z.txt"]),
+            ("dir/a/b/", ["dir/a/d/"], ["dir/a/z.txt"]),
+            ("dir/a/a", ["dir/a/b/", "dir/a/d/"], ["dir/a/z.txt"]),
+        ]
+        observed = {}
+        for start_after, expected_prefixes, expected_keys in checks:
+            resp = client.request(
+                "GET",
+                f"/{bucket}",
+                query={
+                    "list-type": "2",
+                    "prefix": "dir/a/",
+                    "delimiter": "/",
+                    "start-after": start_after,
+                },
+            )
+            require_status(resp, 200, f"ListObjectsV2 start-after={start_after!r}")
+            root = resp.xml()
+            got_prefixes = [
+                xml_find_text(cp, "Prefix")
+                for cp in xml_find_all(root, "CommonPrefixes")
+                if xml_find_text(cp, "Prefix") is not None
+            ]
+            got_keys = [
+                xml_find_text(c, "Key")
+                for c in xml_find_all(root, "Contents")
+                if xml_find_text(c, "Key") is not None
+            ]
+            if got_prefixes != expected_prefixes or got_keys != expected_keys:
+                raise CaseFailed(
+                    f"ListObjectsV2 start-after={start_after!r}: got CommonPrefixes={got_prefixes} Contents={got_keys}, "
+                    f"expected CommonPrefixes={expected_prefixes} Contents={expected_keys}"
+                )
+            observed[start_after] = {"common_prefixes": got_prefixes, "contents": got_keys}
+        return {"bucket": bucket, "observed": observed}
+    finally:
+        _cleanup_bucket(client, bucket)
+
+
 CASES = {
     "S3C-1408": ("ConditionalIfMatchOnDeleteMarker", case_s3c_1408),
     "S3C-1409": ("PresignedPutHoistedMetaQuery", case_s3c_1409),
@@ -905,6 +1220,10 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
+    "S3C-1421": ("ZeroByteSuffixRange416", case_s3c_1421),
+    "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
+    "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),
+    "S3C-1424": ("ListObjectsV2FoldedPrefixStartAfter", case_s3c_1424),
 }
 
 
@@ -913,6 +1232,7 @@ def _extra_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--restricted-secret-key", default=os.environ.get("RUSTFS_RESTRICTED_SECRET_KEY"))
     parser.add_argument("--xl-meta-versions", type=int, default=int(os.environ.get("S3C_XL_META_VERSIONS", "32")))
     parser.add_argument("--xl-meta-header-bytes", type=int, default=int(os.environ.get("S3C_XL_META_HEADER_BYTES", "1600")))
+    parser.add_argument("--mpu-part1-bytes", type=int, default=int(os.environ.get("S3C_MPU_PART1_BYTES", str(5 * 1024 * 1024 + 137))))
 
 
 def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> S3CompatContext:
@@ -922,6 +1242,7 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> S3CompatContext
         restricted_secret_key=args.restricted_secret_key,
         xl_meta_versions=args.xl_meta_versions,
         xl_meta_header_bytes=args.xl_meta_header_bytes,
+        mpu_part1_bytes=args.mpu_part1_bytes,
     )
 
 

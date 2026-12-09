@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & mutation tests for scripts/metrics_contract_probe.py (MET-101..MET-102)."""
+"""Unit & mutation tests for scripts/metrics_contract_probe.py (MET-101..MET-103)."""
 
 from __future__ import annotations
 
@@ -35,6 +35,14 @@ class _MockMetricsState:
             f'rustfs_http_server_request_duration_seconds_bucket{{method="GET",le="{le}"}} {cnt}'
             for le, cnt in buckets
         ]
+        if self.defect == "missing_subsecond_other_seconds":
+            other_buckets = [("0", 0), ("5", 15410), ("10", 15410), ("+Inf", 15410)]
+        elif self.defect == "non_monotonic_other_seconds":
+            other_buckets = [("0.0001", 10), ("0.005", 5), ("+Inf", 10)]
+        else:
+            other_buckets = [("0.0001", 12), ("0.001", 15), ("0.005", 15), ("5", 15), ("+Inf", 15)]
+        for le, cnt in other_buckets:
+            lines.append(f'rustfs_io_disk_permit_wait_duration_seconds_bucket{{op="put",le="{le}"}} {cnt}')
         lines.append(f"cluster_servers_offline_total {self.offline_peers}")
         return "\n".join(lines) + "\n"
 
@@ -94,6 +102,9 @@ class MetricsContractProbeTests(unittest.TestCase):
         r2 = self._run_case("MET-102")
         self.assertEqual(r2["during_outage"], 1.0)
         self.assertEqual(r2["after_recovery"], 0.0)
+        r3 = self._run_case("MET-103")
+        self.assertEqual(r3["metrics_count"], 2)
+        self.assertEqual(r3["series_verified"], 2)
 
     def test_mutations_fail_metrics_oracles(self):
         for cid, defect in (
@@ -102,6 +113,10 @@ class MetricsContractProbeTests(unittest.TestCase):
             ("MET-101", "non_monotonic"),
             ("MET-102", "never_rises_offline"),
             ("MET-102", "stuck_offline_after_recovery"),
+            ("MET-103", "missing_histogram"),
+            ("MET-103", "coarse_buckets_only"),
+            ("MET-103", "missing_subsecond_other_seconds"),
+            ("MET-103", "non_monotonic_other_seconds"),
         ):
             with self.subTest(case=cid, defect=defect):
                 with self.assertRaises(CaseFailed):

@@ -1074,7 +1074,7 @@ test_s3c1309() { bulk_delete_regression S3C-1309; }
 test_s3c1310() { bulk_delete_regression S3C-1310; }
 test_s3c1311() { bulk_delete_regression S3C-1311; }
 
-# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1419).
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1419, S3C-1421..S3C-1424).
 # Invoked via --suite regressions or --cases S3C-1408,... without altering the
 # default catalogued case list checked by test_validation_s3_compatibility.py.
 S3_COMPAT_REGRESSION_ENTRIES=(
@@ -1090,6 +1090,10 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1417:ConditionalMpuCopyAndHeaders:test_s3c1417"
   "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
   "S3C-1419:KilledMultipartAbortable:test_s3c1419"
+  "S3C-1421:ZeroByteSuffixRange416:test_s3c1421"
+  "S3C-1422:SseCChecksumMpuAndCrossPartRange:test_s3c1422"
+  "S3C-1423:BatchDeleteUnorderedDuplicateIdempotent:test_s3c1423"
+  "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
 )
 
 s3_compat_regression_case() {
@@ -1109,6 +1113,10 @@ test_s3c1416() { s3_compat_regression_case S3C-1416; }
 test_s3c1417() { s3_compat_regression_case S3C-1417; }
 test_s3c1418() { s3_compat_regression_case S3C-1418; }
 test_s3c1419() { s3_compat_regression_case S3C-1419; }
+test_s3c1421() { s3_compat_regression_case S3C-1421; }
+test_s3c1422() { s3_compat_regression_case S3C-1422; }
+test_s3c1423() { s3_compat_regression_case S3C-1423; }
+test_s3c1424() { s3_compat_regression_case S3C-1424; }
 
 run_s3_regression_cases() {
   local entry cid cname fn
@@ -4082,7 +4090,7 @@ Usage: rustfs-s3-compat-test.sh [options]
 Options:
   --all-topologies           Run all three topologies in order
   --topology NAME            single-single | single-multi | multi-multi (repeatable)
-  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419)
+  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419,1421..1424)
   --cases ID[,ID...]         Run only these case ids (repeatable flag; commas or repeats)
   --version VER              RustFS release tag to test (default 1.0.0-rc.4-preview.1)
   --package-url URL          Direct .deb URL (overrides --version)
@@ -4132,7 +4140,7 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424" ;;
           *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift

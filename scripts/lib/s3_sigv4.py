@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass, field
 import datetime
 import hashlib
@@ -12,13 +13,16 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
+import struct
 import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 
 
 REGION_DEFAULT = "us-east-1"
@@ -71,6 +75,81 @@ def deterministic_bytes(seed: str, size: int) -> bytes:
         out.extend(hashlib.sha256(f"{seed}:{counter}".encode("utf-8")).digest())
         counter += 1
     return bytes(out[:size])
+
+
+def sha256_b64(data: bytes) -> str:
+    return base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+
+
+def crc32_ieee_b64(data: bytes) -> str:
+    val = zlib.crc32(data) & 0xFFFFFFFF
+    return base64.b64encode(struct.pack("!I", val)).decode("ascii")
+
+
+def ssec_headers_for_key(key_bytes: bytes) -> dict[str, str]:
+    if len(key_bytes) != 32:
+        raise ValueError(f"SSE-C key must be 32 bytes, got {len(key_bytes)}")
+    return {
+        "x-amz-server-side-encryption-customer-algorithm": "AES256",
+        "x-amz-server-side-encryption-customer-key": base64.b64encode(key_bytes).decode("ascii"),
+        "x-amz-server-side-encryption-customer-key-md5": base64.b64encode(hashlib.md5(key_bytes).digest()).decode("ascii"),
+    }
+
+
+_BRACE_RANGE_RE = re.compile(r"\{(\d+)\.\.\.?(\d+)\}")
+
+
+def expand_host_pattern(pattern: str) -> list[str]:
+    """Expand bash-style numeric brace ranges such as `http://b601-n{001...128}:9000`."""
+    match = _BRACE_RANGE_RE.search(pattern)
+    if not match:
+        return [pattern]
+    start_raw, end_raw = match.group(1), match.group(2)
+    start_val, end_val = int(start_raw), int(end_raw)
+    if start_val > end_val:
+        raise ValueError(f"invalid host brace range {match.group(0)!r}: start > end")
+    width = max(len(start_raw), len(end_raw)) if (
+        (len(start_raw) > 1 and start_raw.startswith("0"))
+        or (len(end_raw) > 1 and end_raw.startswith("0"))
+    ) else 0
+    prefix = pattern[: match.start()]
+    suffix = pattern[match.end() :]
+    expanded: list[str] = []
+    for num in range(start_val, end_val + 1):
+        token = f"{num:0{width}d}" if width else str(num)
+        for tail in expand_host_pattern(suffix):
+            expanded.append(f"{prefix}{token}{tail}")
+    return expanded
+
+
+def resolve_endpoints(
+    endpoints: Sequence[str] | str | None = None,
+    host_patterns: Sequence[str] | str | None = None,
+    *,
+    default: str | None = "http://127.0.0.1:9000",
+) -> list[str]:
+    """Resolve and deduplicate endpoint URLs or host names from comma lists and brace patterns."""
+    raw_items: list[str] = []
+    for source in (endpoints, host_patterns):
+        if not source:
+            continue
+        entries = [source] if isinstance(source, str) else list(source)
+        for entry in entries:
+            for part in str(entry).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    raw_items.append(cleaned)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for exp in expand_host_pattern(item):
+            norm = exp.rstrip("/") if "://" in exp else exp
+            if norm and norm not in seen:
+                seen.add(norm)
+                resolved.append(norm)
+    if not resolved and default:
+        resolved.append(default.rstrip("/"))
+    return resolved
 
 
 @dataclass
