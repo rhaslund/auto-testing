@@ -127,6 +127,12 @@ For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustf
 
 Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
 
+## Delete-log restart durability
+
+Run `scripts/s3_delete_log_restart.sh <local-linux-rustfs-candidate-image>` with Docker, curl with SigV4 support, OpenSSL, and `xmllint`. The `delete-log-restart` case pins the image ID, creates a disposable single-drive volume, and uses `strict` durability with the delete log enabled. It checks acknowledgements for `DeleteObject` and individual `DeleteObjects` results, replaces one deleted key, and sends SIGKILL. The same candidate then starts twice with the log disabled on the same volume. On each startup, HEAD and LIST must agree on absence of the deleted keys, and GET must return the exact bytes of both the replacement and an untouched control. See [rustfs/rustfs#10197](https://github.com/rustfs/rustfs/issues/10197).
+
+A pass requires a pre-restart snapshot containing delete-log segments and the fixture keys. The runner reports `INCONCLUSIVE` (exit 3) if the S3 assertions pass and the snapshot lacks proof of log use. Checkpointing may already have retired those records. An older image without delete logging also exits 3 after passing the S3 assertions, which provides a negative control for the activation check. An S3 assertion failure exits 1. This case exercises process loss, and filesystem power-loss testing requires a separate fault device or VM.
+
 ## Veeam SOSAPI capacity
 
 Run `python3 scripts/s3_veeam_sosapi_capacity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and `boto3>=1.36,<2`. The `s3.veeam-sosapi-capacity` case starts the supplied binary on loopback with the scanner disabled, writes a known payload, and requires the first signed `capacity.xml` GET to return 200 with numeric cluster capacity and free space and `Used=-1`. It then restarts the same disposable volume with scanning enabled and waits for the exact payload size and a new ETag. Both representations must have a body-derived ETag and Last-Modified. The runner emits one JSON result and cleans up both processes and their volume.
