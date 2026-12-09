@@ -5,7 +5,7 @@ package_hash=$1
 candidate_hash=$2
 disk_bytes=$3
 shift 3
-[[ $# == 4 ]]
+[[ $# -ge 1 && $# -le 16 ]]
 umask 077
 install -d -m 700 /var/lib/rustfs-spot
 install -d -m 755 /opt/rustfs-spot

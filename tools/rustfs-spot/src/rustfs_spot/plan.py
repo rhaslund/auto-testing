@@ -1,5 +1,7 @@
 """Discover categorical Spot availability and quote same-zone cluster layouts."""
 
+from __future__ import annotations
+
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone

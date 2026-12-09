@@ -1,5 +1,7 @@
 """Use an existing Alibaba Cloud CLI profile for ECS and VPC requests."""
 
+from __future__ import annotations
+
 from decimal import Decimal
 import json
 import subprocess
@@ -88,7 +90,7 @@ class LifecycleAPI(Aliyun):
     operations = OPERATIONS | {
         ("ecs", action) for action in (
             "RunInstances", "DescribeInstances", "DeleteInstances", "DescribeDisks", "DeleteDisk",
-            "CreateSecurityGroup", "DescribeSecurityGroups", "DescribeSecurityGroupAttribute",
+            "CreateSecurityGroup", "AuthorizeSecurityGroup", "DescribeSecurityGroups", "DescribeSecurityGroupAttribute",
             "DeleteSecurityGroup", "DescribeCloudAssistantStatus", "DescribeCloudAssistantSettings",
             "modify-cloud-assistant-settings", "ModifyInstanceNetworkSpec",
         )

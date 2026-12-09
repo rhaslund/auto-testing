@@ -1,5 +1,7 @@
 """Parse the topology without consulting the cloud account."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import re
 

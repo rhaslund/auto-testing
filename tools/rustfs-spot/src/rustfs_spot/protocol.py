@@ -1,5 +1,7 @@
 """Run a small s3chaos suite against a dedicated loopback endpoint."""
 
+from __future__ import annotations
+
 from importlib.resources import as_file, files
 import json
 import os

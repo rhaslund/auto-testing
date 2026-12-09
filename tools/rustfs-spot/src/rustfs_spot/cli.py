@@ -1,4 +1,6 @@
-"""Command line entry points for Spot planning and validation runs."""
+"""Command line entry points for Spot planning, ephemeral cluster runs, and orphan sweeping."""
+
+from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
@@ -6,19 +8,22 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
-import sys
 import subprocess
+import sys
 
 from .aliyun import Aliyun, CloudError
 from .config import Budget, ECS_MAX_DATA_DISKS, Limits, Search, load_config, positive_integer, section
 from .plan import Deployment, inventory, now, verify_identity, zone_plans
+from .run_config import SUPPORTED_SUITES
 from .topology import Topology, parse_topology
 
 
 def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(prog="rustfs-spot", description=__doc__)
     command.add_argument(
-        "--config", type=Path, help="YAML settings (defaults to ~/.config/rustfs-spot/config.yaml if present)",
+        "--config",
+        type=Path,
+        help="YAML settings (defaults to ~/.config/rustfs-spot/config.yaml if present)",
     )
     subcommands = command.add_subparsers(dest="command", required=True)
     for name, description in (
@@ -30,16 +35,22 @@ def parser() -> argparse.ArgumentParser:
         sub = subcommands.add_parser(name, aliases=aliases, help=description, description=description)
         sub.set_defaults(operation=name)
         sub.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
-        sub.add_argument("-t", "--topology", required=True, help="e.g. 1x4, 16x24+8x4 or 4*100n")
+        sub.add_argument("-t", "--topology", required=True, help="e.g. 1x4, 3x2, 4x4, 16x24+8x4 or 4*100n")
         if name != "parse":
             sub.add_argument("--profile", help="Override the configured Alibaba Cloud CLI profile")
             sub.add_argument("--region", action="append", help="Limit queries to a configured region (repeatable)")
         if name == "plan":
             sub.add_argument("--offline", action="store_true", help="Check topology and local limits without live queries")
             sub.add_argument(
-                "--artifact", type=Path, help="Check that a 64-bit ELF artifact matches the configured CPU architecture",
+                "--artifact",
+                type=Path,
+                help="Check that a 64-bit ELF artifact matches the configured CPU architecture",
             )
-    run = subcommands.add_parser("run", help="Dry run, deploy, test and release a 1x4 cluster")
+
+    run = subcommands.add_parser(
+        "run",
+        help="Dry run, deploy, test and release an ephemeral single-pool Spot cluster (e.g. 1x4, 3x2, 4x4)",
+    )
     run.set_defaults(operation="run")
     run.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
     run.add_argument("-t", "--topology", required=True)
@@ -48,15 +59,49 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--zone", help="Select an availability zone")
     run.add_argument("--artifact", type=Path, help="Local immutable RustFS Debian package")
     run.add_argument("--candidate-manifest", type=Path, help="Candidate provenance JSON")
-    run.add_argument("--testing-repo", type=Path, help="Checkout containing the scanner runner")
-    run.add_argument("--suite", choices=("scanner", "s3chaos-protocol"), default="scanner")
+    run.add_argument("--testing-repo", type=Path, help="Checkout containing auto-testing runners")
+    run.add_argument("--jepsen-repo", type=Path, help="Checkout containing rustfs/Jepsen Spot runner")
+    run.add_argument("--suite", choices=SUPPORTED_SUITES, default="scanner")
     run.add_argument("--results-dir", type=Path, help="Parent directory for per-run journals and evidence")
-    run.add_argument("--dry-run", action="store_true", help="Verify ECS parameters without creating an instance")
+    run.add_argument("--dry-run", action="store_true", help="Verify ECS parameters without creating instances")
     run.add_argument("--yes", action="store_true", help="Acknowledge the configured node confirmation threshold")
+
     recover = subcommands.add_parser("destroy", help="Recover and verify cleanup using a saved run journal")
     recover.set_defaults(operation="destroy")
     recover.add_argument("--run-dir", type=Path, required=True, help="Directory containing run-state.json")
     recover.add_argument("--profile", help="Override the profile with the same recorded RAM identity")
+
+    sweep_cmd = subcommands.add_parser(
+        "sweep",
+        help="Scan and terminate leaked Aliyun ECS/VPC resources tagged managed_by=rustfs-spot",
+        description=(
+            "Scan and terminate leaked Aliyun ECS/VPC resources tagged managed_by=rustfs-spot. "
+            "Note: local flock locks only protect runs on this controller host; remote-controller "
+            "runs are protected by --max-age-minutes (default 120, safety floor 15 unless --include-young)."
+        ),
+    )
+    sweep_cmd.set_defaults(operation="sweep")
+    sweep_cmd.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
+    sweep_cmd.add_argument("--profile", help="Override the configured Alibaba Cloud CLI profile")
+    sweep_cmd.add_argument("--region", action="append", help="Target region(s) to sweep (repeatable)")
+    sweep_cmd.add_argument(
+        "--max-age-minutes",
+        type=int,
+        default=120,
+        help="Maximum allowed age in minutes for unlocked tagged resources (default: 120; floor: 15 unless --include-young)",
+    )
+    sweep_cmd.add_argument(
+        "--include-young",
+        action="store_true",
+        help="Allow sweeping resources younger than 15 minutes (use only when no remote controllers are active)",
+    )
+    sweep_cmd.add_argument("--dry-run", action="store_true", help="Report leaked resources without terminating them")
+    sweep_cmd.add_argument(
+        "--proof-out",
+        type=Path,
+        help="Write machine-readable zero-residual teardown proof JSON to this path",
+    )
+
     protocol = subcommands.add_parser("protocol-local", help="Test an existing dedicated loopback RustFS endpoint")
     protocol.set_defaults(operation="protocol-local")
     protocol.add_argument("--endpoint", required=True)
@@ -114,8 +159,16 @@ def execute(args: argparse.Namespace) -> int:
         from .protocol import check_protocol, run_protocol
 
         programs = check_protocol(args.s3chaos_bin)
-        emit(run_protocol(programs["s3chaos"], args.endpoint, os.getenv("RUSTFS_ACCESS_KEY"),
-                          os.getenv("RUSTFS_SECRET_KEY"), args.results_dir.resolve(), lambda seconds: seconds))
+        emit(
+            run_protocol(
+                programs["s3chaos"],
+                args.endpoint,
+                os.getenv("RUSTFS_ACCESS_KEY"),
+                os.getenv("RUSTFS_SECRET_KEY"),
+                args.results_dir.resolve(),
+                lambda seconds: seconds,
+            )
+        )
         return 0
     if args.operation == "destroy":
         from .run import destroy
@@ -123,6 +176,22 @@ def execute(args: argparse.Namespace) -> int:
         code, output = destroy(args.run_dir, args.profile)
         emit(output)
         return code
+    if args.operation == "sweep":
+        from .sweep import execute_sweep
+
+        config = load_config(args.config)
+        code, output = execute_sweep(
+            config,
+            profile=args.profile,
+            regions=args.region,
+            max_age_minutes=args.max_age_minutes,
+            include_young=args.include_young,
+            dry_run=args.dry_run,
+            proof_out=args.proof_out,
+        )
+        emit(output)
+        return code
+
     config = load_config(args.config)
     topology = resolve_topology(config, args.topology)
     result = {"topology": topology.as_dict()}
@@ -163,11 +232,20 @@ def execute(args: argparse.Namespace) -> int:
     api = Aliyun(search.profile)
     identity = verify_identity(api, section(config, "cloud").get("expected_account_id"))
     offers, problems = inventory(api, search, topology)
-    result.update(query_started_as=identity, profile=search.profile, architecture=search.architecture,
-                  candidate_regions=search.regions, spot_strategy=search.strategy,
-                  inventory_observed_at=now(), inventory=[offer.as_dict() for offer in offers], issues=problems,
-                  availability_semantics=("ECS reports sale status per zone and instance type. "
-                                          "Capacity and account quotas are unverified."))
+    result.update(
+        query_started_as=identity,
+        profile=search.profile,
+        architecture=search.architecture,
+        candidate_regions=search.regions,
+        spot_strategy=search.strategy,
+        inventory_observed_at=now(),
+        inventory=[offer.as_dict() for offer in offers],
+        issues=problems,
+        availability_semantics=(
+            "ECS reports sale status per zone and instance type. "
+            "Capacity and account quotas are unverified."
+        ),
+    )
     if deployment is None:
         required_disks = max(pool.disks_per_node for pool in topology.pools)
         available = any(offer.available and offer.max_data_disks >= required_disks for offer in offers)
@@ -182,11 +260,19 @@ def execute(args: argparse.Namespace) -> int:
         status = "outside_budget"
     else:
         status = "quoted"
-    result.update(status=status, options=options, budget=asdict(budget),
-                  system_disk=asdict(deployment.system_disk), data_disk=asdict(deployment.data_disk),
-                  spot_protection_hours=search.protection_hours, public_bandwidth_mbps=0,
-                  cost_scope=("ECS instance, image, system disk and data disks. "
-                              "External network and services are outside the quote."))
+    result.update(
+        status=status,
+        options=options,
+        budget=asdict(budget),
+        system_disk=asdict(deployment.system_disk),
+        data_disk=asdict(deployment.data_disk),
+        spot_protection_hours=search.protection_hours,
+        public_bandwidth_mbps=0,
+        cost_scope=(
+            "ECS instance, image, system disk and data disks. "
+            "External network and services are outside the quote."
+        ),
+    )
     emit(result)
     return 0 if status == "quoted" else 3
 

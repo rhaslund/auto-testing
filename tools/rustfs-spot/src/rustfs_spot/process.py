@@ -1,5 +1,7 @@
 """Run subprocesses with a deadline and collect their logs."""
 
+from __future__ import annotations
+
 import os
 import signal
 import subprocess

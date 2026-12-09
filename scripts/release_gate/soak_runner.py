@@ -1366,6 +1366,32 @@ class TelemetryCollector:
         return sum(int(s.get("disk_used_bytes", 0)) for s in samples)
 
 
+def _parse_ssh_node(node: str, default_port: int, default_user: Optional[str]) -> Tuple[bool, str, int]:
+    """Parse a node specification into (is_local, ssh_target, ssh_port).
+
+    Explicit loopback port forwards such as ``127.0.0.1:22001`` or
+    ``spotrun@127.0.0.1:22001`` are treated as remote SSH targets so Session
+    Manager port-forwarded Spot nodes are probed over SSH instead of locally.
+    """
+    raw = node.strip()
+    if raw in ("local", "localhost", "127.0.0.1"):
+        return True, raw, default_port
+    user_prefix = ""
+    host_part = raw
+    if "@" in raw:
+        user_prefix, host_part = raw.split("@", 1)
+    port = default_port
+    host = host_part
+    if ":" in host_part and not host_part.startswith("["):
+        maybe_host, maybe_port = host_part.rsplit(":", 1)
+        if maybe_port.isdigit():
+            host = maybe_host
+            port = int(maybe_port)
+    effective_user = user_prefix or default_user or ""
+    target = f"{effective_user}@{host}" if effective_user else host
+    return False, target, port
+
+
 class SshLinuxTelemetryCollector(TelemetryCollector):
     """Collects `/proc`, `.rustfs.sys/tmp` orphans, disk usage, and Prometheus metrics per node."""
 
@@ -1394,10 +1420,10 @@ class SshLinuxTelemetryCollector(TelemetryCollector):
         self.insecure_tls = insecure_tls
 
     def _run_node_probe(self, node: str) -> Dict[str, str]:
-        if node in ("local", "localhost", "127.0.0.1"):
+        is_local, target, port = _parse_ssh_node(node, self.ssh_port, self.ssh_user)
+        if is_local:
             cmd = ["bash", "-c", REMOTE_LINUX_TELEMETRY_SNIPPET, "probe", self.data_glob, str(self.stale_tmp_age_secs)]
         else:
-            target = f"{self.ssh_user}@{node}" if self.ssh_user and "@" not in node else node
             ssh_cmd = [
                 "ssh",
                 "-o",
@@ -1407,7 +1433,7 @@ class SshLinuxTelemetryCollector(TelemetryCollector):
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-p",
-                str(self.ssh_port),
+                str(port),
             ]
             if self.ssh_key:
                 ssh_cmd.extend(["-i", self.ssh_key])
@@ -1565,11 +1591,11 @@ class SshChaosInjector(ChaosInjector):
         self.heal_cmd = heal_cmd
 
     def _ssh(self, node: str, remote_cmd: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-        if node in ("local", "localhost", "127.0.0.1"):
+        is_local, target, port = _parse_ssh_node(node, self.ssh_port, self.ssh_user)
+        if is_local:
             return subprocess.run(
                 ["bash", "-c", remote_cmd], capture_output=True, text=True, timeout=timeout, check=False
             )
-        target = f"{self.ssh_user}@{node}" if self.ssh_user and "@" not in node else node
         cmd = [
             "ssh",
             "-o",
@@ -1577,7 +1603,7 @@ class SshChaosInjector(ChaosInjector):
             "-o",
             "ConnectTimeout=15",
             "-p",
-            str(self.ssh_port),
+            str(port),
         ]
         if self.ssh_key:
             cmd.extend(["-i", self.ssh_key])

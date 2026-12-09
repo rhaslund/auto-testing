@@ -1,5 +1,7 @@
 """Durable state for a run and its account-wide changes."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from decimal import Decimal
 import fcntl
@@ -71,3 +73,49 @@ def account_lock(account: str, directory: Path, *, lock_root: Path | None = None
                 raise ValueError(f"Recover the previous run with rustfs-spot destroy --run-dir {owner}")
         write_json(pending, {"run_directory": str(directory.resolve())})
         yield pending
+
+
+def active_locked_run_ids(account: str, *, lock_root: Path | None = None) -> set[str]:
+    """Return run_id(s) currently protected by an active local account lock."""
+    if not re.fullmatch(r"[0-9]+", account):
+        return set()
+    root = lock_root or Path.home() / ".cache/rustfs-spot"
+    lock_file = root / f"{account}.lock"
+    pending_file = root / f"{account}.json"
+    if not lock_file.exists() or not pending_file.exists():
+        return set()
+    # Probe whether another live process currently holds the exclusive flock.
+    # Handle concurrent unlink (FileNotFoundError / OSError) cleanly.
+    locked_by_live_process = False
+    try:
+        fd = os.open(lock_file, os.O_RDONLY)
+    except (FileNotFoundError, OSError):
+        return set()
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            locked_by_live_process = True
+        except OSError:
+            return set()
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if not locked_by_live_process:
+        return set()
+    try:
+        owner = Path(json.loads(pending_file.read_text(encoding="utf-8"))["run_directory"])
+        state = json.loads((owner / "run-state.json").read_text(encoding="utf-8"))
+        run_id = state.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            return {run_id}
+    except (OSError, KeyError, json.JSONDecodeError, TypeError):
+        return set()
+    return set()

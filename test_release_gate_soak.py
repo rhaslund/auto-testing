@@ -1097,6 +1097,22 @@ class ReleaseGateSoakTests(unittest.TestCase):
         self.assertEqual(nohup_summary["perf_gate_verdict"], "PASS")
         self.assertEqual(nohup_summary["soak_verdict"], "PASS")
 
+    def test_10_parse_ssh_node_distinguishes_loopback_port_forwards(self) -> None:
+        self.assertEqual(sr._parse_ssh_node("local", 22, "spotrun"), (True, "local", 22))
+        self.assertEqual(sr._parse_ssh_node("127.0.0.1", 22, "spotrun"), (True, "127.0.0.1", 22))
+        self.assertEqual(
+            sr._parse_ssh_node("127.0.0.1:22001", 22, "spotrun"),
+            (False, "spotrun@127.0.0.1", 22001),
+        )
+        self.assertEqual(
+            sr._parse_ssh_node("admin@127.0.0.1:22002", 22, "spotrun"),
+            (False, "admin@127.0.0.1", 22002),
+        )
+        self.assertEqual(
+            sr._parse_ssh_node("10.0.0.5", 2222, "spotrun"),
+            (False, "spotrun@10.0.0.5", 2222),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

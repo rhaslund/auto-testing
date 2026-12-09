@@ -2,8 +2,11 @@
 
 This tool parses RustFS cluster layouts and queries Alibaba Cloud Spot inventory
 and hourly prices using an existing local `aliyun` CLI profile. The `run`
-command also deploys an isolated 1x4 cluster, runs scanner blackbox or native
-s3chaos Protocol smoke, and verifies resource release. The planning commands
+command deploys an isolated ephemeral single-pool Spot cluster (`1x4`, `3x2`,
+`4x2`, `3x4`, `4x4`, up to `limits.max_nodes`), runs validation or release
+certification suites, and verifies zero-residual resource release. The `sweep`
+command audits and cleans up leaked `managed_by=rustfs-spot` cloud resources
+and emits a machine-readable zero-residual proof JSON. The planning commands
 use read-only cloud operations.
 
 ## Install and run
@@ -58,9 +61,18 @@ inventory or pricing, or a quote exceeding the configured budget limits. The
 JSON `issues` array records unavailable or failed candidates so a partial
 result can be reviewed.
 
-## Run a 1x4 scanner validation
+## Run ephemeral Spot validation and certification suites
 
-Install AWS CLI **v2**, the RustFS `rc` CLI, Alibaba Cloud CLI, and the official
+`run` supports single-pool cluster topologies (`1x4`, `3x2`, `4x2`, `3x4`,
+`4x4`, up to `limits.max_nodes` and 16 data disks per node) in one availability
+zone with mandatory Aliyun `AutoReleaseTime`, mandatory `managed_by=rustfs-spot`
+and `run_id` tags, per-node disk naming, and `cluster-inventory.json` output
+consumable by `rustfs/Jepsen` (`scripts/run-spot-jepsen.sh`) and `soak_runner.py`.
+
+Supported `--suite` choices: `scanner`, `s3chaos-protocol`, `jepsen`, `soak`,
+`crash-consistency`, `ecosystem`, and `release-cert`.
+
+Install AWS CLI **v2** (for `scanner`), the RustFS `rc` CLI, Alibaba Cloud CLI, and the official
 `ali-instance-cli` Session Manager client on the control machine. Supply an
 immutable x86_64 RustFS `.deb` and its candidate JSON containing `source_sha`,
 `package_url`, and `package_sha256`. The controller verifies the package and
@@ -124,6 +136,31 @@ The recovery command reconciles outstanding creation intents, checks the
 recorded instance and disk IDs, releases owned network resources, and restores
 Cloud Assistant. Review `cleanup` and `cleanup_verified` in the journal before
 starting another run.
+
+## Global orphan sweeper (`sweep`)
+
+Audit or terminate leaked Alibaba Cloud ECS/VPC resources (instances, detached
+disks, security groups, vSwitches, and VPCs) tagged `managed_by=rustfs-spot`
+exceeding their age or `AutoReleaseTime` window (while protecting actively
+locked local runs):
+
+```bash
+rustfs-spot sweep --config /path/to/run.yaml --max-age-minutes 120 --dry-run
+rustfs-spot sweep --config /path/to/run.yaml --max-age-minutes 120 \
+  --proof-out /path/to/zero-residual-proof.json
+```
+
+> **Multi-controller lock scope**: Local `flock` account locks (`lock_scope:
+> "local_controller_only"`) only protect runs executing on the same controller
+> host. Active runs on remote controllers are protected by `--max-age-minutes`
+> (default `120`; sweeping resources younger than `15` minutes requires an
+> explicit `--include-young` opt-in) and by each instance's `AutoReleaseTime`.
+
+The sweeper paginates all tagged resources, waits for `Detaching` disks to reach
+`Available` before deleting, cleans up instances, disks, security groups,
+vSwitches, and VPCs in dependency order, re-queries Alibaba Cloud, and exits `0`
+only when all residual counts are `0` and `zero_residual_verified` is `true`
+(exiting `4` if any residual resource remains).
 
 ## Run the native s3chaos Protocol smoke
 

@@ -1,5 +1,7 @@
 """Read non-sensitive settings for inventory and price queries."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
