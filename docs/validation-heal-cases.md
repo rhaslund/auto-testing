@@ -7,6 +7,10 @@ Use [the operations reference](validation-heal-operations.md) before injecting a
 
 Run `scripts/validation_heal/protected_overwrite_backup_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable peers with three drives each and EC:3. It records a durable partial-write responsibility for each degraded unversioned overwrite and seeds previous-generation `xl.meta.bkp` and shard files. For the ordinary successor it stops and restarts one peer. For the protected successor it blocks only that peer's object paths, keeping the peer reachable for the S3 legal hold and its bucket metadata refresh. After restoring the peer or paths, MRF must reclaim the ordinary backups and report legacy ambiguity for the protected successor while retaining every backup byte. Check both successor and child payloads through all three S3 endpoints and confirm the legal hold remains enabled. See rustfs/rustfs#8608.
 
+## HEAL-9669: Finished delete with legacy backup residue
+
+Run `scripts/validation_heal/delete_legacy_ambiguous_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, OpenSSL, and Python 3 (or `scripts/run-heal-legacy-ambiguous-9669.sh <rustfs-checkout>` for native RustFS crate tests, or `RUSTFS_BIN=<path> pytest test_heal_delete_legacy_ambiguous_9669.py` against a local binary). The Docker case uses three disposable peers with three drives each (`EC:3`). It records a durable partial-write MRF responsibility, deletes the object (`0/N` live `xl.meta`, S3 `HEAD` 404), and seeds a separate unjournaled `TxB` `xl.meta.bkp` on one drive. MRF must park the responsibility as `blocked_delete_legacy_ambiguous` with `heldCount >= 1` and stop re-dispatching, reject `acceptUnverifiedRisk` (HTTP 400), preserve `xl.meta.bkp` byte-for-byte, emit keyed `heal_storage_repair_op` (`result="failed"`) and `heal_scheduler_state` (`state="blocked_delete_legacy_ambiguous"`) logs once within the 15-minute suppression window, and converge cleanly after the operator removes `TxB` residue and calls `recheck`. See rustfs/rustfs#9669.
+
 <a id="A01"></a>
 
 ## A01: heal.admin-healthy-noop
