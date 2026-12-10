@@ -1,15 +1,18 @@
 """Tests for the version resolver and the integrity oracle's failure behavior."""
 
 from contextlib import nullcontext
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
+from uuid import UUID
 
 from botocore.awsrequest import AWSRequest
-
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
@@ -18,15 +21,19 @@ from scripts.validation_pool.upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, LEGACY_DECOMMISSION_CASE, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
 )
 from scripts.validation_pool.upgrade_expansion import (
-    CASES, DEFAULT_CASES, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan, attempt_rebalance_delete,
-    exercise_multipart_fence,
-    retry_rebalance_delete, rolling_delete, run_attempt, verify_aborted_upload,
+    CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan,
+    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
+    retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, inject_before_expansion
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
     verify_object, verify_versions, wait_fixture_write_quorum,
+)
+from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
+from scripts.validation_pool.upgrade_tier_transactions import (
+    ALL_NODES, INTENT_SCHEMA, TierCapture, canonical_json, matches_etag, require_interrupted_client,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -273,6 +280,149 @@ class AdminAdmissionTests(unittest.TestCase):
             ):
                 admission.migrate()
         self.assertNotIn(MIGRATED_KEY, ledger.plain[INTEGRITY_BUCKET])
+
+
+class FrozenTierTests(unittest.TestCase):
+    def test_interruption_capture_uses_the_tier_add_put_route(self):
+        cluster = Mock(credentials=Credentials("fixture-access", "fixture-secret"), secret="fixture-secret")
+        connection = Mock()
+
+        issue_tier_add(cluster, connection, "http://127.0.0.1:9000")
+
+        args, kwargs = connection.request.call_args
+        self.assertEqual(args, ("PUT", "/rustfs/admin/v3/tier"))
+        self.assertIn("Authorization", kwargs["headers"])
+
+    def test_frozen_tier_add_exception_requires_exact_artifact_and_peer_failure(self):
+        commit, checksum = FROZEN_TIER_ADD_SOURCE
+        artifact = Artifact("/fixture", checksum, "zip", source_sha=commit)
+        prepare = ("HTTP 500: <Code>TierAddFailed</Code> Remote tier mutation prepare failed: Lock acquisition timeout "
+                   "for resource .rustfs.sys/tier/mutation-intents/records/a/b/fixture.json@latest")
+        commit_replay = ("HTTP 500: <Code>TierAddFailed</Code> Remote tier mutation commit failed: "
+                         "Remote tier mutation committed replay failed: tier mutation peer store error: Precondition failed")
+        self.assertEqual(frozen_tier_add_failure(artifact, prepare), "prepare-lock-timeout")
+        self.assertEqual(frozen_tier_add_failure(artifact, commit_replay), "commit-replay-precondition")
+        self.assertIsNone(frozen_tier_add_failure(artifact, "HTTP 500: <Code>TierAddFailed</Code> Access denied"))
+        self.assertIsNone(frozen_tier_add_failure(Artifact("/fixture", "a" * 64, "zip", source_sha=commit), prepare))
+
+    def test_recovery_of_frozen_tier_add_never_erases_other_original_failures(self):
+        commit, checksum = FROZEN_TIER_ADD_SOURCE
+        name = "tier-hot-no-rebalance"
+        plan = Mock(cases=[name], contexts=["original", "tier-after-upgrade"],
+                    source=Artifact("/fixture", checksum, "zip", source_sha=commit))
+        original = {
+            "pass": False,
+            "phases": {"tier-activation-source": {"pass": False, "error": (
+                "HTTP 500: <Code>TierAddFailed</Code> Remote tier mutation prepare failed: Lock acquisition timeout "
+                "for resource .rustfs.sys/tier/mutation-intents/records/a/b/fixture.json@latest"
+            )}},
+            "continuations": {},
+        }
+        tier = {"candidateCompatibility": {"status": "passed"}}
+        self.assertEqual(candidate_qualification(plan, {name: original}, tier)["status"], "not-verified")
+        original["continuations"]["tier-after-upgrade"] = {"pass": True}
+        self.assertEqual(candidate_qualification(plan, {name: original}, tier)["status"], "passed")
+        self.assertFalse(original["pass"])
+        tier["candidateCompatibility"]["status"] = "not-verified"
+        self.assertEqual(candidate_qualification(plan, {name: original}, tier)["status"], "not-verified")
+        original["phases"]["full-restart"] = {"pass": False, "error": "object digest mismatch"}
+        self.assertEqual(candidate_qualification(plan, {name: original}, tier)["status"], "failed")
+
+    def test_tier_candidate_requires_both_real_transaction_outcomes(self):
+        report = {"historicalTransition": {"status": "passed"}}
+        self.assertEqual(tier_candidate_compatibility(report, history_required=True), {
+            "status": "not-verified",
+            "checks": {"prepared": "not-verified", "committed": "not-verified", "historicalTransition": "passed"},
+        })
+        for committed, result in (("not-verified", "not-verified"), ("failed", "failed"), ("passed", "passed")):
+            with self.subTest(committed=committed):
+                report["transactionRecovery"] = {"prepared": {"status": "passed"}, "committed": {"status": committed}}
+                self.assertEqual(tier_candidate_compatibility(report, history_required=True)["status"], result)
+        del report["historicalTransition"]
+        self.assertEqual(tier_candidate_compatibility(report, history_required=True)["status"], "not-verified")
+
+    def test_live_tier_client_evidence_detects_http_reply_and_rejects_early_disconnect(self):
+        client = Mock()
+        client.sock.recv.side_effect = [BlockingIOError(), b"HTTP/1.1 500 Internal Server Error", ConnectionResetError()]
+        in_flight, acknowledged, closed = [client_state(client) for _ in range(3)]
+        self.assertEqual(in_flight, {"received": False, "connectionOpen": True})
+        self.assertEqual(acknowledged, {"received": True, "connectionOpen": True, "status": 500})
+        self.assertEqual(closed, {"received": False, "connectionOpen": False})
+        mutation = UUID("c65e7a33-eeac-4e33-8f56-88af6d390dc2")
+        receipt = {"state": "committed", "observedOnMedia": {"mutationId": mutation.hex}, "sentAtUnixNs": 1,
+                   "cutAtUnixNs": 2, "clientBeforeStop": in_flight, "clientAfterStop": in_flight, "clientAfterKill": closed}
+        require_interrupted_client(receipt, "committed", mutation, 2)
+        for invalid in (acknowledged, closed):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(AssertionError, "interrupted before acknowledging"):
+                require_interrupted_client(receipt | {"clientAfterStop": invalid}, "committed", mutation, 2)
+
+    def test_warm_mapping_retains_exact_source_and_remote_version_ids(self):
+        history = b"historical-content"
+        current = b"current-content"
+        ledger = Ledger(versions={TIER_BUCKET: [
+            Version("old/transitioned", "source-history", False, Object.from_bytes(history)),
+            Version("old/transitioned", "source-current", True, Object.from_bytes(current)),
+        ]})
+        warm = Mock()
+        warm.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": "remote-2"}]}, {"Contents": [{"Key": "remote-1"}]},
+        ]
+        bodies = {"remote-1": history, "remote-2": current}
+        warm.get_object.side_effect = lambda *, Bucket, Key: {"Body": BytesIO(bodies[Key]), "VersionId": Key + "-version"}
+        features = Features("tier-history", None, 2, {})
+        with TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory))
+            cluster.s3.return_value = nullcontext(warm)
+            mapped = features.historical_tier_mapping(cluster, ledger, "source")
+            self.assertEqual([(row["sourceVersionId"], row["remoteVersionId"]) for row in mapped], [
+                ("source-history", "remote-1-version"), ("source-current", "remote-2-version"),
+            ])
+            bodies["remote-2"] = history
+            with self.assertRaisesRegex(AssertionError, "exactly one matching warm object"):
+                features.historical_tier_mapping(cluster, ledger, "candidate")
+
+    def test_replay_capture_requires_both_original_record_payloads_for_same_mutation(self):
+        now = time.time_ns()
+        observed = "a" * 64
+        intent = {
+            "mutation_id": "c65e7a33-eeac-4e33-8f56-88af6d390dc2", "revision": 1, "kind": "add", "state": "prepared",
+            "old_config_etag": "a" * 32, "candidate_digest": [3] * 32,
+            "affected_targets": [{"tier_name": "WARM", "new_backend_identity": {"endpoint": "http://node5:9000"}}],
+            "expires_at_unix_nanos": now + 900_000_000_000,
+        }
+
+        def envelope(record):
+            return canonical_json({
+                "schema": INTENT_SCHEMA,
+                "content_sha256": hashlib.sha256(canonical_json(record)).hexdigest(),
+                "intent": record,
+            })
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            in_flight = {"received": False, "connectionOpen": True}
+            (root / "capture.json").write_text(json.dumps({
+                "schema": 1, "observedBinaries": dict.fromkeys(map(str, ALL_NODES), observed),
+                "capturedAtUnixNs": now,
+                "controlVersions": ["7db725fe-a11d-4d3f-a6d6-207d04da48de", "b22ac855-0ecf-4738-84b8-d6da4ee9ccae"],
+                "interruption": {"state": "prepared", "observedOnMedia": {"mutationId": intent["mutation_id"].replace("-", "")},
+                                 "sentAtUnixNs": now - 1, "cutAtUnixNs": now, "clientBeforeStop": in_flight,
+                                 "clientAfterStop": in_flight, "clientAfterKill": {"received": False, "connectionOpen": False}},
+            }), encoding="utf-8")
+            (root / "coordinator.json").write_bytes(envelope(intent))
+            peer = root / "peer.json"
+            peer.write_bytes(envelope(intent))
+            prepared = TierCapture.load(root, "prepared", observed)
+            self.assertNotEqual(prepared.peer_etag, prepared.terminal_peer_etag)
+            self.assertFalse(matches_etag(dict.fromkeys(range(8), prepared.peer_etag), prepared.peer_etag))
+            self.assertTrue(matches_etag(dict.fromkeys(range(9), prepared.peer_etag), prepared.peer_etag))
+
+            peer.write_bytes(envelope(intent).replace(b'"prepared"', b'"aborted"'))
+            with self.assertRaisesRegex(AssertionError, "checksummed on-disk object"):
+                TierCapture.load(root, "prepared", observed)
+            peer.write_bytes(envelope({**intent, "candidate_digest": [4] * 32}))
+            with self.assertRaisesRegex(AssertionError, "different mutations"):
+                TierCapture.load(root, "prepared", observed)
 
 
 class IntegrityTests(unittest.TestCase):

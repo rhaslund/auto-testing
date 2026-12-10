@@ -10,8 +10,9 @@ from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
 from .upgrade_integrity import (
-    Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, local_object_reads, overwrite_version,
-    payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions, wait_fixture_write_quorum,
+    Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, list_pages, local_object_reads,
+    overwrite_version, payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions,
+    wait_fixture_write_quorum,
 )
 
 EXPIRY_BUCKET = "upgrade-expiry"
@@ -190,11 +191,11 @@ class Features:
         client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={"Rules": rules})
         ledger.lifecycle[bucket] = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
 
-    def prepare(self, cluster, nodes, ledger, *, marker_only=False):
+    def prepare(self, cluster, nodes, ledger, *, marker_only=False, peer_binary=None):
         source = nodes[0]
         if self.peers:
             cluster.stage(self.peers, "/data/rustfs1")
-            cluster.start_new(self.peers)
+            cluster.start_new(self.peers, binary=peer_binary)
             cluster.wait_ready(self.peers)
             wait_fixture_write_quorum(cluster, self.peers, "feature-peer")
             aliases = [("source", source)]
@@ -335,6 +336,33 @@ class Features:
                 )
 
         pool.wait_for("tiered fixture objects", ready, timeout, poll_interval=2)
+
+    def historical_tier_mapping(self, cluster, ledger, label):
+        versions = ledger.versions[TIER_BUCKET]
+        source_by_body = {(row.data.size, row.data.sha256): row for row in versions}
+        pool.require(len(source_by_body) == len(versions), "Historical tier versions must have distinct payloads")
+        remote_objects = []
+        with cluster.s3(self.tier_peer) as remote:
+            for page in list_pages(remote, "list_objects_v2", REMOTE_TIER, len(versions)):
+                for item in page.get("Contents", []):
+                    key = item["Key"]
+                    reply = remote.get_object(Bucket=REMOTE_TIER, Key=key)
+                    size, digest = stream_digest(reply)
+                    source = source_by_body.get((size, digest))
+                    remote_objects.append({
+                        "remoteKey": key, "remoteVersionId": reply.get("VersionId"), "size": size, "sha256": digest,
+                        "sourceKey": source.key if source else None, "sourceVersionId": source.version_id if source else None,
+                    })
+        mapping = sorted(remote_objects, key=lambda row: row["remoteKey"])
+        pool.write_json(cluster.evidence / f"{label}-tier-mapping.json", mapping)
+        expected = {(row.key, row.version_id) for row in versions}
+        associated = {(row["sourceKey"], row["sourceVersionId"]) for row in mapping}
+        pool.require(
+            associated == expected and len(mapping) == len(versions)
+            and len({row["remoteKey"] for row in mapping}) == len(versions),
+            f"{label}: each historical source version must have exactly one matching warm object",
+        )
+        return mapping
 
     def check_replica(self, cluster, ledger, label, timeout):
         versions = ledger.versions[REPL_BUCKET]
@@ -613,13 +641,18 @@ class Features:
             versions = ledger.versions[TIER_BUCKET]
             self.wait_for_tier(cluster, nodes[0], versions, timeout)
             historical, = [row for row in versions if row.key == "old/transitioned" and not row.latest]
-            restore_args = {"Bucket": TIER_BUCKET, "Key": historical.key, "VersionId": historical.version_id}
-            with cluster.s3(nodes[0]) as s3:
-                s3.restore_object(**restore_args, RestoreRequest={"Days": 1})
+            self.restore_tier_version(cluster, nodes[0], historical, timeout)
 
-            def restored():
-                with cluster.s3(nodes[0]) as s3:
-                    head = s3.head_object(**restore_args)
-                    return 'ongoing-request="false"' in head.get("Restore", "")
+    @staticmethod
+    def restore_tier_version(cluster, node, version, timeout):
+        restore_args = {"Bucket": TIER_BUCKET, "Key": version.key, "VersionId": version.version_id}
+        with cluster.s3(node) as s3:
+            s3.restore_object(**restore_args, RestoreRequest={"Days": 1})
 
-            pool.wait_for("successful restore of a pre-expansion tier object", restored, timeout, poll_interval=2)
+        def restored():
+            with cluster.s3(node) as s3:
+                head = s3.head_object(**restore_args)
+                status = head.get("Restore", "")
+                return status if 'ongoing-request="false"' in status else None
+
+        return pool.wait_for(f"restored tier object {version.key}@{version.version_id}", restored, timeout, poll_interval=2)

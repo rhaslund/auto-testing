@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -17,16 +18,20 @@ import zipfile
 from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
+from . import upgrade_tier_transactions as intents
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
-    MPU_ABORT_KEY, MPU_KEY, VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
-    overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory, wait_fixture_write_quorum,
+    MPU_ABORT_KEY, MPU_KEY, VERSIONED, WRITE_OPTIONS, Ledger, Object, complete_upload, delete_noncurrent_version,
+    delete_with_marker, expect_absent, overwrite_version, payload, put, seed, stream_digest, verify_current,
+    verify_version_inventory, wait_fixture_write_quorum,
 )
 from .upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE, LEGACY_MANAGEMENT_CASES, AdminAdmission, seed_integrity_source,
 )
-from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
+from .upgrade_features import (
+    TIER_BUCKET, Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery,
+)
 
 # This released build lists a null version but parses GetObjectTagging's selector as a UUID.
 RC5_LINUX_AMD64_RELEASE_SHA256 = "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d"
@@ -68,6 +73,10 @@ DEFAULT_CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "
 REPLICATION_RESTART_CONTEXT = "replication-restart-without-scanner"
 MARKER_ONLY_CONTEXT = "replication-marker-only"
 CONTEXTS = (*DEFAULT_CONTEXTS, REPLICATION_RESTART_CONTEXT, MARKER_ONLY_CONTEXT)
+FROZEN_TIER_ADD_SOURCE = (
+    "1c8088d0b2af0a1afc8df128014b2176037a0622",
+    "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5",
+)
 UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
 
 
@@ -964,6 +973,261 @@ def run_attempt(plan, name, source, target, rc, image, work, evidence, binary_di
     return result
 
 
+def record_tier_media(cluster, profile, label, *, source_formats=None):
+    actual = capture_pools(cluster.disk_roots(((1, profile),)))
+    pool.write_json(cluster.evidence / f"{label}-formats.json", actual)
+    if source_formats is not None:
+        old, = source_formats
+        new, = actual
+        pool.require(
+            new["deploymentId"] == old["deploymentId"] and new["sets"] == old["sets"]
+            and [disk["diskId"] for disk in new["disks"]] == [disk["diskId"] for disk in old["disks"]],
+            f"{label}: source media identity changed",
+        )
+    return actual
+
+
+def run_legacy_tier_history(source, target, rc, image, work, evidence, binary_digests, timeout):
+    phases = {}
+    result = {"status": "failed", "phases": phases, "sourceTopology": "1x4-ec2", "warmArtifact": "source"}
+    source_nodes = (1,)
+    features = Features("tier-history", rc, 2, phases)
+    nodes = source_nodes + features.peers
+    profile = pool.PoolSpec(1, 4, 2)
+    drives = profile.node_drives() | {features.tier_peer: (1,)}
+    server_env = {
+        "RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2",
+        "RUSTFS_OUTBOUND_ALLOW_ORIGINS": f"http://node{features.tier_peer}:9000",
+    }
+    phase = "fixture"
+    try:
+        with pool.fixture(target, image, evidence, "legacy-tier-history", nodes, node_drives=drives,
+                          scratch=work, server_env=server_env) as cluster:
+            ledger = Ledger()
+            phase = "source-history"
+            cluster.stage(source_nodes, profile.startup(), profile.stripe_width, profile.parity)
+            cluster.start_new(source_nodes, binary=source)
+            cluster.wait_ready(source_nodes)
+            wait_fixture_write_quorum(cluster, source_nodes, "history-source")
+            verify_binaries(cluster, {1: binary_digests["source"]}, "history-source-before-seed")
+            features.prepare(cluster, source_nodes, ledger, peer_binary=source)
+            verify_binaries(cluster, dict.fromkeys(nodes, binary_digests["source"]), "history-frozen-processes")
+            ledger.checkpoint(cluster, source_nodes, "history-seeded")
+            features.activate_tier(cluster, 1, ledger, timeout, "frozen-source")
+            ledger.checkpoint(cluster, source_nodes, "history-source")
+            pool.require(phases["tier-activation-frozen-source"]["pass"], "Frozen source did not complete its tier transitions")
+            baseline = features.historical_tier_mapping(cluster, ledger, "history-source")
+            formats = record_tier_media(cluster, profile, "history-source")
+            warm_process = cluster.processes(features.peers)
+            phases[phase] = {"pass": True, "versions": len(baseline)}
+
+            phase = "candidate-upgrade"
+            cluster.replace_binary(source_nodes, target, "history-source-stop")
+            cluster.wait_ready(source_nodes)
+            target_digests = {1: binary_digests["target"], features.tier_peer: binary_digests["source"]}
+            versions = ledger.versions[TIER_BUCKET]
+            for label in ("history-candidate", "history-candidate-restart"):
+                verify_binaries(cluster, target_digests, label)
+                pool.require(cluster.processes(features.peers) == warm_process, f"{label}: warm process changed")
+                record_tier_media(cluster, profile, label, source_formats=formats)
+                ledger.checkpoint(cluster, source_nodes, label)
+                features.wait_for_tier(cluster, 1, versions, timeout)
+                mapping = features.historical_tier_mapping(cluster, ledger, label)
+                pool.require(mapping == baseline, f"{label}: warm location or body changed across the upgrade")
+                phases[phase] = {"pass": True, "versions": len(mapping)}
+                if label == "history-candidate":
+                    phase = "candidate-restart"
+                    cluster.stop(source_nodes)
+                    cluster.start(source_nodes)
+                    cluster.wait_ready(source_nodes)
+
+            phase = "historical-restore"
+            historical, = [row for row in versions if not row.latest]
+            restore = features.restore_tier_version(cluster, 1, historical, timeout)
+            phases[phase] = {"pass": True, "sourceVersionId": historical.version_id, "restore": restore}
+            for label in ("history-restored", "history-restored-restart"):
+                phase = label
+                ledger.checkpoint(cluster, source_nodes, label)
+                mapping = features.historical_tier_mapping(cluster, ledger, label)
+                pool.require(mapping == baseline, f"{label}: Restore changed the warm object mapping or payload")
+                with cluster.s3(1) as s3:
+                    status = s3.head_object(Bucket=TIER_BUCKET, Key=historical.key, VersionId=historical.version_id).get("Restore", "")
+                pool.require('ongoing-request="false"' in status, f"{label}: historical Restore status changed")
+                phases[phase] = {"pass": True, "restore": status}
+                if label == "history-restored":
+                    phase = "restart-after-restore"
+                    cluster.stop(source_nodes)
+                    cluster.start(source_nodes)
+                    cluster.wait_ready(source_nodes)
+                    verify_binaries(cluster, target_digests, "history-restored-restart")
+                    pool.require(cluster.processes(features.peers) == warm_process, "Warm process changed after Restore")
+            phase = "cleanup"
+    except Exception as error:
+        phases[phase] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
+    if phases and all(row["pass"] for row in phases.values()):
+        result["status"] = "passed"
+    return result
+
+
+def run_tier_transaction(bundle, state, inspector, secret, source, target, image, work, evidence, digests, timeout):
+    phases = {}
+    result = {"status": "failed", "phases": phases}
+    profile = intents.SOURCE_PROFILE
+    source_nodes = intents.SOURCE_NODES
+    warm = (intents.WARM_NODE,)
+    drives = profile.node_drives() | {intents.WARM_NODE: (1,)}
+    phase = "source-capture"
+    try:
+        capture = intents.TierCapture.load(bundle / state, state, digests["source"])
+        result["mutationId"] = str(capture.mutation)
+        with pool.fixture(target, image, evidence, f"legacy-tier-{state}", intents.ALL_NODES, node_drives=drives,
+                          server_env={"RUSTFS_OUTBOUND_ALLOW_ORIGINS": f"http://node{intents.WARM_NODE}:9000"},
+                          scratch=work, secret=secret) as cluster:
+            intents.stage_capture(cluster, capture)
+            formats = record_tier_media(cluster, profile, "capture")
+            warm_profile = pool.PoolSpec(1, 1, 0)
+            pool.write_json(cluster.evidence / "capture-warm-formats.json", capture_pools(
+                cluster.disk_roots(((intents.WARM_NODE, warm_profile),)),
+            ))
+            before = intents.media_etags(cluster, capture, inspector)
+            pool.write_json(cluster.evidence / "capture-etags.json", before)
+            config = capture.config_etag
+            pool.require(intents.matches_etag(before["config"], config)
+                         and intents.matches_etag(before["coordinator"], capture.coordinator_etag)
+                         and intents.matches_etag(before["peer"], capture.peer_etag),
+                         "Offline disks do not contain the captured config generation and both captured intent payloads")
+            phases[phase] = {"pass": True, "expiresAtUnixNs": capture.expires_at}
+
+            phase = "candidate-start"
+            cluster.stage(warm, "/data/rustfs1")
+            cluster.stage(source_nodes, profile.startup(), profile.stripe_width, profile.parity)
+            cluster.start_new(warm, binary=source)
+            cluster.wait_ready(warm)
+            cluster.start_new(source_nodes, binary=target)
+            cluster.wait_ready(source_nodes)
+            expected = dict.fromkeys(source_nodes, digests["target"]) | {intents.WARM_NODE: digests["source"]}
+            verify_binaries(cluster, expected, "candidate")
+            ledger = capture.ledger()
+            ledger.checkpoint(cluster, source_nodes, "candidate-start")
+            phases[phase] = {"pass": True}
+
+            if state == "prepared":
+                phase = "prepared-before-expiry"
+                unexpired = False
+                if time.time_ns() < capture.expires_at:
+                    retained = intents.media_etags(cluster, capture, inspector)
+                    visible = intents.visible_tier_nodes(cluster, capture.tier_name)
+                    pool.write_json(cluster.evidence / "candidate-unexpired-state.json", {
+                        "mediaEtags": retained, "visibleTierNodes": visible,
+                    })
+                    if time.time_ns() < capture.expires_at:
+                        pool.require(intents.matches_etag(retained["config"], config) and not visible
+                                     and intents.matches_etag(retained["coordinator"], capture.coordinator_etag)
+                                     and intents.matches_etag(retained["peer"], capture.peer_etag),
+                                     "Candidate did not preserve the unexpired Prepared records and old config")
+                        unexpired = True
+                phases[phase] = {"pass": unexpired}
+                if not unexpired:
+                    phases[phase].update({
+                        "status": "not-verified", "error": "Captured Prepared intent expired before candidate observations",
+                    })
+                phase = "restart-after-expiry"
+                remaining = (capture.expires_at - time.time_ns()) / 1_000_000_000
+                pool.wait_for("recorded source intent expiration", lambda: time.time_ns() >= capture.expires_at,
+                              max(remaining, 0) + 4, poll_interval=2)
+                cluster.stop(source_nodes)
+                cluster.start(source_nodes)
+                cluster.wait_ready(source_nodes)
+                phases[phase] = {"pass": True}
+
+            phase = "candidate-recovery"
+            intents.verify_recovery(cluster, capture, inspector, state, timeout, "candidate-recovered")
+            ledger.checkpoint(cluster, source_nodes, "candidate-recovered")
+            phases[phase] = {"pass": True}
+            phase = "candidate-restart"
+            cluster.stop(source_nodes)
+            cluster.start(source_nodes)
+            cluster.wait_ready(source_nodes)
+            verify_binaries(cluster, expected, "candidate-restart")
+            intents.verify_recovery(cluster, capture, inspector, state, timeout, "candidate-restart")
+            ledger.checkpoint(cluster, source_nodes, "candidate-restart")
+            record_tier_media(cluster, profile, "candidate-restart", source_formats=formats)
+            phases[phase] = {"pass": True}
+            phase = "cleanup"
+    except Exception as error:
+        phases[phase] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
+    failures = [row for row in phases.values() if not row["pass"]]
+    if phases and not failures:
+        result["status"] = "passed"
+    elif failures and all(row.get("status") == "not-verified" for row in failures):
+        result["status"] = "not-verified"
+    return result
+
+
+def tier_candidate_compatibility(tier, *, history_required):
+    recovery = tier.get("transactionRecovery", {})
+    checks = {state: recovery.get(state, {}).get("status", "not-verified") for state in intents.STATES}
+    if history_required:
+        checks["historicalTransition"] = tier.get("historicalTransition", {}).get("status", "not-verified")
+    if "failed" in checks.values():
+        status = "failed"
+    elif all(value == "passed" for value in checks.values()):
+        status = "passed"
+    else:
+        status = "not-verified"
+    return {"status": status, "checks": checks}
+
+
+def frozen_tier_add_failure(artifact, error):
+    if (artifact.source_sha, artifact.sha256) != FROZEN_TIER_ADD_SOURCE:
+        return None
+    if "HTTP 500:" not in error or "<Code>TierAddFailed</Code>" not in error:
+        return None
+    if ("Remote tier mutation prepare failed:" in error
+            and "Lock acquisition timeout for resource" in error
+            and ".rustfs.sys/tier/mutation-intents/records/" in error):
+        return "prepare-lock-timeout"
+    if ("Remote tier mutation commit failed: Remote tier mutation committed replay failed:" in error
+            and "tier mutation peer store error: Precondition failed" in error):
+        return "commit-replay-precondition"
+    return None
+
+
+def candidate_qualification(plan, cases, tier):
+    decisions = {}
+    for name in plan.cases:
+        if "original" not in plan.contexts:
+            decisions[name] = {"status": "not-verified", "requiredContext": "original"}
+            continue
+        case = cases[name]
+        if case["pass"]:
+            decisions[name] = {"status": "passed", "evidenceContext": "original"}
+            continue
+        phases = case.get("phases", {})
+        failures = {phase for phase, details in phases.items() if not details["pass"]}
+        source_error = phases.get("tier-activation-source", {}).get("error") or ""
+        limitation = frozen_tier_add_failure(plan.source, source_error) if name in TIER_CASES else None
+        if limitation and failures == {"tier-activation-source"}:
+            alternate = case.get("continuations", {}).get("tier-after-upgrade")
+            status = "not-verified" if alternate is None else ("passed" if alternate["pass"] else "failed")
+            decisions[name] = {"status": status, "sourceLimitation": limitation, "requiredContext": "tier-after-upgrade"}
+        else:
+            decisions[name] = {"status": "failed", "evidenceContext": "original"}
+            if limitation:
+                decisions[name]["sourceLimitation"] = limitation
+
+    statuses = [decision["status"] for decision in decisions.values()]
+    if tier is not None:
+        statuses.append(tier["candidateCompatibility"]["status"])
+    if "failed" in statuses:
+        status = "failed"
+    elif all(value == "passed" for value in statuses):
+        status = "passed"
+    else:
+        status = "not-verified"
+    return {"status": status, "cases": decisions}
+
+
 def main(argv=None):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -973,6 +1237,8 @@ def main(argv=None):
     parser.add_argument("--artifact-cache", type=Path, help="Read previously verified artifacts and the cached Docker image")
     parser.add_argument("--prefetch", action="store_true", help="Download pinned packages and Docker image, then exit")
     parser.add_argument("--plan", action="store_true", help="Validate and print configuration without running the fixture")
+    parser.add_argument("--tier-transaction-bundle", type=Path, help="Stopped lab captures for both source TierAdd interruption states")
+    parser.add_argument("--tier-transaction-inspector", type=Path, help="Path to the RustFS dump_fileinfo offline metadata inspector")
     args = parser.parse_args(argv)
     try:
         plan = Plan.load(args.config.resolve(), args.case)
@@ -993,6 +1259,14 @@ def main(argv=None):
         evidence = args.evidence_dir.resolve()
         evidence.mkdir(parents=True, exist_ok=False)
         work = args.scratch.resolve(strict=True) if args.scratch else None
+        bundle = args.tier_transaction_bundle.resolve(strict=True) if args.tier_transaction_bundle else None
+        inspector = args.tier_transaction_inspector.resolve(strict=True) if args.tier_transaction_inspector else None
+        pool.require(bool(bundle) == bool(inspector), "Supply both Tier transaction bundle and inspector paths")
+        secret = os.environ.get("RUSTFS_TIER_FIXTURE_SECRET")
+        if bundle is not None:
+            pool.require(bundle.is_dir() and inspector.is_file() and os.access(inspector, os.X_OK),
+                         "Tier replay requires a capture directory and executable offline metadata inspector")
+            pool.require(secret is not None and len(secret) >= 8, "Restore the disposable capture credentials from RUSTFS_TIER_FIXTURE_SECRET")
     except (KeyError, TypeError, OSError, ValueError, AssertionError) as error:
         parser.error(str(error))
 
@@ -1010,6 +1284,25 @@ def main(argv=None):
             if plan.rc:
                 rc, report["rc"] = plan.rc.prepare(root / "cli", image, "rc", cache=cache)
             digests = {role: report[role]["binarySha256"] for role in ("source", "target")}
+            tier_cases = TIER_CASES.intersection(plan.cases)
+            tier = report.setdefault("tierQualification", {}) if bundle or tier_cases else None
+            if tier is not None:
+                tier["transactionRecovery"] = {state: {"status": "not-verified"} for state in intents.STATES}
+                if bundle is not None:
+                    for state in intents.STATES:
+                        print(f"legacy-tier-{state}: START", flush=True)
+                        result = run_tier_transaction(bundle, state, inspector, secret, source, target, image, work,
+                                                      evidence, digests, plan.timeout)
+                        tier["transactionRecovery"][state] = result
+                        print(f"legacy-tier-{state}: {result['status']}", flush=True)
+                        pool.write_json(evidence / "report.json", report)
+            if "original" in plan.contexts and tier_cases:
+                print("legacy-tier-history: START", flush=True)
+                tier["historicalTransition"] = run_legacy_tier_history(
+                    source, target, rc, image, work, evidence, digests, plan.timeout,
+                )
+                print(f"legacy-tier-history: {tier['historicalTransition']['status']}", flush=True)
+                pool.write_json(evidence / "report.json", report)
             for name in plan.cases:
                 row = {"pass": False, "continuations": {}}
                 report["cases"][name] = row
@@ -1029,7 +1322,11 @@ def main(argv=None):
                         row["continuations"][context] = attempt
                     print(f"{name} [{context}]: {attempt}", flush=True)
                     pool.write_json(evidence / "report.json", report)
-        report["pass"] = "original" in plan.contexts and all(report["cases"][name]["pass"] for name in plan.cases)
+        if tier is not None:
+            tier["candidateCompatibility"] = tier_candidate_compatibility(tier, history_required=bool(tier_cases))
+        report["originalPass"] = "original" in plan.contexts and all(report["cases"][name]["pass"] for name in plan.cases)
+        report["candidateQualification"] = candidate_qualification(plan, report["cases"], tier)
+        report["pass"] = report["candidateQualification"]["status"] == "passed"
     except Exception as error:
         report["error"] = str(error)
         print(str(error), file=sys.stderr)

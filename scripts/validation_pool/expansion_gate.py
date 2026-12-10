@@ -789,6 +789,7 @@ class Fixture:
         node_drives: dict[int, tuple[int, ...]] | None = None,
         readonly_config_nodes: Collection[int] = (),
         server_env: Mapping[str, str] | None = None,
+        secret: str | None = None,
     ):
         self.sandbox = sandbox
         self.binary = binary
@@ -807,7 +808,7 @@ class Fixture:
         self.started: list[int] = []
         self.network_created = False
         self.drives = FixtureDrives(sandbox)
-        self.secret = secrets.token_hex(24)
+        self.secret = secret if secret is not None else secrets.token_hex(24)
         self.credentials = Credentials("expansion-fixture", self.secret)
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -1082,13 +1083,14 @@ def fixture(
     readonly_config_nodes: Collection[int] = (),
     server_env: Mapping[str, str] | None = None,
     scratch: Path | None = None,
+    secret: str | None = None,
 ):
     evidence = out / label
     evidence.mkdir()
     with tempfile.TemporaryDirectory(prefix="rustfs-expansion-", dir=scratch) as work:
         instance = Fixture(
             Path(work), binary, image, evidence, nodes, console,
-            node_drives=node_drives, readonly_config_nodes=readonly_config_nodes, server_env=server_env,
+            node_drives=node_drives, readonly_config_nodes=readonly_config_nodes, server_env=server_env, secret=secret,
         )
         try:
             instance.provision()
