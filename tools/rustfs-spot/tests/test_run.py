@@ -17,6 +17,7 @@ from rustfs_spot.lifecycle import RESOURCE
 from rustfs_spot.run import approved_quote, destroy, execute_run
 from rustfs_spot.run_config import check_programs
 from rustfs_spot.topology import parse_topology
+from rustfs_spot.upgrade import collect_evidence
 
 
 REGION = "cn-hongkong"
@@ -182,6 +183,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(result["cleanup_verified"])
         self.assert_empty()
 
+    def test_upgrade_plan_uses_existing_dry_run_and_release_path(self):
+        self.args.suite = "upgrade-expansion"
+        self.args.upgrade_plan = self.root / "upgrade-plan.json"
+        self.args.upgrade_plan.write_text("{}")
+        self.args.artifact = None
+        self.args.candidate_manifest = None
+        self.fixture["run"]["artifact_transport"] = "public-download"
+        code, result = self.execute()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.workload.call_args.args[1].upgrade_plan, self.args.upgrade_plan)
+        self.assertIsNone(self.workload.call_args.args[4])
+        self.assertEqual(result["ecs_dry_run"]["code"], "DryRunOperation")
+        self.assertTrue(result["cleanup_verified"])
+        self.assert_empty()
+
     def test_dry_run_failure_releases_partial_network(self):
         self.api.fail_dry_run = True
         code, result = self.execute()
@@ -296,7 +312,7 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
             life.journal.directory = root
-            settings = argparse.Namespace(region=REGION, bootstrap="ssh-upload", artifact=root / "rustfs.deb",
+            settings = argparse.Namespace(region=REGION, suite="scanner", bootstrap="ssh-upload", artifact=root / "rustfs.deb",
                                           download_seconds=190)
             preflight = {"session_cli": "ali-instance-cli"}
             runner = DeploymentRunner(life, settings, None, root, {}, preflight, time.monotonic() + 600)
@@ -321,6 +337,15 @@ class BootstrapTests(unittest.TestCase):
         for invocation in [*upload.call_args_list, launch.call_args]:
             self.assertIn(control_option, invocation.args[0])
             self.assertIn("ProxyCommand=false", invocation.args[0])
+
+    def test_upgrade_evidence_downloads_report_before_archive(self):
+        runner = Mock(logs=Path("output"))
+        report = collect_evidence(runner, ["ssh"], ["scp"], "host", "/suite")
+        self.assertEqual(report, Path("output/upgrade-report.json"))
+        calls = [call.args[0] for call in runner.run_command.call_args_list]
+        self.assertEqual(calls[0][1], "host:/suite/evidence/report.json")
+        self.assertIn("tar -czf", calls[1][1])
+        self.assertEqual(calls[2][1], "host:/suite/evidence.tar.gz")
 
     def test_failed_artifact_download_resets_public_bandwidth(self):
         life = Mock(resources={"instance": "i-1234", "security_group": "sg-1234"}, state={})

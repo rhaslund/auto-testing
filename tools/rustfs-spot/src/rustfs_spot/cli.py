@@ -68,6 +68,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--testing-repo", type=Path, help="Checkout containing auto-testing runners")
     run.add_argument("--jepsen-repo", type=Path, help="Checkout containing rustfs/Jepsen Spot runner")
     run.add_argument("--suite", choices=SUPPORTED_SUITES, default="scanner")
+    run.add_argument("--upgrade-plan", type=Path, help="Pinned version plan for the upgrade-expansion suite")
     run.add_argument("--results-dir", type=Path, help="Parent directory for per-run journals and evidence")
     run.add_argument(
         "--staged-expansion",

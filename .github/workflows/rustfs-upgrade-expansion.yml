@@ -1,0 +1,118 @@
+name: RustFS Upgrade and Expansion
+
+on:
+  workflow_dispatch:
+    inputs:
+      from_version:
+        description: Source release tag or a nightly selector
+        required: true
+        default: '1.0.0-beta.11'
+        type: string
+      to_version:
+        description: Target release tag, nightly selector, or validation:<run>:<attempt> for staging
+        required: true
+        default: nightly
+        type: string
+      fixture_runtime:
+        description: Linux userspace for the upgrade fixture
+        required: true
+        default: ubuntu-24.04
+        type: choice
+        options: [ubuntu-24.04, ubuntu-26.04]
+      coverage:
+        description: Full matrix, healthy upgrade and expansion, or legacy admin admission
+        required: true
+        default: full
+        type: choice
+        options: [full, core, legacy-admin-admission]
+      case_name:
+        description: Optional single case to run in place of the coverage preset
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/rustfs-upgrade-expansion.yml
+      - examples/beta11-to-main-nightly.json
+      - scripts/resolve_upgrade_expansion.py
+      - scripts/resolve_functional_candidate.py
+      - scripts/validation_pool/**
+      - tools/rustfs-spot/**
+      - test_validation_upgrade_expansion.py
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Verify integrity and configuration contracts
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upgrade-test"
+          "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72 ./tools/rustfs-spot
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m unittest -v \
+            test_validation_upgrade_expansion test_validation_pool_expansion \
+            test_validation_pool_expansion_regressions test_validation_pool_expansion_mounts
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m unittest discover -s tools/rustfs-spot/tests -v
+
+  resolve:
+    if: github.event_name == 'workflow_dispatch'
+    needs: harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Resolve versions once for both environments
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN || github.token }}
+          FROM_VERSION: ${{ inputs.from_version }}
+          TO_VERSION: ${{ inputs.to_version }}
+          COVERAGE: ${{ inputs.coverage }}
+          CASE_NAME: ${{ inputs.case_name }}
+          FIXTURE_RUNTIME: ${{ inputs.fixture_runtime }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upgrade-resolver"
+          "$RUNNER_TEMP/upgrade-resolver/bin/pip" install boto3==1.40.72
+          cases=()
+          if [[ -n "$CASE_NAME" ]]; then
+            cases+=(--case "$CASE_NAME")
+          fi
+          "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
+            --from-version="$FROM_VERSION" --to-version="$TO_VERSION" --coverage="$COVERAGE" \
+            --fixture-runtime="$FIXTURE_RUNTIME" --output-dir resolved-upgrade "${cases[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: resolved-upgrade
+          path: resolved-upgrade
+          if-no-files-found: error
+
+  auto-testing:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: resolved-upgrade
+          path: resolved-upgrade
+      - name: Run on independent loop-backed drives
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upgrade-test"
+          "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
+            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: upgrade-auto-testing
+          path: upgrade-evidence
+          if-no-files-found: error

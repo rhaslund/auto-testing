@@ -382,6 +382,8 @@ def execute_run(config, args, topology) -> tuple[int, dict]:
     if search.architecture != "x86_64":
         raise ValueError("The verified deployment uses an x86_64 Debian package on a Linux ECS image.")
     settings = RunSettings.load(config, search, args)
+    if settings.suite == "upgrade-expansion" and (node_count != 1 or settings.staged_expansion):
+        raise ValueError("The upgrade-expansion suite runs the plan on one ECS host; use --topology 1x4.")
     if settings.staged_expansion and len(topology.pools) < 2:
         raise ValueError(
             "Staged pool expansion (--staged-expansion / --suite pool-expansion) requires a multi-pool "
@@ -393,7 +395,7 @@ def execute_run(config, args, topology) -> tuple[int, dict]:
     )
     deployment = Deployment.load(config, search)
     preflight = check_programs(settings, search.profile)
-    candidate = checked_candidate(settings, search.architecture)
+    candidate = None if settings.suite == "upgrade-expansion" else checked_candidate(settings, search.architecture)
     api = LifecycleAPI(search.profile)
     identity = ram_identity(api, section(config, "cloud").get("expected_account_id"))
     quote = approved_quote(api, settings, deployment, search, topology)

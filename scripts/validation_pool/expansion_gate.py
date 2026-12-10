@@ -788,6 +788,7 @@ class Fixture:
         *,
         node_drives: dict[int, tuple[int, ...]] | None = None,
         readonly_config_nodes: Collection[int] = (),
+        server_env: Mapping[str, str] | None = None,
     ):
         self.sandbox = sandbox
         self.binary = binary
@@ -801,6 +802,7 @@ class Fixture:
             else {node: (1, 2, 3, 4) for node in self.nodes}
         )
         self.readonly_config_nodes = frozenset(readonly_config_nodes)
+        self.server_env = dict(server_env or {})
         self.network = f"rustfs-expansion-{secrets.token_hex(5)}"
         self.started: list[int] = []
         self.network_created = False
@@ -887,7 +889,7 @@ class Fixture:
             )
         return snapshot
 
-    def start_new(self, nodes) -> None:
+    def start_new(self, nodes, *, binary: Path | None = None) -> None:
         # The minimal Ubuntu image has no CA bundle for the internode HTTP client.
         ca_bundle = Path(ssl.get_default_verify_paths().cafile or httpsession.get_cert_path(True)).resolve(strict=True)
         console_args = (
@@ -896,7 +898,7 @@ class Fixture:
             if self.console else ("--env", "RUSTFS_CONSOLE_ENABLE=false")
         )
         for node in nodes:
-            env = os.environ | {
+            env = os.environ | self.server_env | {
                 "RUSTFS_ACCESS_KEY": self.credentials.access_key,
                 "RUSTFS_SECRET_KEY": self.secret,
                 "RUSTFS_RPC_SECRET": self.secret,
@@ -912,18 +914,29 @@ class Fixture:
                 "--publish", "127.0.0.1::9000", "--user", f"{os.getuid()}:{os.getgid()}",
                 "--tmpfs", "/tmp",
                 "--mount", f"type=bind,source={ca_bundle},target=/etc/ssl/certs/ca-certificates.crt,readonly",
-                "--mount", f"type=bind,source={self.binary},target=/opt/rustfs,readonly",
+                "--mount", f"type=bind,source={binary or self.binary},target=/opt/rustfs,readonly",
                 "--mount", f"type=bind,source={self.data(node)},target=/data",
                 "--mount", config_mount,
                 "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY",
                 "--env", "RUSTFS_RPC_SECRET", "--env", f"RUSTFS_CONFIG_FILE={CONFIG_PATH}",
                 "--env", "RUSTFS_ADDRESS=:9000", *console_args,
+                *(argument for name in self.server_env for argument in ("--env", name)),
                 "--env", "RUSTFS_UNSAFE_BYPASS_DISK_CHECK=false",
                 "--entrypoint", "/bin/sh", self.image, "-ec",
                 f"set -a; . {CONFIG_PATH}; set +a; exec /opt/rustfs server",
                 env=env,
             )
             self.started.append(node)
+
+    def replace_binary(self, nodes: tuple[int, ...], binary: Path, label: str) -> None:
+        """Restart the selected services on the same drives and boot config."""
+        self.stop(nodes)
+        for node, log in self.node_logs(nodes).items():
+            (self.evidence / f"{label}-node{node}.log").write_text(log, encoding="utf-8")
+        for node in nodes:
+            run("docker", "rm", self.name(node))
+            self.started.remove(node)
+        self.start_new(nodes, binary=binary)
 
     def stop(self, nodes) -> None:
         run("docker", "stop", "--timeout", "15", *(self.name(node) for node in nodes))
@@ -1067,13 +1080,15 @@ def fixture(
     console: bool = False,
     node_drives: dict[int, tuple[int, ...]] | None = None,
     readonly_config_nodes: Collection[int] = (),
+    server_env: Mapping[str, str] | None = None,
+    scratch: Path | None = None,
 ):
     evidence = out / label
     evidence.mkdir()
-    with tempfile.TemporaryDirectory(prefix="rustfs-expansion-") as work:
+    with tempfile.TemporaryDirectory(prefix="rustfs-expansion-", dir=scratch) as work:
         instance = Fixture(
             Path(work), binary, image, evidence, nodes, console,
-            node_drives=node_drives, readonly_config_nodes=readonly_config_nodes,
+            node_drives=node_drives, readonly_config_nodes=readonly_config_nodes, server_env=server_env,
         )
         try:
             instance.provision()
@@ -1316,10 +1331,11 @@ def cutover_covered(samples, begin: float, end: float) -> bool:
 
 
 @contextmanager
-def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traffic"):
+def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traffic", *, write_options=None):
     stop = threading.Event()
     stop_at: list[float] = []
     ready = [threading.Event() for _ in nodes]
+    write_options = write_options or {}
 
     def exercise(node: int, sampled: threading.Event):
         recorded = []
@@ -1335,7 +1351,7 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
                 key = f"live/node{node}"
                 payload = f"node{node} live mutation".encode()
                 try:
-                    s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                    s3.put_object(Bucket=BUCKET, Key=key, Body=payload, **write_options)
                 except ClientError as error:
                     err = error.response.get("Error", {})
                     is_cutover_fence = (

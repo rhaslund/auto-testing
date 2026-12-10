@@ -1071,6 +1071,11 @@ class DeploymentRunner:
                 return result.returncode == 0
 
             wait_for(ready, self.remaining(150), "shared SSH connection over Session Manager")
+            if self.settings.suite == "upgrade-expansion":
+                from .upgrade import run_upgrade
+
+                run_upgrade(self, ssh, scp, target)
+                return
             try:
                 if self.settings.bootstrap == "public-download":
                     self.download(ssh)

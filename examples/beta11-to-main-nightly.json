@@ -1,0 +1,23 @@
+{
+  "source": {
+    "version": "1.0.0-beta.11",
+    "source_sha": "1c8088d0b2af0a1afc8df128014b2176037a0622",
+    "format": "zip",
+    "url": "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.11/rustfs-linux-x86_64-gnu-v1.0.0-beta.11.zip",
+    "sha256": "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5"
+  },
+  "target": {
+    "source_sha": "6270fe561e67885987036de3e8d4743cebc75450",
+    "format": "deb",
+    "url": "https://dl.rustfs.com/artifacts/rustfs/packages/nightly/runs/47671726841/1/6144fa933e0f046d95a52665eaf43a59644c8a73f4cc267f9e6989af2189fa8c/rustfs.deb",
+    "sha256": "6144fa933e0f046d95a52665eaf43a59644c8a73f4cc267f9e6989af2189fa8c"
+  },
+  "pools": [
+    {"nodes": 4, "drives": 4, "parity": 4},
+    {"nodes": 4, "drives": 4, "parity": 4}
+  ],
+  "existing_pools": 1,
+  "objects": 8,
+  "object_bytes": 2162688,
+  "timeout_seconds": 240
+}
