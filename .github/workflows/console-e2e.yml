@@ -1,0 +1,74 @@
+name: Console E2E
+
+on:
+  pull_request:
+    paths:
+      - console-e2e/**
+      - .github/workflows/console-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  console-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: console-e2e-${{ github.run_id }}
+      RUSTFS_ACCESS_KEY: rustfs@test
+      RUSTFS_SECRET_KEY: rustfs@test
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: rustfs/rustfs
+          ref: main
+          path: rustfs-source
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console-e2e/package-lock.json
+
+      - name: Install Playwright dependencies
+        working-directory: console-e2e
+        run: npm ci
+
+      - name: Install Chromium
+        working-directory: console-e2e
+        run: npx playwright install --with-deps chromium
+
+      - name: Start disposable RustFS
+        run: |
+          docker compose -f rustfs-source/docker-compose-simple.yml up -d --wait --wait-timeout 180
+
+      - name: Run Console E2E suite
+        working-directory: console-e2e
+        env:
+          CONSOLE_URL: http://127.0.0.1:9001
+          RUSTFS_KMS_KEY_DIR: /data/.kms
+        run: npm test
+
+      - name: Upload Playwright reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: console-e2e-reports
+          if-no-files-found: warn
+          path: |
+            console-e2e/playwright-report/
+            console-e2e/test-results/
+
+      - name: Stop disposable RustFS
+        if: ${{ always() }}
+        run: docker compose -f rustfs-source/docker-compose-simple.yml down --volumes --remove-orphans
