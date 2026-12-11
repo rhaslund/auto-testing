@@ -707,9 +707,9 @@ rm_bucket_force() {
 }
 
 register_replication_target() {
-  local src="$1" dst="$2" body arn
+  local src="$1" dst="$2" ak="${3:-${ACCESS_KEY}}" sk="${4:-${SECRET_KEY}}" body arn
   body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" \
-    --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${dst}" \
+    --arg ak "${ak}" --arg sk "${sk}" --arg tb "${dst}" \
     '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
   arn="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
   if [ "$(signed_code)" != "200" ]; then
@@ -922,29 +922,104 @@ test_rep106() {
   rm_bucket_force site2 rep106-dst
 }
 
+# REP-107 cleanup: buckets, restricted target identity and its policy.
+rep107_cleanup() {
+  local user="$1" policy="$2"
+  rm_bucket_force main rep107-src
+  rm_bucket_force site2 rep107-dst
+  site2_admin_api DELETE "/rustfs/admin/v3/remove-user" "accessKey=${user}" >/dev/null 2>&1 || true
+  site2_admin_api DELETE "/rustfs/admin/v3/remove-canned-policy" "name=${policy}" >/dev/null 2>&1 || true
+}
+
 test_rep107() {
   new_versioned_bucket main rep107-src || return 1
   new_versioned_bucket site2 rep107-dst || return 1
+  local user secret policy
+  user="rep107r-$(openssl rand -hex 4)"
+  secret="$(openssl rand -hex 16)"
+  policy="rep107p-$(openssl rand -hex 4)"
+  local arn body entry status waited=0 policy_json
+  # A replication identity that can write objects and answer version reads but
+  # cannot delete. Every replica delete marker is therefore refused, which is
+  # the state the resync verification must report instead of counting the
+  # marker as delivered (rustfs#10298). Omitting both delete actions keeps the
+  # refusal independent of how marker creation is authorized.
+  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-user" "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "add-user on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+  policy_json="$(jq -nc --arg b "rep107-dst" '{
+    Version: "2012-10-17",
+    Statement: [{
+      Effect: "Allow",
+      Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:ListBucket", "s3:ReplicateObject", "s3:ReplicateDelete"],
+      Resource: ["arn:aws:s3:::" + $b, "arn:aws:s3:::" + $b + "/*"]
+    }]
+  }')"
+  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-canned-policy" "name=${policy}" "${policy_json}")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "add-canned-policy on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+  body="$(site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "{\"policies\":[\"${policy}\"],\"user\":\"${user}\"}")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "policy attach on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+
   make_test_file "${TEST_TMP}/rep107-v" 4096
   aws_run s3api put-object --bucket "rep107-src" --key preexisting.bin --body "${TEST_TMP}/rep107-v"
   assert_aws_ok "put-object preexisting.bin" \
-    || { rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
-  local arn body
-  arn="$(register_replication_target rep107-src rep107-dst)" \
-    || { rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
-  put_replication_rule rep107-src "${arn}" \
-    || { rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
+    || { rep107_cleanup "${user}" "${policy}"; return 1; }
+  arn="$(register_replication_target rep107-src rep107-dst "${user}" "${secret}")" \
+    || { rep107_cleanup "${user}" "${policy}"; return 1; }
+  # Delete-marker replication must be enabled so the resync re-drives the
+  # marker the restricted identity refuses.
+  put_replication_rule rep107-src "${arn}" Enabled \
+    || { rep107_cleanup "${user}" "${policy}"; return 1; }
+  aws_run s3api delete-object --bucket "rep107-src" --key preexisting.bin
+  assert_aws_ok "delete-object preexisting.bin" \
+    || { rep107_cleanup "${user}" "${policy}"; return 1; }
+  wait_for_delete_marker "${API_ENDPOINT}" "delete marker on source" rep107-src preexisting.bin \
+    || { rep107_cleanup "${user}" "${policy}"; return 1; }
+
   # Existing-object resync: PUT ?replication-reset, response target[0].arn/resetid.
   body="$(signed_request "http://$(endpoint_host_prefix)1:9000" PUT "/rep107-src" "replication-reset")"
   [ "$(signed_code)" = "200" ] \
-    || { echo "replication-reset HTTP $(signed_code): ${body}"; rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
+    || { echo "replication-reset HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
   printf '%s' "${body}" | jq -e '.target[0].arn != null and .target[0].resetid != null' >/dev/null 2>&1 \
-    || { echo "replication-reset response missing target[0].arn/resetid: ${body}"; rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
-  aws_wait_ep "${SITE2_ENDPOINT}" "existing object replicated after resync" \
-    s3api head-object --bucket rep107-dst --key preexisting.bin \
-    || { rm_bucket_force main rep107-src; rm_bucket_force site2 rep107-dst; return 1; }
-  rm_bucket_force main rep107-src
-  rm_bucket_force site2 rep107-dst
+    || { echo "replication-reset response missing target[0].arn/resetid: ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+
+  # The live version must replicate and verify; the refused marker must be
+  # counted failed. A pre-fix resync reports Completed with failed 0 and both
+  # versions replicated, hiding the missing marker (rustfs#10298).
+  while :; do
+    entry="$(signed_request "http://$(endpoint_host_prefix)1:9000" GET "/rep107-src" "replication-reset-status")"
+    [ "$(signed_code)" = "200" ] \
+      || { echo "replication-reset-status HTTP $(signed_code): ${entry}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+    status="$(printf '%s' "${entry}" | jq -r '.target[0].resyncStatus // ""')"
+    case "${status}" in
+      Completed|Failed|Canceled) break ;;
+    esac
+    if [ "${waited}" -ge "${CONVERGE_TIMEOUT}" ]; then
+      echo "timeout (${CONVERGE_TIMEOUT}s) waiting for resync of rep107-src: ${entry}"
+      rep107_cleanup "${user}" "${policy}"; return 1
+    fi
+    sleep "${CONVERGE_INTERVAL}"; waited=$((waited+CONVERGE_INTERVAL))
+  done
+  printf '%s' "${entry}" | jq -e '
+    (.target | length) == 1 and
+    .target[0].resyncStatus == "Failed" and
+    (.target[0].failedReplicationCount // 0) >= 1 and
+    (.target[0].replicationCount // 0) == 1
+  ' >/dev/null 2>&1 \
+    || { echo "resync did not report the refused delete marker as failed: ${entry}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+
+  aws_run_site2 s3api get-object --bucket rep107-dst --key preexisting.bin "${TEST_TMP}/rep107-after"
+  assert_aws_ok "live object on target after resync" \
+    && cmp "${TEST_TMP}/rep107-v" "${TEST_TMP}/rep107-after" \
+    || { echo "live object missing on the target after resync"; rep107_cleanup "${user}" "${policy}"; return 1; }
+  aws_run_site2 s3api list-object-versions --bucket rep107-dst --prefix preexisting.bin \
+    --query 'length(DeleteMarkers || `[]`)' --output text
+  assert_aws_ok "list target marker state" \
+    && [ "${AWS_OUT}" = "0" ] \
+    || { echo "refused marker unexpectedly present on the target: ${AWS_OUT}"; rep107_cleanup "${user}" "${policy}"; return 1; }
+  rep107_cleanup "${user}" "${policy}"
 }
 
 test_rep108() {
