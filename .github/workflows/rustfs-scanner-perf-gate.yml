@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rustfs-performance-suite
+  group: rustfs-shared-functional-tests-v2
   cancel-in-progress: false
 
 defaults:
@@ -88,10 +88,10 @@ jobs:
 
       - name: Admit clean performance fleet
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-perf-gate.json
-        run: python3 scripts/functional_environment.py enter --suite scanner-perf-gate
+        run: bash scripts/prepare_smoke_fleet.sh scanner-perf-gate
 
       - name: Execute interleaved A-B-C-C-B-A scanner performance gate
         id: test

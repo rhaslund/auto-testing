@@ -29,8 +29,10 @@
 # upstream dispatch secret and is not read here. Suites check out this
 # repository; there is no cross-repo harness pin.
 #
-# Reusable workflows run from this driver's commit in one Actions run. Each
-# selected suite still runs after an earlier failure; the final job checks its plan.
+# Reusable workflows run from this driver's commit in one Actions run. Nightly
+# runs performance first, scales the shared PF VMSS down, then starts the
+# functional suites; manual runs can select all, performance, or functional.
+# Each selected suite still runs after an earlier failure; the final job checks its plan.
 # The nightly plan includes validation-cases: the full sweepable catalog
 # on every run, on the same fleet lock as s3/heal/pool. Interactive
 # heal cases stay on workflow_dispatch. validation-package and validation-tools
@@ -47,10 +49,16 @@ on:
         required: false
         default: nightly
       suites:
-        description: Comma-separated suite IDs, or empty for the complete registered plan
+        description: Comma-separated suite IDs, or empty to use test_scope and the registered plan
         type: string
         required: false
         default: ''
+      test_scope:
+        description: Run the complete plan or independently select performance or functional suites
+        type: choice
+        options: [all, performance, functional]
+        required: false
+        default: all
       build_run_id:
         description: Successful nightly or validation package run; empty for package-only build
         type: string
@@ -284,8 +292,17 @@ jobs:
         id: selection
         env:
           VALIDATION_PLAN: ${{ inputs.validation_plan || 'nightly' }}
-          VALIDATION_SUITES: ${{ inputs.suites }}
-        run: python3 scripts/validation_registry.py select --output "${RUNNER_TEMP}/suite-plan.json"
+          REQUESTED_SUITES: ${{ inputs.suites }}
+          TEST_SCOPE: ${{ inputs.test_scope }}
+        run: |
+          if [ -n "${REQUESTED_SUITES}" ]; then
+            export VALIDATION_SUITES="${REQUESTED_SUITES}"
+          elif [ "${TEST_SCOPE}" = performance ] || [ "${TEST_SCOPE}" = functional ]; then
+            export VALIDATION_SUITES="${TEST_SCOPE}"
+          else
+            export VALIDATION_SUITES=""
+          fi
+          python3 scripts/validation_registry.py select --output "${RUNNER_TEMP}/suite-plan.json"
       - name: Retain selected responsibilities
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -314,33 +331,18 @@ jobs:
           path: ${{ runner.temp }}/chain-candidate.json
           if-no-files-found: error
 
-      - name: Check shared functional fleet runner before scheduling suites
-        if: ${{ contains(fromJSON(steps.selection.outputs.environments), 'functional-fleet') }}
-        # The eleven functional suites run on the smoke-testing fleet; a hard
-        # requirement. The performance lane runs on pf-testing, which is a
-        # separate fleet - probe it without failing the whole chain so an
-        # offline performance runner skips only the performance lane.
-        env:
-          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
-        run: python3 scripts/check_functional_runners.py smoke-testing
-
-      - name: Probe performance fleet runner
-        if: ${{ contains(fromJSON(steps.selection.outputs.environments), 'performance-fleet') }}
+      - name: Check shared PF fleet runner before scheduling suites
+        if: ${{ contains(fromJSON(steps.selection.outputs.environments), 'functional-fleet') || contains(fromJSON(steps.selection.outputs.environments), 'performance-fleet') }}
         id: perf_probe
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
-          PERFORMANCE_OPTIONAL: ${{ contains(fromJSON(steps.selection.outputs.optional_suites), 'performance') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-perf-gate') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-weekly-matrix') || contains(fromJSON(steps.selection.outputs.optional_suites), 'scanner-monthly-soak') }}
         run: |
-          if [ -n "${GH_TOKEN:-}" ] && python3 scripts/check_functional_runners.py pf-testing; then
-            echo "performance_ready=online" >> "$GITHUB_OUTPUT"
-          else
-            echo "performance_ready=offline" >> "$GITHUB_OUTPUT"
-            test "$PERFORMANCE_OPTIONAL" = true
-          fi
+          python3 scripts/check_functional_runners.py pf-testing
+          echo "performance_ready=online" >> "$GITHUB_OUTPUT"
 
   validation:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.validation_runner_inspect_only && inputs.validation_retain_evidence_run_id == '' && inputs.validation_package_sha == '' && (inputs.validation_case != '' || inputs.validation_tools_only || inputs.validation_native_tools || inputs.validation_shared_tools || inputs.validation_manager_tools || inputs.validation_cleanup_run_id != '' || inputs.validation_cleanup_retained_evidence) }}
-    runs-on: ${{ inputs.validation_tools_only && 'ubuntu-latest' || 'smoke-testing' }}
+    runs-on: ${{ inputs.validation_tools_only && 'ubuntu-latest' || 'pf-testing' }}
     timeout-minutes: 90
     outputs:
       source_sha: ${{ steps.candidate.outputs.source_sha }}
@@ -773,7 +775,7 @@ jobs:
           exit 1
 
   upgrade:
-    needs: [prepare]
+    needs: [prepare, performance]
     if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'upgrade') }}
     uses: ./.github/workflows/rustfs-upgrade-test.yml
     with:
@@ -879,7 +881,7 @@ jobs:
     secrets: inherit
 
   scanner-perf-gate:
-    needs: [prepare]
+    needs: [prepare, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases, scanner-all-in-one]
     if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-perf-gate') && needs.prepare.outputs.performance_ready == 'online' }}
     uses: ./.github/workflows/rustfs-scanner-perf-gate.yml
     with:
@@ -904,21 +906,16 @@ jobs:
       soak_mode: monthly
     secrets: inherit
 
-  # TEMPORARY: pf-testing is broken, so Nightly does not schedule performance.
-  # The suite stays registered with workflow policy "disabled". Restore this
-  # job, add it back to complete-chain needs, set that policy to "active",
-  # and uncomment the probe in prepare.
-  # performance:
-  #   needs: [prepare]
-  #   if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'performance') && needs.prepare.outputs.performance_ready == 'online' }}
-  #   uses: ./.github/workflows/rustfs-performance-test.yml
-  #   with:
-  #     chain_manifest: ${{ needs.prepare.outputs.manifest }}
-  #   secrets: inherit
+  performance:
+    needs: [prepare]
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'performance') && needs.prepare.outputs.performance_ready == 'online' }}
+    uses: ./.github/workflows/rustfs-performance-test.yml
+    with:
+      chain_manifest: ${{ needs.prepare.outputs.manifest }}
+    secrets: inherit
 
   complete-chain:
-    # performance stays commented out while pf-testing is broken.
-    needs: [prepare, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases, scanner-all-in-one, scanner-perf-gate, scanner-weekly-matrix, scanner-monthly-soak]
+    needs: [prepare, performance, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases, scanner-all-in-one, scanner-perf-gate, scanner-weekly-matrix, scanner-monthly-soak]
     if: ${{ always() && needs.prepare.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

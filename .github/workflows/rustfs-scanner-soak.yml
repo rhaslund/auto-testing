@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rustfs-performance-suite
+  group: rustfs-shared-functional-tests-v2
   cancel-in-progress: false
 
 defaults:
@@ -116,11 +116,11 @@ jobs:
 
       - name: Admit clean performance fleet
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-scanner-soak.json
           SUITE_ID: ${{ steps.mode.outputs.suite_id }}
-        run: python3 scripts/functional_environment.py enter --suite "${SUITE_ID}"
+        run: bash scripts/prepare_smoke_fleet.sh "${SUITE_ID}"
 
       - name: Run weekly matrix or monthly 24h soak
         id: test

@@ -35,7 +35,7 @@ permissions:
   contents: read
 
 env:
-  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
   RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER || 'azureuser' }}
   RUSTFS_API_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || 'http://rustfs-node1:9000' }}
   RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
@@ -46,7 +46,7 @@ env:
 jobs:
   table-test:
     name: table-test
-    runs-on: smoke-testing
+    runs-on: pf-testing
     timeout-minutes: 60
     steps:
       - name: Checkout repository (for report parser)
@@ -106,10 +106,10 @@ jobs:
 
       - name: Admit clean shared environment
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-table.json
-        run: python3 scripts/functional_environment.py enter --suite table
+        run: bash scripts/prepare_smoke_fleet.sh table
 
       - name: Cleanup environment (before)
         timeout-minutes: 5

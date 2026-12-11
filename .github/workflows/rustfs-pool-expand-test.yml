@@ -87,7 +87,7 @@ env:
   RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
   RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
   RUSTFS_API_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || vars.RUSTFS_RC_ENDPOINT }}
-  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
   RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
   # Package used by the nightly run (workflow_dispatch inputs are empty for
@@ -109,7 +109,7 @@ jobs:
   # Pool expansion owns an independent reusable suite.
   pool-expansion-test:
     name: Pool expansion / decommission test
-    runs-on: smoke-testing
+    runs-on: pf-testing
     # Leave setup and finalizer headroom beyond the default 240-minute test.
     timeout-minutes: 360
     if: ${{ inputs.chain_manifest != '' || (github.event_name == 'workflow_dispatch' && inputs.package_sha256 == '' && inputs.source_sha == '') }}
@@ -162,14 +162,15 @@ jobs:
 
       - name: Admit clean shared environment
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-pool.json
-        run: python3 scripts/functional_environment.py enter --suite pool
+          CLEANUP_BEFORE: ${{ inputs.cleanup_before }}
+        run: bash scripts/prepare_smoke_fleet.sh pool
 
       - name: Cleanup environment (before)
         timeout-minutes: 5
-        if: ${{ inputs.cleanup_before != 'false' }}
+        if: ${{ inputs.cleanup_before != false }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
@@ -721,7 +722,7 @@ jobs:
       - name: Cleanup environment (after)
         id: environment_cleanup
         timeout-minutes: 5
-        if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}
+        if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"

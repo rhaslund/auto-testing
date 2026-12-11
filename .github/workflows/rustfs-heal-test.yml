@@ -49,14 +49,14 @@ env:
   # auto-testing does not define RUSTFS_API_ENDPOINT. An empty --endpoint
   # overrides the script default and pools/list then fails with HTTP 000.
   RUSTFS_API_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || vars.RUSTFS_RC_ENDPOINT || 'http://rustfs-node1:9000' }}
-  RUSTFS_NODES: ${{ secrets.RUSTFS_NODES || vars.RUSTFS_NODES }}
+  RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || secrets.RUSTFS_NODES || vars.RUSTFS_NODES || 'vm000 vm001 vm002 vm003' }}
   RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
 
 jobs:
   heal-test:
-    runs-on: smoke-testing
+    runs-on: pf-testing
     # 90-minute heal run (see the step below) plus setup, report and cleanup.
     timeout-minutes: 120
     # Standalone manual run, or one link of the nightly functional chain
@@ -102,14 +102,15 @@ jobs:
 
       - name: Admit clean shared environment
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-heal.json
-        run: python3 scripts/functional_environment.py enter --suite heal
+          CLEANUP_BEFORE: ${{ inputs.cleanup_before }}
+        run: bash scripts/prepare_smoke_fleet.sh heal
 
       - name: Cleanup environment (before)
         timeout-minutes: 5
-        if: ${{ inputs.cleanup_before != 'false' }}
+        if: ${{ inputs.cleanup_before != false }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
@@ -384,7 +385,7 @@ jobs:
       - name: Cleanup environment (after)
         id: environment_cleanup
         timeout-minutes: 5
-        if: ${{ always() && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}
+        if: ${{ always() && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"

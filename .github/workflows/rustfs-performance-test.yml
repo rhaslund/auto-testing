@@ -1,12 +1,5 @@
 name: RustFS Performance Test
 
-# TEMPORARY DISABLE: the pf-testing environment is broken. Job conditions are
-# forced off so neither Nightly nor a manual dispatch enters that fleet.
-# The workflow file and suite registration stay. To re-enable, restore the
-# commented job conditions below, set this workflow's policy back to "active"
-# in .github/scheduled-validations.json, and uncomment the performance job in
-# rustfs-functional-chain.yml.
-
 on:
   workflow_call:
     inputs:
@@ -14,6 +7,26 @@ on:
         description: Verified candidate and chain attempt from the chain driver
         type: string
         required: true
+      cleanup_before:
+        description: Reset the nodes before the test (DESTROYS existing data/config)
+        type: boolean
+        default: true
+      cleanup_after:
+        description: Reset the nodes after the test (DESTROYS test data/config)
+        type: boolean
+        default: true
+      test_method:
+        type: string
+        default: all
+      object_size:
+        type: string
+        default: all
+      warp_duration:
+        type: string
+        default: 5m
+      warp_concurrency:
+        type: string
+        default: '64'
   workflow_dispatch:
     inputs:
       package_url:
@@ -69,13 +82,9 @@ on:
 permissions:
   contents: read
 
-# Workflow-level so the lock is held through cleanup as well.
+# Performance and functional suites share the same VMSS and lock through cleanup.
 concurrency:
-  # Own group: the performance suite runs on the pf-testing fleet - a fully
-  # separate environment from the smoke-testing fleet the functional suites
-  # use. No shared node, no shared runner: it must never queue behind them
-  # (or block them).
-  group: rustfs-performance-suite
+  group: rustfs-shared-functional-tests-v2
   cancel-in-progress: false
 
 defaults:
@@ -85,8 +94,7 @@ defaults:
 env:
   RUSTFS_ACCESS_KEY: ${{ secrets.RUSTFS_ACCESS_KEY }}
   RUSTFS_SECRET_KEY: ${{ secrets.RUSTFS_SECRET_KEY }}
-  # Performance test uses its own node list (4 nodes); the shared
-  # RUSTFS_NODES secret is used by the 3-node pool-expansion / heal tests.
+  # Performance and functional suites share the same four-node PF VMSS.
   RUSTFS_NODES: ${{ secrets.RUSTFS_PERF_NODES || vars.RUSTFS_PERF_NODES || 'vm000 vm001 vm002 vm003' }}
   RUSTFS_SSH_USER: ${{ secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER }}
   # Package used by the nightly run (workflow_dispatch inputs are empty for
@@ -97,8 +105,7 @@ env:
 
 jobs:
   runner-check:
-    # if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
-    if: false
+    if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -121,10 +128,7 @@ jobs:
       RUSTFS_WARP_SIZES: ${{ inputs.object_size }}
       RUSTFS_WARP_DURATION: ${{ inputs.warp_duration || '5m' }}
       RUSTFS_WARP_CONCURRENCY: ${{ inputs.warp_concurrency || '64' }}
-    # Run on manual dispatch, or when the nightly build completed successfully.
-    # Skipped when nightly failed.
-    # if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
-    if: false
+    if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout chain tooling
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -166,13 +170,14 @@ jobs:
 
       - name: Admit clean shared environment
         id: environment
-        timeout-minutes: 5
+        timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-performance.json
-        run: python3 scripts/functional_environment.py enter --suite performance
+          CLEANUP_BEFORE: ${{ inputs.cleanup_before != false }}
+        run: bash scripts/prepare_smoke_fleet.sh performance
 
       - name: Reset test environment (before)
-        if: ${{ inputs.cleanup_before != 'false' }}
+        if: ${{ inputs.cleanup_before != false }}
         run: |
           chmod +x rustfs_performance_test.sh
           ./rustfs_performance_test.sh --step 1 -y --log-file "${LOG_FILE:-/dev/null}"
@@ -356,7 +361,7 @@ jobs:
 
       - name: Reset test environment (after)
         id: environment_cleanup
-        if: ${{ always() && inputs.cleanup_after != 'false' && steps.environment.outcome == 'success' }}
+        if: ${{ always() && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
         run: |
           ./rustfs_performance_test.sh --step 7 -y --log-file "${LOG_FILE:-/dev/null}"
 
@@ -367,6 +372,10 @@ jobs:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-performance.json
           CLEANUP_OUTCOME: ${{ steps.environment_cleanup.outcome }}
         run: python3 scripts/functional_environment.py finish --suite performance --cleanup-outcome "$CLEANUP_OUTCOME"
+
+      - name: Scale PF fleet to zero
+        if: always()
+        run: bash scripts/prepare_smoke_fleet.sh down
 
       - name: Retain environment ownership and cleanup receipt
         if: ${{ always() }}
