@@ -2046,9 +2046,12 @@ test_s3c305() {
   local bucket="s3c305-b1" scenario key first second expected rc=0
   make_test_file "${TEST_TMP}/s3c305-large" 5242880 || return 1
   make_test_file "${TEST_TMP}/s3c305-small" 1048576 || return 1
+  # Live S3 accepts 64 KiB non-final parts; 65,535 bytes is refused.
+  make_test_file "${TEST_TMP}/s3c305-min" 65536 || return 1
+  make_test_file "${TEST_TMP}/s3c305-below-min" 65535 || return 1
   new_bucket "${bucket}" || return 1
 
-  for scenario in     'out-of-order:large:large:InvalidPartOrder'     'small-non-final:small:large:EntityTooSmall'     'small-final:large:small:'     'small-only:small::'
+  for scenario in     'out-of-order:large:large:InvalidPartOrder'     'below-min-non-final:below-min:large:EntityTooSmall'     'min-non-final:min:large:'     'small-final:large:small:'     'small-only:small::'
   do
     IFS=: read -r key first second expected <<< "${scenario}"
     (

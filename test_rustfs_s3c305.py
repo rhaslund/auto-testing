@@ -38,7 +38,7 @@ assert numbers
 status, code = 200, None
 if numbers != sorted(numbers):
     status, code = 400, "InvalidPartOrder"
-elif any(size < 5 * 1024 * 1024 for size in sizes[:-1]):
+elif any(size < 64 * 1024 for size in sizes[:-1]):
     status, code = 400, "EntityTooSmall"
     if mutation == "accept-non-final":
         status, code = 200, None
@@ -136,10 +136,12 @@ class TestMultipartCompletionContract(unittest.TestCase):
             [(request["key"], request["parts"], request["sizes"], request["status"], request["code"])
              for request in requests],
             [("out-of-order", [2, 1], [5 * MIB, 5 * MIB], 400, "InvalidPartOrder"),
-             ("small-non-final", [1, 2], [MIB, 5 * MIB], 400, "EntityTooSmall"),
+             ("below-min-non-final", [1, 2], [65535, 5 * MIB], 400, "EntityTooSmall"),
+             ("min-non-final", [1, 2], [65536, 5 * MIB], 200, None),
              ("small-final", [1, 2], [5 * MIB, MIB], 200, None),
              ("small-only", [1], [MIB], 200, None)],
         )
+        self.assertIn("min-non-final: assembled bytes match", result.stdout)
         self.assertIn("small-final: assembled bytes match", result.stdout)
         self.assertIn("small-only: assembled bytes match", result.stdout)
 
@@ -148,8 +150,8 @@ class TestMultipartCompletionContract(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 result, requests = self.run_case(mutation)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("small-non-final: expected HTTP 400 with S3 error EntityTooSmall", result.stderr)
-                self.assertEqual(len(requests), 4)
+                self.assertIn("below-min-non-final: expected HTTP 400 with S3 error EntityTooSmall", result.stderr)
+                self.assertEqual(len(requests), 5)
 
     def test_http_200_with_an_embedded_error_is_not_success(self):
         result, _ = self.run_case("embedded-error")
