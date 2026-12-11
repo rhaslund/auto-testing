@@ -144,6 +144,56 @@ aws_run_as() {
                 self.assertEqual((Path(directory) / "steps").read_text().splitlines(), ["bucket-cleanup", "user-cleanup"])
 
 
+class ListBucketsExplicitDenyTest(unittest.TestCase):
+    def test_requires_the_exact_account_level_denial_and_preserves_bucket_access(self):
+        harness = r"""
+set -Eeu -o pipefail
+admin_user_add() { :; }
+admin_user_remove() { echo user-cleanup >> "$TEST_TMP/steps"; }
+admin_policy_add() { :; }
+admin_policy_attach() { :; }
+admin_api() { echo policy-cleanup >> "$TEST_TMP/steps"; }
+admin_api_code() { echo 200; }
+new_bucket() { :; }
+rm_bucket() { echo bucket-cleanup >> "$TEST_TMP/steps"; }
+aws_run_as() {
+  shift 3
+  AWS_CODE=0 AWS_OUT=""
+  case "$2" in
+    list-buckets)
+      if [ "$SCENARIO" != bug-returns-buckets ]; then
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the ListBuckets operation: Access Denied'
+      fi
+      ;;
+    list-objects-v2)
+      if [ "$SCENARIO" = deny-leaks ]; then
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied'
+      fi
+      ;;
+    *) return 99 ;;
+  esac
+}
+"""
+        helpers = "\n".join(shell_function(name) for name in (
+            "assert_admin_ok", "assert_aws_ok", "aws_error_code", "assert_aws_denied",
+            "case_iam_108_list_buckets_explicit_deny",
+        ))
+        for scenario, expected in (("expected", 0), ("bug-returns-buckets", 1), ("deny-leaks", 1)):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["bash", "-c", harness + helpers + "\nif case_iam_108_list_buckets_explicit_deny; then exit 0; else exit 1; fi"],
+                    env={**os.environ, "TEST_TMP": directory, "SCENARIO": scenario},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual(
+                    (Path(directory) / "steps").read_text().splitlines(),
+                    ["bucket-cleanup", "user-cleanup", "policy-cleanup"],
+                )
+
+
 class AdminResponseDiagnosticsTest(unittest.TestCase):
     def test_preserves_json_xml_and_proxy_response_evidence(self):
         responses = [('{"Code":"AccessDenied","RequestId":"body-request"}', ""),

@@ -787,6 +787,34 @@ case_iam_107_attach_detach() {
   admin_user_remove "${user}" >/dev/null
 }
 
+case_iam_108_list_buckets_explicit_deny() {
+  local user="sec108u" secret="sec108secret" bucket="sec108-bucket-$(openssl rand -hex 8)"
+  local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:ListAllMyBuckets"],"Resource":["arn:aws:s3:::*"]},{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::*"]}]}'
+  local out result=0
+  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec108p "${policy}")"; assert_admin_ok 200 "add policy" || {
+    admin_user_remove "${user}" >/dev/null
+    return 1
+  }
+  out="$(admin_policy_attach "${user}" sec108p)"; assert_admin_ok 200 "attach policy" || {
+    admin_user_remove "${user}" >/dev/null
+    admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec108p" >/dev/null
+    return 1
+  }
+  if new_bucket "${bucket}"; then
+    aws_run_as "${user}" "${secret}" -- s3api list-buckets
+    assert_aws_denied "explicit ListAllMyBuckets deny is enforced" AccessDenied || result=1
+    aws_run_as "${user}" "${secret}" -- s3api list-objects-v2 --bucket "${bucket}"
+    assert_aws_ok "bucket-level listing still works" || result=1
+    rm_bucket "${bucket}"
+  else
+    result=1
+  fi
+  admin_user_remove "${user}" >/dev/null
+  admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec108p" >/dev/null
+  return "${result}"
+}
+
 case_iam_109_deny_precedence() {
   local user="sec109u" secret="sec109secret"
   local allow='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec109-bucket"]}]}'
@@ -1402,6 +1430,7 @@ run_security_cases() {
   run_test IAM-105 "builtin readonly policy boundary" case_iam_105_readonly_boundary
   run_test IAM-106 "custom policy CRUD" case_iam_106_custom_policy_crud
   run_test IAM-107 "policy attach/detach (idempotent)" case_iam_107_attach_detach
+  run_test IAM-108 "explicit ListAllMyBuckets deny is enforced" case_iam_108_list_buckets_explicit_deny
   run_test IAM-109 "deny precedence over allow" case_iam_109_deny_precedence
   run_test IAM-113 "access-key bulk listing hides secrets" case_iam_113_access_key_list_hides_secret
   run_test SA-101 "service account create and use" case_sa_101_create_and_use
