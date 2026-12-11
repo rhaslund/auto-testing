@@ -449,6 +449,29 @@ class MultiNodeSpotTests(unittest.TestCase):
         )
         self.assertEqual(build_rustfs_volumes([nodes[0]], 4), "/mnt/rustfs-spot/disk{1...4}")
 
+    def test_cluster_inventory_accepts_an_upgrade_plan_without_a_deployment_candidate(self):
+        inventory = build_cluster_inventory(
+            run_id="upgrade",
+            region=REGION,
+            zone=ZONE,
+            vpc_id=None,
+            vswitch_id=None,
+            security_group_id=None,
+            auto_release_time_utc=None,
+            disks_per_node=4,
+            candidate=None,
+            nodes=[
+                {
+                    "name": "node-1",
+                    "instance_id": "i-upgrade",
+                    "s3_endpoint": "http://172.30.0.11:9000",
+                }
+            ],
+        )
+
+        self.assertEqual(inventory["candidate"], {})
+        self.assertEqual(inventory["topology"], "1x4")
+
     def test_create_instances_waits_for_full_expected_count_on_partial_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             journal = Journal(
