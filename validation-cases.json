@@ -9961,7 +9961,9 @@
           "assertions": [
             "A warm v1 PUT on the four-node fleet acquires the bucket ledger for admission, the commit marker, and settlement exactly once each, correlated by the S3 request ID.",
             "Record all response statuses and RustFS error causes from 64 concurrent single PUTs of 32 MiB each with ample quota. The burst must make progress and return only HTTP 200 or 503.",
-            "A separate one-byte hard quota admits exactly one byte and rejects a subsequent positive-growth PUT without publishing the second object."
+            "A separate one-byte hard quota admits exactly one byte and rejects a subsequent positive-growth PUT without publishing the second object.",
+            "A same-size overwrite under the v1 hard quota returns HTTP 200 and produces no quota-ledger acquisition for its request ID, while a growing control write still records admission, the commit marker, and settlement.",
+            "A same-size overwrite of the seed at the one-byte hard quota is admitted and leaves the single object present."
           ],
           "probes": {
             "sourceCase": "STOR-137",
