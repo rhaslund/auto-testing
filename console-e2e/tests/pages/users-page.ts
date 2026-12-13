@@ -13,7 +13,11 @@ export class UsersPage {
     await expect(addUserButton).toBeVisible();
     await addUserButton.click();
 
-    const dialog = this.page.getByRole("dialog");
+    // The policy selector renders a popover that also exposes role="dialog"
+    // while closed, so scope the create dialog by one of its own fields.
+    const dialog = this.page
+      .getByRole("dialog")
+      .filter({ has: this.page.locator("#new-user-access-key") });
     await expect(dialog).toBeVisible();
     return dialog;
   }

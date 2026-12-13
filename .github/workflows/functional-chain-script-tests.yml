@@ -12,6 +12,7 @@ on:
       - scripts/functional_chain_health.py
       - scripts/functional_environment.py
       - scripts/prepare_functional_package.py
+      - scripts/prepare_smoke_fleet.sh
       - scripts/prepare_retained_validation_recovery.py
       - scripts/resolve_functional_candidate.py
       - scripts/retain_validation_evidence.py
@@ -31,6 +32,7 @@ on:
       - scripts/functional_chain_health.py
       - scripts/functional_environment.py
       - scripts/prepare_functional_package.py
+      - scripts/prepare_smoke_fleet.sh
       - scripts/prepare_retained_validation_recovery.py
       - scripts/resolve_functional_candidate.py
       - scripts/retain_validation_evidence.py
@@ -50,6 +52,8 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
+      - name: Validate smoke VMSS preparation helper
+        run: bash -n scripts/prepare_smoke_fleet.sh
       - name: Test dispatch payload and package staging
         run: python3 -m unittest test_functional_dispatch.py test_prepare_functional_package.py
         working-directory: scripts

@@ -18,9 +18,17 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
 try:
+    from .heal_timeout_followup import (
+        HEAL_ROOT_PATH, poll_until_terminal, signed_request, verify_heal_start_response, verify_timeout_status_response,
+    )
     from .validation_heal.heal_probe import payload, require, save
+    from .validation_heal.replacement import STATUS_PATH, generation
 except ImportError:
+    from heal_timeout_followup import (
+        HEAL_ROOT_PATH, poll_until_terminal, signed_request, verify_heal_start_response, verify_timeout_status_response,
+    )
     from validation_heal.heal_probe import payload, require, save
+    from validation_heal.replacement import STATUS_PATH, generation
 
 
 LABEL = 'org.rustfs.auto-testing.node-replacement'
@@ -114,10 +122,11 @@ def reconstruction_sources(drives, parity):
 
 
 class Case:
-    def __init__(self, image, artifacts, timeout, drives=4, target=2, layout='subdirectory'):
+    def __init__(self, image, artifacts, timeout, drives=4, target=2, layout='subdirectory', *, zero_heal_task_timeout=False):
         self.image_ref, self.artifacts, self.timeout = image, artifacts, timeout
         self.drives, self.target, self.layout = drives, target - 1, layout
         self.parity = 2 if drives == 1 else 4
+        self.zero_heal_task_timeout = zero_heal_task_timeout
         self.run_id = 'nr-' + secrets.token_hex(6)
         self.network = self.run_id
         self.containers, self.volumes = [], []
@@ -325,6 +334,47 @@ class Case:
                 raise ValueError('automatic replacement repair deadline exceeded; see repair-deadline evidence')
             time.sleep(2)
 
+    def observe_admin_deadline(self, name):
+        port = int(self.endpoint(name).rsplit(':', 1)[1])
+        body = b'{"recursive":true,"scanMode":2}'
+        status, response = signed_request(port, self.access, self.secret, 'POST', HEAL_ROOT_PATH, body=body)
+        token = verify_heal_start_response(status, response)
+        status, response = poll_until_terminal(port, self.access, self.secret, token)
+        receipt = verify_timeout_status_response(status, response)
+        self.record('admin-heal-deadline', {'taskId': token, 'execution': receipt['outcome']['execution']})
+        self.assertions['adminHealDeadlineObserved'] = True
+
+    def wait_verified_generation(self, observer, target, earliest):
+        port = int(self.endpoint(observer).rsplit(':', 1)[1])
+        deadline = time.monotonic() + self.timeout
+        original, previous = None, None
+        while True:
+            status, response = signed_request(port, self.access, self.secret, 'GET', STATUS_PATH)
+            body = json.loads(response)
+            cluster = body.get('cluster', {})
+            require(status == 200 and body.get('contractVersion') == 2
+                    and body.get('scope') == 'cluster_survivor_disks'
+                    and type(cluster.get('definitive')) is bool and isinstance(cluster.get('records'), list),
+                    'replacement status is unavailable or incompatible')
+            if cluster != previous:
+                self.record('replacement-generation', cluster)
+                previous = cluster
+            records = cluster['records']
+            if cluster['definitive'] and records:
+                pending = records
+                if len(records) == 1 and isinstance(records[0], dict) and records[0].get('state') == 'incomplete':
+                    reason = records[0].get('reason')
+                    require(isinstance(reason, str) and reason.strip(), 'incomplete replacement has no failure reason')
+                    # Bind the incomplete observation using the unfinished-state validation.
+                    # Only the original, unmodified response can certify completion below.
+                    pending = [{**records[0], 'state': 'running', 'reason': None}]
+                original = generation(pending, target, earliest, original=original)
+                if records[0]['state'] == 'completed':
+                    self.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'] = True
+                    return
+            require(time.monotonic() < deadline, 'automatic replacement has no verified completion')
+            time.sleep(1)
+
     def health_snapshot(self, names, label):
         opener = build_opener(ProxyHandler({}))
         for name in names:
@@ -414,6 +464,8 @@ class Case:
                       'RUSTFS_SCANNER_ENABLED': 'true', 'RUSTFS_HEAL_INTERVAL_SECS': '5',
                       'RUSTFS_UNSAFE_BYPASS_DISK_CHECK': 'false', 'MINIO_CI': 'false',
                       'RUSTFS_OBS_LOGGER_LEVEL': 'info', 'RUST_LOG': 'info', 'RUSTFS_OBS_LOG_DIRECTORY': '/backing/logs'}
+            if self.zero_heal_task_timeout:
+                config['RUSTFS_HEAL_TASK_TIMEOUT_SECS'] = '0'
             output.write('\n'.join(f'{key}={value}' for key, value in config.items()) + '\n')
         self.resources()
         self.docker('network', 'create', '--label', f'{LABEL}={self.run_id}', self.network)
@@ -422,12 +474,18 @@ class Case:
         mounts = {name: self.record('xfs-mounts', {'node': name, 'mounts': self.node(name, 'mounts')})['mounts'] for name in names}
         require(len({row['uuid'] for rows in mounts.values() for row in rows}) == self.drives * 4,
                 'XFS filesystem identities are shared or missing')
+        if self.zero_heal_task_timeout:
+            require(all(row.get('endpointIsMountpoint') is True for rows in mounts.values() for row in rows),
+                    'the zero-timeout case requires exact endpoint mountpoints for generation admission')
         self.record('candidate-binary', self.node(names[0], 'identity'))
         for name in names:
             state = self.record('runtime', {'node': name, **self.node(name, 'state')})
             observed = state['observedEnvironment']
             require(observed.get('RUSTFS_UNSAFE_BYPASS_DISK_CHECK') == 'false' and observed.get('MINIO_CI') == 'false',
                     'the actual service process enabled disk-check bypass')
+            if self.zero_heal_task_timeout:
+                require(observed.get('RUSTFS_HEAL_TASK_TIMEOUT_SECS') == '0',
+                        'the actual service process did not inherit the zero heal task timeout')
         self.phase = 'baseline'
         self.s3(names[0]).create_bucket(Bucket=self.bucket)
         self.write(names[0], 'before-outage', small=100)
@@ -451,6 +509,7 @@ class Case:
         empty = self.record('replacement-empty', self.node(replacement, 'reset'))
         require(empty['empty'] is True and empty['mounts'] == mounts[replacement], 'replacement changed XFS mounts or retained data')
         require(all(not files for files in self.scenes(replacement)), 'replacement endpoints are not empty')
+        earliest = int(time.time())
         self.start([replacement], repair=True)
         self.phase = 'rejoin'
         new_process = self.record('replacement-process', self.node(replacement, 'state'))
@@ -462,6 +521,10 @@ class Case:
         self.health_snapshot(names, 'rejoined-health')
         self.phase = 'repair'
         try:
+            if self.zero_heal_task_timeout:
+                target_endpoint = f'http://node{self.target + 1}:9000/data/rustfs1/mnmd'
+                self.wait_verified_generation(survivors[0], target_endpoint, earliest)
+                self.observe_admin_deadline(survivors[0])
             self.wait_repair(replacement, large, reference)
         except ValueError:
             # Preserve the failed physical verdict even if survivor-backed
@@ -590,7 +653,10 @@ def main():
     parser.add_argument('--timeout', type=int, default=300)
     parser.add_argument('--drives-per-node', type=int, choices=(1, 4), default=4)
     parser.add_argument('--target-node', type=int, choices=(1, 2, 3, 4), default=2)
-    parser.add_argument('--endpoint-layout', choices=('subdirectory', 'mountpoint'), default='subdirectory')
+    parser.add_argument('--endpoint-layout', choices=('subdirectory', 'mountpoint'),
+                        help='defaults to mountpoint for --zero-heal-task-timeout, subdirectory otherwise')
+    parser.add_argument('--zero-heal-task-timeout', action='store_true',
+                        help='prove a verified 4x1 replacement despite the expired generic heal task timeout')
     parser.add_argument('--cleanup', action='store_true')
     args = parser.parse_args()
     if args.cleanup:
@@ -598,12 +664,17 @@ def main():
         print(json.dumps({'cleanup': 'FAIL' if failures else 'PASS', 'failures': failures}))
         return bool(failures)
     require(args.image and 10 <= args.timeout <= 1800, 'image and a 10..1800 second timeout are required')
+    layout = args.endpoint_layout or ('mountpoint' if args.zero_heal_task_timeout else 'subdirectory')
+    if args.zero_heal_task_timeout and (args.drives_per_node != 1 or layout != 'mountpoint'):
+        parser.error('--zero-heal-task-timeout requires one drive per node and the mountpoint layout')
     args.artifacts_dir.mkdir(parents=True, exist_ok=False)
-    case = Case(args.image, args.artifacts_dir.resolve(), args.timeout, args.drives_per_node, args.target_node, args.endpoint_layout)
-    result = {'caseId': 'node-replacement-xfs', 'verdict': 'RUNNING', 'cleanup': 'PENDING',
+    case = Case(args.image, args.artifacts_dir.resolve(), args.timeout, args.drives_per_node, args.target_node,
+                layout, zero_heal_task_timeout=args.zero_heal_task_timeout)
+    case_id = 'node-replacement-xfs-admin-deadline' if args.zero_heal_task_timeout else 'node-replacement-xfs'
+    result = {'caseId': case_id, 'verdict': 'RUNNING', 'cleanup': 'PENDING',
               'topology': f'4x{args.drives_per_node}', 'targetNode': args.target_node,
               'storage': 'independent loop-backed XFS filesystems',
-              'endpointLayout': args.endpoint_layout, 'unsafeBypassDiskCheck': False, 'minioCI': False}
+              'endpointLayout': layout, 'unsafeBypassDiskCheck': False, 'minioCI': False}
     def interrupted(signum, frame):
         raise KeyboardInterrupt(f'signal {signum}')
     signal.signal(signal.SIGTERM, interrupted)

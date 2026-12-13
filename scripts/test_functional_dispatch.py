@@ -183,22 +183,27 @@ class DispatchContractTests(unittest.TestCase):
         plan = select_plan(load_registry(), "nightly", "", "repository_dispatch")
         self.assertIn("upgrade", plan["suites"])
         self.assertIn("validation-cases", plan["suites"])
-        self.assertNotIn("performance", plan["suites"])
+        self.assertIn("performance", plan["suites"])
         self.assertNotIn("performance", plan["optional_suites"])
-        self.assertEqual(workflow_entry(".github/workflows/rustfs-performance-test.yml")["policy"], "disabled")
+        self.assertEqual(workflow_entry(".github/workflows/rustfs-performance-test.yml")["policy"], "active")
         with self.assertRaises(ValueError):
             select_plan(load_registry(), "nightly", "s3", "repository_dispatch")
-        with self.assertRaises(ValueError):
-            select_plan(load_registry(), "nightly", "performance", "workflow_dispatch")
 
-    def test_disabled_performance_is_not_required_in_aggregate_needs(self):
+    def test_performance_and_functional_scopes_are_independently_selectable(self):
+        performance = select_plan(load_registry(), "nightly", "performance", "workflow_dispatch")
+        self.assertEqual(performance["suites"], ["performance"])
+        functional = select_plan(load_registry(), "nightly", "functional", "workflow_dispatch")
+        self.assertNotIn("performance", functional["suites"])
+        self.assertIn("upgrade", functional["suites"])
+        self.assertTrue(functional["suites"])
+
+    def test_nightly_performance_is_required_in_aggregate_needs(self):
         plan = select_plan(load_registry(), "nightly", "", "repository_dispatch")
         needs = {name: {"result": "skipped"} for name in plan["suites"]}
         with self.assertRaises(ValueError) as caught:
             aggregate({"schema": 1}, Path("/tmp/chain-evidence-absent"), needs, plan=plan)
         message = str(caught.exception)
-        self.assertIn("skipped without preflight permission", message)
-        self.assertNotIn("performance", message)
+        self.assertIn("performance", message)
         omitted = {name: {"result": "success"} for name in plan["suites"] if name != "validation-cases"}
         with self.assertRaises(ValueError) as missing:
             aggregate({"schema": 1}, Path("/tmp/chain-evidence-absent"), omitted, plan=plan)
@@ -286,16 +291,48 @@ class DispatchContractTests(unittest.TestCase):
         self.assertNotIn("\n  workflow_run:\n", chain)
         self.assertIn("performance_ready == 'online'", chain)
         self.assertIn("validation-cases:", chain)
-        self.assertIsNone(re.search(r"(?m)^  performance:\s*$", chain))
-        self.assertIn("\n  # performance:\n", chain)
+        self.assertIsNotNone(re.search(r"(?m)^  performance:\s*$", chain))
+        self.assertNotIn("\n  # performance:\n", chain)
         self.assertNotIn("repository: rustfs/auto-testing", chain)
         heal = (WORKFLOWS / "rustfs-heal-test.yml").read_text()
         self.assertIn("http://rustfs-node1:9000", heal)
         self.assertNotIn('--endpoint "${{ env.RUSTFS_API_ENDPOINT }}"', heal)
         self.assertIn('ENDPOINT="${RUSTFS_API_ENDPOINT:-http://rustfs-node1:9000}"', heal)
         performance = (WORKFLOWS / "rustfs-performance-test.yml").read_text()
-        self.assertIn("if: false", performance)
-        self.assertIn("pf-testing environment is broken", performance)
+        self.assertIn("runs-on: pf-testing", performance)
+        self.assertIn("bash scripts/prepare_smoke_fleet.sh performance", performance)
+        self.assertIn("bash scripts/prepare_smoke_fleet.sh down", performance)
+        fleet_helper = (ROOT / "scripts/prepare_smoke_fleet.sh").read_text()
+        self.assertIn('resource_group="RUSTFS-PF-RG"', fleet_helper)
+        self.assertIn('vmss_name="RustFS-PF"', fleet_helper)
+        self.assertIn("new-capacity 0", fleet_helper)
+        self.assertIn("test_scope", chain)
+        self.assertIn("options: [all, performance, functional]", chain)
+        self.assertIn("needs: [prepare, performance]", chain)
+        self.assertIn("group: rustfs-shared-functional-tests-v2", performance)
+        self.assertIn("bash scripts/prepare_smoke_fleet.sh scanner-perf-gate",
+                      (WORKFLOWS / "rustfs-scanner-perf-gate.yml").read_text())
+        self.assertIn('bash scripts/prepare_smoke_fleet.sh "${SUITE_ID}"',
+                      (WORKFLOWS / "rustfs-scanner-soak.yml").read_text())
+        smoke_suites = {
+            "rustfs-upgrade-test.yml": "upgrade",
+            "rustfs-s3-compat-test.yml": "s3",
+            "rustfs-kms-test.yml": "kms",
+            "rustfs-tier-test.yml": "tier",
+            "rustfs-storage-test.yml": "storage",
+            "rustfs-heal-test.yml": "heal",
+            "rustfs-pool-expand-test.yml": "pool",
+            "rustfs-security-test.yml": "security",
+            "rustfs-replication-test.yml": "replication",
+            "rustfs-fault-tolerance-test.yml": "fault-tolerance",
+            "rustfs-table-test.yml": "table",
+            "rustfs-validation-cases.yml": "validation-cases",
+            "rustfs-scanner-all-in-one.yml": "scanner-all-in-one",
+        }
+        for workflow, suite in smoke_suites.items():
+            text = (WORKFLOWS / workflow).read_text()
+            self.assertIn(f"bash scripts/prepare_smoke_fleet.sh {suite}", text, workflow)
+            self.assertIn("runs-on: pf-testing", text, workflow)
         sweep = (WORKFLOWS / "rustfs-validation-sweep.yml").read_text()
         self.assertIn("select_validation_cases.py", sweep)
         self.assertIn("group: rustfs-shared-functional-tests-v2", sweep)
@@ -308,9 +345,9 @@ class DispatchContractTests(unittest.TestCase):
         security = (WORKFLOWS / "rustfs-security-test.yml").read_text()
         self.assertIn("repository: rustfs/rustfs", security)
         self.assertIn("oidc_keycloak_live.sh", security)
-        self.assertIn("runs-on: smoke-testing", (WORKFLOWS / "rustfs-upgrade-test.yml").read_text())
+        self.assertIn("runs-on: pf-testing", (WORKFLOWS / "rustfs-upgrade-test.yml").read_text())
         self.assertIn("group: rustfs-shared-functional-tests-v2", (WORKFLOWS / "rustfs-heal-test.yml").read_text())
-        self.assertIn("group: rustfs-performance-suite", (WORKFLOWS / "rustfs-performance-test.yml").read_text())
+        self.assertIn("group: rustfs-shared-functional-tests-v2", (WORKFLOWS / "rustfs-performance-test.yml").read_text())
 
 
 if __name__ == "__main__":
