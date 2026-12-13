@@ -11589,7 +11589,8 @@
           ],
           "assertions": [
             "TBL-101 executes the existing isolated table catalog procedure.",
-            "The procedure preserves its response, state, cleanup, and failure assertions and writes diagnostic evidence."
+            "The procedure preserves its response, state, cleanup, and failure assertions and writes diagnostic evidence.",
+            "The PyIceberg procedure also creates a v1 table and upgrades it to v2 while appending in the same transaction; the reloaded table must report format-version 2, last-sequence-number 1, and the appended rows."
           ],
           "probes": {
             "sourceCase": "TBL-101",
