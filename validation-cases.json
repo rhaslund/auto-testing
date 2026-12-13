@@ -11645,7 +11645,8 @@
             "admin-api"
           ],
           "assertions": [
-            "TBL-106 executes the existing isolated table catalog procedure.",
+            "TBL-106 checks both catalog prefixes for HTTP 401 and NotAuthorizedException when credentials expire or the access key is unknown.",
+            "S3 returns HTTP 400 ExpiredToken for the expired session and HTTP 403 InvalidAccessKeyId for the unknown key.",
             "The procedure preserves its response, state, cleanup, and failure assertions and writes diagnostic evidence."
           ],
           "probes": {

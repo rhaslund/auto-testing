@@ -20,6 +20,8 @@ on:
       - rustfs_pool_expand.sh
       - test_validation_replication.py
       - test_rustfs_replication.py
+      - scripts/replica_delete_marker_redelivery.py
+      - test_replica_delete_marker_redelivery.py
       - scripts/validation_replication/**
       - test_validation_heal.py
       - test_validation_heal*.py
@@ -95,6 +97,7 @@ on:
       - rustfs-kms-test.sh
       - rustfs-security-test.sh
       - rustfs-table-test.sh
+      - scripts/table_catalog_credential_errors.py
       - rustfs-upgrade-test.sh
       - scripts/validation_topology.py
       - test_source_procedure_catalog.py
@@ -121,6 +124,8 @@ on:
       - rustfs_pool_expand.sh
       - test_validation_replication.py
       - test_rustfs_replication.py
+      - scripts/replica_delete_marker_redelivery.py
+      - test_replica_delete_marker_redelivery.py
       - scripts/validation_replication/**
       - test_validation_heal.py
       - test_validation_heal*.py
@@ -196,6 +201,7 @@ on:
       - rustfs-kms-test.sh
       - rustfs-security-test.sh
       - rustfs-table-test.sh
+      - scripts/table_catalog_credential_errors.py
       - rustfs-upgrade-test.sh
       - scripts/validation_topology.py
       - test_source_procedure_catalog.py
@@ -224,7 +230,7 @@ jobs:
             sudo apt-get install --no-install-recommends -y nftables
           fi
       - run: python3 -B -m unittest discover -s . -p 'test_validation_*.py' -v
-      - run: python3 -B -m unittest -v test_rustfs_replication.py
+      - run: python3 -B -m unittest -v test_rustfs_replication.py test_replica_delete_marker_redelivery.py
       - run: python3 -B -m unittest -v test_source_procedure_catalog.py test_source_test_migration_inventory.py
       - run: python3 -B scripts/validation_heal/matrix.py check
       - run: bash -n scripts/run_validation_case.sh scripts/validation_heal/run_case.sh scripts/validation_oidc/run_case.sh

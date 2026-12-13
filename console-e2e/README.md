@@ -13,9 +13,37 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-IAM-001` | Create an IAM user |
 | `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
 | `CONSOLE-KMS-001` | Configure Local KMS, start the service, and create a key |
+| `CONSOLE-SITE-001` | Show the site replication setup state and validate required remote-site fields |
+| `CONSOLE-SITE-002` | Add a remote site with ILM expiry replication enabled |
+| `CONSOLE-SITE-003` | Show configured peers, health, replicated scope, and controls |
+| `CONSOLE-SITE-004` | Validate and submit a peer endpoint change |
+| `CONSOLE-SITE-005` | Confirm before removing a peer site |
+| `CONSOLE-SITE-006` | Start resync for a remote peer |
+| `CONSOLE-SITE-007` | Confirm before disabling group-wide ILM expiry replication |
+| `CONSOLE-TIER-001` | Render the tier empty state and toolbar actions |
+| `CONSOLE-TIER-002` | List tiers and refresh the configuration request |
+| `CONSOLE-TIER-003` | Validate the tier name and create an S3 tier |
+| `CONSOLE-TIER-004` | Create a GCS tier from the credentials JSON variant |
+| `CONSOLE-TIER-005` | Keep the tier form open and show a backend creation error |
+| `CONSOLE-TIER-006` | Validate and submit a tier key update |
+| `CONSOLE-TIER-007` | Confirm before deleting a tier |
+| `CONSOLE-TABLE-001` | Render the S3 Tables empty state when no buckets exist |
+| `CONSOLE-TABLE-002` | Enable an existing bucket as a table bucket |
+| `CONSOLE-TABLE-003` | Create a namespace in an enabled table bucket |
+| `CONSOLE-TABLE-004` | Create a table in the selected namespace |
+| `CONSOLE-TABLE-005` | Create a view in the selected namespace |
+| `CONSOLE-TABLE-006` | Report a table catalog configuration failure |
+| `CONSOLE-TABLE-007` | Confirm and drop a table from the detail view |
 
 All cases use the `@console` and `@environment:local` Playwright tags. Each test
 logs in through a shared fixture and uses unique test data.
+
+The site replication, tiered storage, and S3 Tables cases intercept the admin,
+catalog, and S3 ListBuckets responses with Playwright routes. The CI runtime is
+a single-node deployment with no remote peers, external tier targets, or
+pre-created Iceberg catalog, so interception keeps multi-site, multi-tier, and
+catalog states deterministic while the real console UI, routing, validation,
+permission checks, and user feedback remain under test.
 
 ## Local usage
 

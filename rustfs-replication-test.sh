@@ -766,6 +766,7 @@ run_all_bucket_tests() {
   run_test REP-109 "PeerTargetVisibility"               test_rep109
   run_test REP-110 "DeleteReplicatedEndState"           test_rep110
   run_test REP-111 "ExistingObjectsLateVersioning"      test_rep111
+  run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
 }
 
 test_rep101() {
@@ -1072,6 +1073,20 @@ test_rep111() {
   rm_bucket_force site2 rep111-dst
 }
 
+test_rep114() {
+  # A source re-sends a delete-marker creation when the response is lost
+  # after the target committed it. The target must keep the marker on every
+  # delivery: removing it on the retry leaves the key deleted on the source
+  # and readable on the target. REP-105 and REP-110 deliver each marker once,
+  # so this case plays the source's request against the target directly.
+  # REP-112 and REP-113 live in scripts/storage_enterprise_regressions.py.
+  # Any helper failure is a FAIL; exit status 2 would read as UNSUPPORTED.
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
+    python3 "${SCRIPT_DIR}/scripts/replica_delete_marker_redelivery.py" \
+      --endpoint "${SITE2_ENDPOINT}" --case REP-114 \
+    || return 1
+}
+
 # ==================== Site replication test cases ====================
 
 run_all_site_tests() {
@@ -1352,6 +1367,7 @@ main() {
   need_cmd cmp "byte comparison"
   need_cmd timeout "bounded convergence requests"
   need_cmd openssl "OpenSSL (SigV4 signing)"
+  need_cmd python3 "Python 3 (REP-114 replica request helper)"
   confirm "This DESTROYS existing rustfs data/config on: ${NODES[*]}"
   log "nodes: ${NODES[*]}  package: $(resolve_package_url)  suites: ${SELECTED_SUITES[*]}"
 

@@ -157,6 +157,24 @@ jobs:
             echo ""
             echo "## Per-probe results"
             echo ""
+            echo "| Case | Status | Verdict | Detail |"
+            echo "| --- | --- | --- | --- |"
+            if [ -s "${RESULTS_FILE}" ]; then
+              jq -r '
+                ((.cases // [])[] |
+                  "| \(.case_id | gsub("[|]"; "&#124;")) | " +
+                  (if .verdict == "pass" then "PASS"
+                   elif .verdict == "known-divergence" then "UNSUPPORTED"
+                   elif .verdict == "UNEXPECTED" or .verdict == "HARNESS_ERROR" then "FAIL"
+                   else "INCOMPLETE" end) +
+                  " | \(.verdict | gsub("[|]"; "&#124;")) | \(.detail // "" | gsub("[\\r\\n]+"; " ") | gsub("[|]"; "&#124;")) |"),
+                ((.missing_cases // [])[] |
+                  "| \(. | gsub("[|]"; "&#124;")) | NOT_RUN | missing | case result was not recorded |")
+              ' "${RESULTS_FILE}"
+            else
+              echo "| - | NOT_RUN | missing | results.json was not produced |"
+            fi
+            echo ""
             echo '```'
             grep -E '^FT-(CASE|COMPLETE|SUMMARY|REPORT)' "${LOG_FILE}" || echo "(no FT-CASE lines found)"
             echo '```'
@@ -196,6 +214,17 @@ jobs:
             .counts.unexpected == ([.cases[] | select(.verdict == "UNEXPECTED")] | length) and
             .counts.known_divergence == ([.cases[] | select(.verdict == "known-divergence")] | length)
           ' "${RESULTS_FILE}" >/dev/null
+
+      - name: Publish daily functional report
+        if: ${{ always() }}
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: ${{ runner.temp }}/rustfs-fault-tolerance-matrix-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+          SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
+          SUITE: fault-tolerance-matrix
+        run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
 
       - name: Upload test logs & evidence
         timeout-minutes: 2

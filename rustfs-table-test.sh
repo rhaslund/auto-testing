@@ -531,7 +531,9 @@ test_tbl106() {
   local code
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "${API_ENDPOINT}${REST_PATH}/v1/config")"
   case "${code}" in 401|403) : ;; *) echo "unauthenticated config returned ${code} (want 401 or 403)"; return 1 ;; esac
-  return 0
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
+    python3 "${SCRIPT_DIR}/scripts/table_catalog_credential_errors.py" --endpoint "${API_ENDPOINT}" --region "${REGION}" \
+    --rest-path "${REST_PATH}" --compat-path "${COMPAT_PATH}"
 }
 
 # ==================== TBL-107: list isolation on table buckets ====================

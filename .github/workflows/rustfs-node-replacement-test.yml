@@ -13,6 +13,10 @@ on:
         default: '4'
         type: choice
         options: ['4', '1']
+      zero_heal_task_timeout:
+        description: Verify replacement with the generic heal deadline expired (requires one disk per node)
+        default: false
+        type: boolean
 
 concurrency:
   group: rustfs-node-replacement-xfs
@@ -28,6 +32,7 @@ jobs:
     env:
       REPLACEMENT_RELEASE: ${{ inputs.release }}
       REPLACEMENT_DRIVES: ${{ inputs.drives_per_node }}
+      REPLACEMENT_ZERO_HEAL_TIMEOUT: ${{ inputs.zero_heal_task_timeout }}
       REPLACEMENT_IMAGE: rustfs-node-replacement-xfs:ci
       REPLACEMENT_ARTIFACTS: ${{ github.workspace }}/node-replacement-evidence
     steps:
@@ -45,11 +50,15 @@ jobs:
           --out "${RUNNER_TEMP}/node-replacement-build"
           --tag "${REPLACEMENT_IMAGE}"
       - name: Replace failed node and verify reconstructed shards
-        run: >-
-          python3 -B scripts/node_replacement.py
-          --image "${REPLACEMENT_IMAGE}"
-          --artifacts-dir "${REPLACEMENT_ARTIFACTS}"
-          --drives-per-node "${REPLACEMENT_DRIVES}"
+        run: |
+          extra=()
+          if [[ "${REPLACEMENT_ZERO_HEAL_TIMEOUT}" == true ]]; then
+            extra+=(--zero-heal-task-timeout)
+          fi
+          python3 -B scripts/node_replacement.py \
+            --image "${REPLACEMENT_IMAGE}" \
+            --artifacts-dir "${REPLACEMENT_ARTIFACTS}" \
+            --drives-per-node "${REPLACEMENT_DRIVES}" "${extra[@]}"
       - name: Recover run resources after interruption
         if: ${{ always() }}
         run: |
