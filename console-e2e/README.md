@@ -13,6 +13,7 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-IAM-001` | Create an IAM user |
 | `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
 | `CONSOLE-KMS-001` | Configure Local KMS, start the service, and create a key |
+| `CONSOLE-OIDC-001` | Configure and validate a Keycloak OIDC provider through the Console |
 | `CONSOLE-SITE-001` | Show the site replication setup state and validate required remote-site fields |
 | `CONSOLE-SITE-002` | Add a remote site with ILM expiry replication enabled |
 | `CONSOLE-SITE-003` | Show configured peers, health, replicated scope, and controls |
@@ -37,6 +38,12 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 
 All cases use the `@console` and `@environment:local` Playwright tags. Each test
 logs in through a shared fixture and uses unique test data.
+
+The Keycloak settings case mocks OIDC validation and persistence responses, so it
+checks the Console form and submitted configuration without requiring a live
+Keycloak server. It follows the documented issuer URL, confidential client,
+`openid,profile,email` scopes, callback URL, and flat `groups` claim setup; it
+does not test the external Keycloak login and callback flow.
 
 The site replication, tiered storage, and S3 Tables cases intercept the admin,
 catalog, and S3 ListBuckets responses with Playwright routes. The CI runtime is

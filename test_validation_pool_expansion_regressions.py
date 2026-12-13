@@ -487,6 +487,9 @@ class _PartitionDeleteRecoveryCluster:
         settle_polls_required: int = 2,
         status_endpoint: str = "/background-heal/status",
         logs_by_node: dict[int, str] | None = None,
+        inject_503_on_delete_objects: bool = False,
+        inject_503_on_writer_put: bool = False,
+        write_quorum_profile: gate.PoolSpec | None = None,
     ):
         self.evidence = evidence
         self.nodes = nodes
@@ -498,6 +501,9 @@ class _PartitionDeleteRecoveryCluster:
         self.buckets: dict[str, dict[str, bytes]] = {}
         self.pending_residue: dict[str, set[str]] = {}
         self.raw_residue_dirs: dict[str, Path] = {}
+        self.inject_503_on_delete_objects = inject_503_on_delete_objects
+        self.inject_503_on_writer_put = inject_503_on_writer_put
+        self.write_quorum_profile = write_quorum_profile
         self.spurious_409_on_storm_delete = spurious_409_on_storm_delete
         self.delete_bucket_delay_seconds = delete_bucket_delay_seconds
         self.allow_destructive_nonempty_delete = allow_destructive_nonempty_delete
@@ -589,7 +595,7 @@ class _PartitionDeleteRecoveryCluster:
             if path != self.status_endpoint:
                 return 404, {"error": f"endpoint {method} {path} not configured"}
             st = self.status_by_node[node]
-            if self.healed_once and self.storm_deleted:
+            if self.healed_once and (self.storm_deleted or self.write_quorum_profile is not None):
                 self._post_heal_polls[node] += 1
                 poll_no = self._post_heal_polls[node]
                 if node in self.spin_failed_on_delete_by_node and poll_no == 1:
@@ -637,12 +643,26 @@ class _PartitionDeleteRecoveryCluster:
 
             def put_object(self, Bucket, Key, Body):
                 with parent._lock:
-                    parent.buckets.setdefault(Bucket, {})[Key] = Body
+                    bucket_map = parent.buckets.setdefault(Bucket, {})
+                    if parent.inject_503_on_writer_put and Key.startswith("writers/") and Key in bucket_map:
+                        raise _client_error(503, "ServiceUnavailable", "Lock timeout during concurrent bulk delete")
+                    bucket_map[Key] = Body
                     parent.events.append(("put_object", node, Bucket, Key, len(Body), sorted(parent.stopped)))
                 return {}
 
             def delete_object(self, Bucket, Key):
                 with parent._lock:
+                    if parent.write_quorum_profile is not None and parent.stopped:
+                        quorums = gate.compute_degraded_set_quorums(parent.write_quorum_profile)
+                        per_node = (parent.write_quorum_profile.drives + parent.write_quorum_profile.set_count - 1) // parent.write_quorum_profile.set_count
+                        online_drives = max(0, quorums["stripeWidth"] - len(parent.stopped) * per_node)
+                        if online_drives < quorums["writeQuorum"]:
+                            parent.pending_residue.setdefault(Bucket, set()).add(Key)
+                            for peer in parent.nodes:
+                                if peer not in parent.stopped:
+                                    parent.status_by_node[peer]["pending_keys"] += 1
+                                    parent.status_by_node[peer]["waiting_quorum"] += 1
+                            raise _client_error(503, "XMinioWriteQuorum", "Storage write quorum not reached for degraded delete")
                     parent.buckets.setdefault(Bucket, {}).pop(Key, None)
                     if parent.stopped or parent.healed_once:
                         parent.pending_residue.setdefault(Bucket, set()).add(Key)
@@ -653,6 +673,20 @@ class _PartitionDeleteRecoveryCluster:
                                     parent.status_by_node[peer]["waiting_quorum"] += 1
                     parent.events.append(("delete_object", node, Bucket, Key, sorted(parent.stopped)))
                 return {}
+
+            def delete_objects(self, Bucket, Delete):
+                with parent._lock:
+                    objects = Delete.get("Objects", [])
+                    parent.events.append(("delete_objects", node, Bucket, len(objects)))
+                    if parent.inject_503_on_delete_objects:
+                        raise _client_error(503, "ServiceUnavailable", "Bulk delete lock contention")
+                    deleted = []
+                    store = parent.buckets.setdefault(Bucket, {})
+                    for entry in objects:
+                        key = entry["Key"]
+                        store.pop(key, None)
+                        deleted.append({"Key": key})
+                    return {"Deleted": deleted, "Errors": []}
 
             def get_object(self, Bucket, Key):
                 with parent._lock:
@@ -2268,6 +2302,122 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
         cases_fail, _ = run_simulated_gate(spurious_409=True)
         self.assertFalse(cases_fail["4x4-to-4x4-hot"]["pass"])
         self.assertIn("Bug #22C", cases_fail["4x4-to-4x4-hot"]["error"])
+
+    # ------------------------------------------------------------------
+    # rustfs/rustfs#9991 Round-4: Multi-Pool Bulk-Delete Lock-Windowing &
+    # Degraded-Set Heal Delete-Recovery Quorum Invariant
+    # ------------------------------------------------------------------
+
+    def test_issue_9991_multi_pool_post_expand_bulk_delete_lock_windowing_and_zero_503(self):
+        # Verify proportional 32..96-key lock windows and zero HTTP 503 under concurrent
+        # PutObject writers across healthy multi-pool topologies post-expansion.
+        for scenario_name, key_count in (("4x4-to-4x4", 128), ("3x2-to-3x2", 160), ("4x4-to-8x8-to-12x4", 256)):
+            scenario = gate.SCENARIOS_BY_NAME[scenario_name]
+            nodes = tuple(range(1, scenario.total_nodes + 1))
+            with self.subTest(scenario=scenario_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cluster = _PartitionDeleteRecoveryCluster(root, nodes)
+                report = gate.verify_post_expand_bulk_delete_lock_windowing(
+                    cluster,
+                    nodes,
+                    pool_count=len(scenario.pools),
+                    key_count=key_count,
+                    writer_count=4,
+                    writer_rounds=4,
+                    label=f"9991-bulk-delete-{scenario_name}",
+                )
+                self.assertEqual(report["poolCount"], len(scenario.pools))
+                self.assertEqual(report["deletedCount"], key_count)
+                self.assertGreaterEqual(report["minWindowSize"], 32)
+                self.assertLessEqual(report["maxWindowSize"], 96)
+                self.assertEqual(report["http503Count"], 0)
+                self.assertGreater(report["writerSuccesses"], 0)
+                self.assertTrue((root / f"9991-bulk-delete-{scenario_name}.json").is_file())
+
+        # Injected HTTP 503 on either DeleteObjects or concurrent writers must fail loudly.
+        for flag, pattern in (
+            ("inject_503_on_delete_objects", r"DeleteObjects window .* HTTP 503 ServiceUnavailable"),
+            ("inject_503_on_writer_put", r"observed HTTP 503 / ServiceUnavailable"),
+        ):
+            with self.subTest(failure=flag), tempfile.TemporaryDirectory() as directory:
+                cluster = _PartitionDeleteRecoveryCluster(
+                    Path(directory), (1, 2, 3, 4, 5, 6), **{flag: True},
+                )
+                with self.assertRaisesRegex(AssertionError, pattern):
+                    gate.verify_post_expand_bulk_delete_lock_windowing(
+                        cluster, (1, 2, 3, 4, 5, 6), pool_count=2, key_count=64, writer_count=2, writer_rounds=2,
+                    )
+
+    def test_issue_9991_degraded_set_heal_delete_recovery_quorum_invariant(self):
+        # Verify exact R / W / delete-recovery quorum thresholds across degraded sets.
+        expected_quorums = (
+            (gate.PoolSpec(1, 4, 2), 4, 2, 3),
+            (gate.PoolSpec(3, 2, 3), 6, 3, 4),
+            (gate.PoolSpec(2, 2, 2), 4, 2, 3),
+            (gate.PoolSpec(4, 4, 4), 16, 12, 12),
+        )
+        for profile, width, read_q, write_q in expected_quorums:
+            q = gate.compute_degraded_set_quorums(profile)
+            self.assertEqual((q["stripeWidth"], q["readQuorum"], q["writeQuorum"], q["deleteRecoveryQuorum"]),
+                             (width, read_q, write_q, write_q))
+
+        # Below write quorum (even when online_drives_per_set >= R), false commit or silent
+        # drop of pending_keys/waiting_quorum must be rejected.
+        ec2_1x4 = gate.PoolSpec(1, 4, 2)  # N=4, R=2, W=3
+        ec3_3x2 = gate.PoolSpec(3, 2, 3)  # N=6, R=3, W=4
+        for profile, online, ack in ((ec2_1x4, 2, 2), (ec3_3x2, 3, 3)):
+            held = gate.verify_degraded_set_delete_recovery_quorum(
+                profile,
+                online_drives_per_set=online,
+                ack_drives=ack,
+                heal_committed=False,
+                status_snapshot={"pending_keys": 1, "failed": 0, "waiting_quorum": 1},
+            )
+            self.assertTrue(held["hasReadQuorum"])
+            self.assertFalse(held["hasWriteQuorum"])
+            with self.assertRaisesRegex(AssertionError, r"falsely committed.*9991"):
+                gate.verify_degraded_set_delete_recovery_quorum(
+                    profile, online_drives_per_set=online, ack_drives=ack, heal_committed=True,
+                )
+            with self.assertRaisesRegex(AssertionError, r"silently cleared pending_keys"):
+                gate.verify_degraded_set_delete_recovery_quorum(
+                    profile,
+                    online_drives_per_set=online,
+                    ack_drives=ack,
+                    heal_committed=False,
+                    status_snapshot={"pending_keys": 0, "failed": 0, "waiting_quorum": 0},
+                )
+
+        # At or above write quorum on a degraded set (e.g. 3x2 EC:3 with 1 node offline -> 4 >= W=4),
+        # degraded delete-recovery commits cleanly across surviving write-quorum drives.
+        with tempfile.TemporaryDirectory() as directory:
+            cluster_ok = _PartitionDeleteRecoveryCluster(
+                Path(directory), (1, 2, 3), write_quorum_profile=ec3_3x2, settle_polls_required=1,
+            )
+            report_ok = gate.probe_degraded_set_delete_recovery_quorum(
+                cluster_ok, (1, 2, 3), ec3_3x2, fault_nodes=(3,), poll_interval=0.005,
+            )
+            self.assertEqual(report_ok["onlineDrivesPerSet"], 4)
+            self.assertTrue(report_ok["canCommitDegraded"])
+            self.assertTrue(report_ok["degradedDeleteAccepted"])
+            self.assertTrue(report_ok["settlement"]["settled"])
+
+        # Below write quorum on a degraded set (2x2 EC:2 with 1 node offline -> 2 == R < W=3):
+        # degraded delete refuses commit and holds waiting_quorum > 0 until the peer returns,
+        # then settles cleanly with zero zombie resurrection.
+        ec2_2x2 = gate.PoolSpec(2, 2, 2)
+        with tempfile.TemporaryDirectory() as directory:
+            cluster_sub_w = _PartitionDeleteRecoveryCluster(
+                Path(directory), (1, 2), write_quorum_profile=ec2_2x2, settle_polls_required=1,
+            )
+            report_sub_w = gate.probe_degraded_set_delete_recovery_quorum(
+                cluster_sub_w, (1, 2), ec2_2x2, fault_nodes=(2,), poll_interval=0.005,
+            )
+            self.assertEqual(report_sub_w["onlineDrivesPerSet"], 2)
+            self.assertFalse(report_sub_w["canCommitDegraded"])
+            self.assertFalse(report_sub_w["degradedDeleteAccepted"])
+            self.assertIn("XMinioWriteQuorum", report_sub_w["degradedError"])
+            self.assertTrue(report_sub_w["settlement"]["settled"])
 
 
 if __name__ == "__main__":

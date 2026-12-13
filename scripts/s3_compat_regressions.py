@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1419, S3C-1421..S3C-1424).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1424).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 from dataclasses import dataclass
 import datetime
 import hashlib
@@ -17,14 +18,18 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import ssl
 import struct
 import sys
+import threading
+import time
 from typing import Any, Sequence
 import urllib.parse
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
@@ -40,10 +45,12 @@ from scripts.lib.s3_sigv4 import (
     require_error,
     require_status,
     run_case_suite,
+    sha256_hex,
     sha256_b64,
     sign_v4_headers,
     ssec_headers_for_key,
     unique_bucket,
+    uri_encode,
     xml_find_all,
     xml_find_text,
 )
@@ -150,7 +157,7 @@ def _complete_mpu_xml(
 
 
 # ---------------------------------------------------------------------------
-# S3C-1408..S3C-1419
+# S3C-1408..S3C-1420
 # ---------------------------------------------------------------------------
 
 
@@ -900,6 +907,284 @@ def case_s3c_1419(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _put_objects_batch(
+    client: SigV4Client,
+    bucket: str,
+    items: Sequence[tuple[str, bytes]],
+    *,
+    workers: int = 4,
+) -> None:
+    """Upload many small objects concurrently using persistent per-thread HTTP(S) connections."""
+    tls = threading.local()
+    conns_lock = threading.Lock()
+    open_conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn() -> http.client.HTTPConnection:
+        conn = getattr(tls, "conn", None)
+        if conn is None:
+            conn = client._connection()
+            tls.conn = conn
+            with conns_lock:
+                open_conns.append(conn)
+        return conn
+
+    def _reset_conn() -> None:
+        conn = getattr(tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tls.conn = None
+
+    def _put_one(entry: tuple[str, bytes]) -> None:
+        key, body = entry
+        raw_path = f"/{bucket}/{key}"
+        target = uri_encode(raw_path, encode_slash=False)
+        payload_hash = sha256_hex(body)
+        for attempt in range(4):
+            headers = sign_v4_headers(
+                "PUT",
+                client.host_header,
+                raw_path,
+                [],
+                {"content-length": str(len(body))},
+                client.access_key,
+                client.secret_key,
+                region=client.region,
+                payload_hash=payload_hash,
+                session_token=client.session_token,
+            )
+            conn = _get_conn()
+            try:
+                conn.request("PUT", target, body=body, headers=headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                if resp.status not in (200, 204):
+                    raise CaseFailed(
+                        f"batch PUT {raw_path}: expected HTTP 200/204, got {resp.status} ({resp_body[:160]!r})"
+                    )
+                return
+            except (OSError, http.client.HTTPException) as exc:
+                _reset_conn()
+                if attempt == 3:
+                    raise CaseFailed(f"batch PUT {raw_path} failed: {exc}") from exc
+                time.sleep(0.02 * (attempt + 1))
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(_put_one, items):
+                pass
+    finally:
+        for conn in open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _delete_objects_batch(
+    client: SigV4Client,
+    bucket: str,
+    entries: Sequence[tuple[str, str | None]],
+) -> None:
+    """Issue S3 DeleteObjects in chunks of 1,000 keys (or key+versionId pairs)."""
+    for start in range(0, len(entries), 1000):
+        chunk = entries[start : start + 1000]
+        parts = ['<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>']
+        for key, vid in chunk:
+            parts.append(f"<Object><Key>{xml_escape(key)}</Key>")
+            if vid:
+                parts.append(f"<VersionId>{xml_escape(vid)}</VersionId>")
+            parts.append("</Object>")
+        parts.append("</Delete>")
+        body = "".join(parts).encode("utf-8")
+        md5_b64 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+        resp = client.request(
+            "POST",
+            f"/{bucket}",
+            query={"delete": ""},
+            headers={"Content-Type": "application/xml", "Content-MD5": md5_b64},
+            body=body,
+        )
+        require_status(resp, 200, f"DeleteObjects batch ({len(chunk)} entries) on {bucket}")
+        if resp.body:
+            errors = xml_find_all(resp.xml(), "Error")
+            if errors:
+                sample = [
+                    (xml_find_text(e, "Key"), xml_find_text(e, "Code"), xml_find_text(e, "Message"))
+                    for e in errors[:5]
+                ]
+                raise CaseFailed(f"DeleteObjects batch reported errors on {bucket}: {sample}")
+
+
+def _cleanup_versioned_bucket(client: SigV4Client, bucket: str) -> None:
+    """Fast paginated batch cleanup for versioned buckets with thousands of versions/delete markers."""
+    try:
+        key_marker: str | None = None
+        version_id_marker: str | None = None
+        for _ in range(100):
+            query: dict[str, str] = {"versions": "", "max-keys": "1000"}
+            if key_marker:
+                query["key-marker"] = key_marker
+            if version_id_marker:
+                query["version-id-marker"] = version_id_marker
+            resp = client.request("GET", f"/{bucket}", query=query)
+            if resp.status != 200 or not resp.body:
+                break
+            root = resp.xml()
+            to_delete: list[tuple[str, str | None]] = []
+            for tag in ("Version", "DeleteMarker"):
+                for item in xml_find_all(root, tag):
+                    k = xml_find_text(item, "Key")
+                    vid = xml_find_text(item, "VersionId")
+                    if k:
+                        to_delete.append((k, vid if vid and vid != "null" else None))
+            if to_delete:
+                _delete_objects_batch(client, bucket, to_delete)
+            trunc = (xml_find_text(root, "IsTruncated") or "").lower() == "true"
+            if not trunc:
+                break
+            next_k = xml_find_text(root, "NextKeyMarker")
+            next_v = xml_find_text(root, "NextVersionIdMarker")
+            if not next_k or (next_k == key_marker and next_v == version_id_marker):
+                break
+            key_marker = next_k
+            version_id_marker = next_v
+        client.request("DELETE", f"/{bucket}")
+    except Exception:
+        _cleanup_bucket(client, bucket)
+
+
+_RUSTFS_CACHE_PAYLOAD_RE = re.compile(r"\[rustfs_cache:[^\]]*?payload:([A-Za-z0-9+/=_-]+)")
+
+
+def _decode_b64_text(raw_b64: str) -> str:
+    padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            return decoder(padded).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+    return ""
+
+
+def _validate_v1_next_marker(
+    next_marker: str,
+    prev_marker: str | None,
+    seen_markers: set[str],
+    page_idx: int,
+) -> None:
+    if len(next_marker) > 4096:
+        raise CaseFailed(
+            f"page {page_idx}: ListObjects V1 NextMarker length {len(next_marker)} exceeds 4096 chars"
+        )
+    if next_marker in seen_markers:
+        raise CaseFailed(f"page {page_idx}: ListObjects V1 NextMarker repeated across pages: {next_marker!r}")
+    tag_count = next_marker.count("[rustfs_cache:")
+    if tag_count > 1:
+        raise CaseFailed(
+            f"page {page_idx}: ListObjects V1 NextMarker repeated [rustfs_cache:...] tag {tag_count} times: "
+            f"{next_marker[:240]!r}"
+        )
+    if prev_marker and "[rustfs_cache:" in prev_marker and prev_marker in next_marker:
+        raise CaseFailed(
+            f"page {page_idx}: ListObjects V1 NextMarker re-wrapped previous cursor marker: {next_marker[:240]!r}"
+        )
+    for match in _RUSTFS_CACHE_PAYLOAD_RE.finditer(next_marker):
+        decoded = _decode_b64_text(match.group(1))
+        if not decoded:
+            continue
+        if "[rustfs_cache:" in decoded:
+            raise CaseFailed(
+                f"page {page_idx}: ListObjects V1 NextMarker nested [rustfs_cache:...] inside cursor payload"
+            )
+        try:
+            parsed = json.loads(decoded)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for val in parsed.values():
+                if isinstance(val, str) and "[rustfs_cache:" in val:
+                    raise CaseFailed(
+                        f"page {page_idx}: ListObjects V1 NextMarker JSON payload nested [rustfs_cache:...] tag"
+                    )
+
+
+def case_s3c_1420(ctx: S3CompatContext) -> dict[str, Any]:
+    """ListObjects V1 with delimiter advances past thousands of delete markers without re-wrapping NextMarker (rustfs/rustfs#10053)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1420")
+    _create_bucket(client, bucket)
+    try:
+        _enable_versioning(client, bucket)
+        delete_marker_count = 2000
+        dm_keys = [f"p/C/{idx:04d}" for idx in range(delete_marker_count)]
+        live_keys = ["p/A/x", "p/C/live1", "p/C/live2", "p/G/y"]
+        put_items = [(k, b"dm") for k in dm_keys] + [(k, b"live") for k in live_keys]
+
+        _put_objects_batch(client, bucket, put_items, workers=4)
+        _delete_objects_batch(client, bucket, [(k, None) for k in dm_keys])
+
+        marker: str | None = None
+        seen_markers: set[str] = set()
+        common_prefixes: list[str] = []
+        contents_keys: list[str] = []
+        max_marker_len = 0
+        max_pages = 64
+        pages = 0
+
+        for page_idx in range(1, max_pages + 1):
+            query: dict[str, str] = {"prefix": "p/", "delimiter": "/", "max-keys": "5"}
+            if marker is not None:
+                query["marker"] = marker
+            resp = client.request("GET", f"/{bucket}", query=query)
+            require_status(resp, 200, f"ListObjects V1 page {page_idx}")
+            root = resp.xml()
+
+            for cp in xml_find_all(root, "CommonPrefixes"):
+                pfx = xml_find_text(cp, "Prefix")
+                if pfx:
+                    common_prefixes.append(pfx)
+            for item in xml_find_all(root, "Contents"):
+                k = xml_find_text(item, "Key")
+                if k:
+                    contents_keys.append(k)
+
+            pages = page_idx
+            is_truncated = (xml_find_text(root, "IsTruncated") or "").lower() == "true"
+            next_marker = xml_find_text(root, "NextMarker") or ""
+            if next_marker:
+                max_marker_len = max(max_marker_len, len(next_marker))
+                _validate_v1_next_marker(next_marker, marker, seen_markers, page_idx)
+                seen_markers.add(next_marker)
+
+            if not is_truncated:
+                break
+            if not next_marker:
+                raise CaseFailed(f"page {page_idx}: ListObjects V1 returned IsTruncated=true without NextMarker")
+            marker = next_marker
+        else:
+            raise CaseFailed(
+                f"ListObjects V1 exceeded {max_pages} pages without completing (common_prefixes={common_prefixes})"
+            )
+
+        if contents_keys:
+            raise CaseFailed(f"ListObjects V1 returned unexpected Contents under p/ with delimiter=/: {contents_keys}")
+        expected_prefixes = ["p/A/", "p/C/", "p/G/"]
+        if common_prefixes != expected_prefixes:
+            raise CaseFailed(
+                f"ListObjects V1 CommonPrefixes mismatch: expected {expected_prefixes}, got {common_prefixes}"
+            )
+        return {
+            "bucket": bucket,
+            "delete_markers": delete_marker_count,
+            "pages": pages,
+            "max_marker_len": max_marker_len,
+            "common_prefixes": common_prefixes,
+        }
+    finally:
+        _cleanup_versioned_bucket(client, bucket)
 def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
     """0-byte object suffix Range bytes=-1 / bytes=-64 returns HTTP 416 InvalidRange (#10056)."""
     client = ctx.client
@@ -1220,6 +1505,7 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
+    "S3C-1420": ("ListObjectsV1DelimiterDeleteMarkers", case_s3c_1420),
     "S3C-1421": ("ZeroByteSuffixRange416", case_s3c_1421),
     "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),

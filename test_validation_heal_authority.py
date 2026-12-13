@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -496,6 +497,195 @@ print(json.dumps({'realMountDescriptors':True,'lastACKRestored':True,'nestedBind
             capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(json.loads(result.stdout)['nestedBindRefused'])
+
+
+class SubWriteQuorumOverwriteFenceTests(unittest.TestCase):
+    """Deterministic regression coverage for rustfs/rustfs#9991 Round-4 R < W overwrite fencing."""
+
+    @staticmethod
+    def _build_drives(generations, *, witnessed_disks=(), orphan_receipt_disks=(), corrupt_receipt_disks=(), backup_without_receipt_disks=()):
+        xl_bytes = {
+            'V1': b'XL2-generation-V1-metadata',
+            'V2': b'XL2-generation-V2-metadata',
+            'V3': b'XL2-generation-V3-metadata',
+        }
+        drives = []
+        for disk, gen in enumerate(generations):
+            live = xl_bytes[gen]
+            bkp = None
+            bkp_gen = None
+            receipt = None
+            if disk in witnessed_disks:
+                bkp = xl_bytes['V2']
+                bkp_gen = 'V2'
+                receipt = authority.overwrite_abort_receipt_bytes(live, bkp)
+            elif disk in corrupt_receipt_disks:
+                bkp = xl_bytes['V2']
+                bkp_gen = 'V2'
+                receipt = b'\xaa' * 64
+            elif disk in backup_without_receipt_disks:
+                bkp = xl_bytes['V2']
+                bkp_gen = 'V2'
+            elif disk in orphan_receipt_disks:
+                # Orphan xl.meta.overwrite-aborted without xl.meta.bkp must be ignored.
+                receipt = authority.overwrite_abort_receipt_bytes(live, xl_bytes['V2'])
+            drives.append({
+                'disk': disk,
+                'generation': gen,
+                'xl_meta_bytes': live,
+                'xl_meta_bkp_bytes': bkp,
+                'xl_meta_bkp_generation': bkp_gen,
+                'abort_receipt_bytes': receipt,
+                'data_sha256': hashlib.sha256(f'{gen}-shard-{disk}'.encode()).hexdigest(),
+            })
+        return drives
+
+    def test_witnessed_rollback_to_v2_for_1x4_ec2_and_3x2_ec3_with_k_eq_r_eq_w_minus_1(self):
+        cases = (
+            ('1x4-ec2', ['V3', 'V3', 'V2', 'V2'], (0, 1)),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V2'], (0, 1, 2)),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V1'], (0, 1, 2)),
+        )
+        for key, generations, witnessed in cases:
+            topo = authority.OVERWRITE_FENCE_TOPOLOGIES[key]
+            with self.subTest(topology=key, generations=generations):
+                self.assertEqual(len(witnessed), topo['R'])
+                self.assertEqual(topo['R'], topo['W'] - 1)
+                drives = self._build_drives(generations, witnessed_disks=witnessed)
+                result = authority.evaluate_sub_write_quorum_overwrite_fence(
+                    drives, data_blocks=topo['data_blocks'], parity_blocks=topo['parity_blocks'],
+                )
+                self.assertEqual(result['outcome'], 'ROLLBACK_TO_V2')
+                self.assertEqual(result['httpStatus'], 200)
+                self.assertEqual(result['servedGeneration'], 'V2')
+                self.assertFalse(result['healRefused'])
+                self.assertTrue(result['consumedBackupAndReceipt'])
+                self.assertEqual(result['witnessedRollbackDisks'], list(witnessed))
+                self.assertEqual(result['postHealGenerations'], ['V2'] * topo['N'])
+
+    def test_unwitnessed_sub_write_quorum_returns_slowdownread_and_refuses_heal(self):
+        cases = (
+            ('1x4-ec2', ['V3', 'V3', 'V2', 'V2'], {}),
+            ('1x4-ec2', ['V3', 'V3', 'V2', 'V2'], {'backup_without_receipt_disks': (0, 1)}),
+            ('1x4-ec2', ['V3', 'V3', 'V2', 'V2'], {'corrupt_receipt_disks': (0, 1)}),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V2'], {}),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V1'], {'backup_without_receipt_disks': (0, 1, 2)}),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V2'], {'witnessed_disks': (0,), 'corrupt_receipt_disks': (1, 2)}),
+        )
+        for key, generations, kwargs in cases:
+            topo = authority.OVERWRITE_FENCE_TOPOLOGIES[key]
+            with self.subTest(topology=key, generations=generations, kwargs=kwargs):
+                drives = self._build_drives(generations, **kwargs)
+                result = authority.evaluate_sub_write_quorum_overwrite_fence(
+                    drives, data_blocks=topo['data_blocks'], parity_blocks=topo['parity_blocks'],
+                )
+                self.assertEqual(result['outcome'], 'UNWITNESSED_CONFLICT')
+                self.assertEqual(result['httpStatus'], 503)
+                self.assertEqual(result['errorCode'], 'SlowDownRead')
+                self.assertIsNone(result['servedGeneration'])
+                self.assertTrue(result['healRefused'])
+                self.assertEqual(result['healed'], 0)
+                self.assertFalse(result['drivesMutated'])
+                self.assertFalse(result['consumedBackupAndReceipt'])
+                self.assertEqual(result['postHealGenerations'], generations)
+
+    def test_orphan_abort_receipt_without_xl_meta_bkp_is_ignored(self):
+        # Without xl.meta.bkp, an orphan xl.meta.overwrite-aborted receipt on k = R V3 drives
+        # must be ignored (no fabricated V2 rollback; must refuse with 503 SlowDownRead).
+        for key, generations, orphan_disks in (
+            ('1x4-ec2', ['V3', 'V3', 'V2', 'V2'], (0, 1)),
+            ('3x2-ec3', ['V3', 'V3', 'V3', 'V2', 'V2', 'V2'], (0, 1, 2)),
+        ):
+            topo = authority.OVERWRITE_FENCE_TOPOLOGIES[key]
+            with self.subTest(mode='conflict', topology=key):
+                drives = self._build_drives(generations, orphan_receipt_disks=orphan_disks)
+                result = authority.evaluate_sub_write_quorum_overwrite_fence(
+                    drives, data_blocks=topo['data_blocks'], parity_blocks=topo['parity_blocks'],
+                )
+                self.assertEqual(result['outcome'], 'UNWITNESSED_CONFLICT')
+                self.assertEqual(result['httpStatus'], 503)
+                self.assertEqual(result['errorCode'], 'SlowDownRead')
+                self.assertTrue(result['healRefused'])
+                self.assertEqual(result['orphanAbortReceiptsIgnored'], list(orphan_disks))
+                self.assertEqual(result['witnessedRollbackDisks'], [])
+
+        # In a P6b clean split where V2 has >= R intact drives and V3 has < R drives,
+        # an orphan receipt without xl.meta.bkp is ignored while intact V2 is served.
+        for key, generations, orphan_disks in (
+            ('1x4-ec2', ['V3', 'V2', 'V2', 'V2'], (0,)),
+            ('3x2-ec3', ['V3', 'V3', 'V2', 'V2', 'V2', 'V1'], (0, 1)),
+        ):
+            topo = authority.OVERWRITE_FENCE_TOPOLOGIES[key]
+            with self.subTest(mode='p6b-with-orphan', topology=key):
+                drives = self._build_drives(generations, orphan_receipt_disks=orphan_disks)
+                result = authority.evaluate_sub_write_quorum_overwrite_fence(
+                    drives, data_blocks=topo['data_blocks'], parity_blocks=topo['parity_blocks'],
+                )
+                self.assertEqual(result['outcome'], 'CLEAN_P6B_SERVE_V2')
+                self.assertEqual(result['httpStatus'], 200)
+                self.assertEqual(result['servedGeneration'], 'V2')
+                self.assertFalse(result['healRefused'])
+                self.assertFalse(result['consumedBackupAndReceipt'])
+                self.assertEqual(result['orphanAbortReceiptsIgnored'], list(orphan_disks))
+
+    def test_clean_p6b_split_serves_v2_and_repairs_minority_drives(self):
+        cases = (
+            ('1x4-ec2', ['V2', 'V2', 'V2', 'V3']),
+            ('1x4-ec2', ['V2', 'V2', 'V3', 'V1']),
+            ('3x2-ec3', ['V2', 'V2', 'V2', 'V2', 'V3', 'V3']),
+            ('3x2-ec3', ['V2', 'V2', 'V2', 'V3', 'V3', 'V1']),
+        )
+        for key, generations in cases:
+            topo = authority.OVERWRITE_FENCE_TOPOLOGIES[key]
+            with self.subTest(topology=key, generations=generations):
+                drives = self._build_drives(generations)
+                result = authority.evaluate_sub_write_quorum_overwrite_fence(
+                    drives, data_blocks=topo['data_blocks'], parity_blocks=topo['parity_blocks'],
+                )
+                self.assertEqual(result['outcome'], 'CLEAN_P6B_SERVE_V2')
+                self.assertEqual(result['httpStatus'], 200)
+                self.assertEqual(result['servedGeneration'], 'V2')
+                self.assertEqual(result['healAction'], 'repair_to_v2')
+                self.assertFalse(result['healRefused'])
+                self.assertEqual(result['postHealGenerations'], ['V2'] * topo['N'])
+
+    def test_live_probe_helper_verifies_v2_rollback_and_slowdownread_refusal(self):
+        v2_sha = hashlib.sha256(b'v2-payload').hexdigest()
+        fleet = types.SimpleNamespace(record=lambda _label, value: value)
+        contract = {'unrecoverableGet': {'httpStatus': 503, 'code': 'SlowDownRead'}}
+        binding = {'endpoints': {'node1': 'http://n1', 'node2': 'http://n2', 'node3': 'http://n3'}}
+
+        # 1. Witnessed rollback / clean P6b split serves V2 on every endpoint.
+        ok_probe = types.SimpleNamespace(binding=binding)
+        with patch.object(runner, 'Probe') as mock_probe:
+            mock_probe.return_value.s3.return_value = {
+                'acknowledged': True, 'resultUnknown': False, 'payload': {'size': 10, 'sha256': v2_sha},
+            }
+            served = runner.probe_sub_write_quorum_overwrite_fence(
+                ok_probe, fleet, 'owned', 'conflict.bin', contract,
+                expected_v2_sha256=v2_sha, expect_v2_served=True,
+            )
+        self.assertEqual(served['servedGeneration'], 'V2')
+        self.assertFalse(served['healRefused'])
+
+        # 2. Unwitnessed k = R conflict returns 503 SlowDownRead across endpoints and refuses Admin Heal.
+        conflict_probe = types.SimpleNamespace(
+            binding=binding,
+            admin=unittest.mock.Mock(return_value={'httpStatus': 503, 'response': {'Code': 'SlowDownRead'}}),
+        )
+        with patch.object(runner, 'Probe') as mock_probe, \
+             patch.object(runner, 'idle_fleet') as mock_idle:
+            mock_probe.return_value.s3.return_value = {
+                'acknowledged': False, 'resultUnknown': False,
+                'response': {'ResponseMetadata': {'HTTPStatusCode': 503}, 'Error': {'Code': 'SlowDownRead'}},
+            }
+            refused = runner.probe_sub_write_quorum_overwrite_fence(
+                conflict_probe, fleet, 'owned', 'conflict.bin', contract, expect_v2_served=False,
+            )
+        self.assertTrue(refused['healRefused'])
+        self.assertEqual(refused['httpStatus'], 503)
+        self.assertEqual(refused['errorCode'], 'SlowDownRead')
+        mock_idle.assert_called_once()
 
 
 if __name__ == '__main__':

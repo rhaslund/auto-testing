@@ -2,6 +2,7 @@
 
 from collections import Counter
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -28,6 +29,190 @@ NATIVE_KEYS = ('conflicting-authority-guard', 'reconstructable-authority-preserv
 SOURCE_TREE = '8071fb0a9e5353eb7d3fa58c8a58c8622473f2bd'
 CARGO_LOCK = 'd8f7bc416ba67d19873d34e9389e5aa823b22d7d7552706a5a810cee26f6eda2'
 HOSTED_BINARY = '/home/runner/work/rustfs/rustfs/native-tools/ecstore-native-tests'
+
+OVERWRITE_FENCE_TOPOLOGIES = {
+    '1x4-ec2': {'topology': '1x4 EC:2', 'data_blocks': 2, 'parity_blocks': 2, 'N': 4, 'R': 2, 'W': 3},
+    '3x2-ec3': {'topology': '3x2 EC:3', 'data_blocks': 3, 'parity_blocks': 3, 'N': 6, 'R': 3, 'W': 4},
+}
+
+
+def overwrite_abort_receipt_bytes(live_xl_meta: bytes, backup_xl_meta: bytes) -> bytes:
+    """Build the 64-byte OverwriteRollbackProof receipt: SHA256(live) || SHA256(backup)."""
+    require(isinstance(live_xl_meta, (bytes, bytearray)) and len(live_xl_meta) > 0,
+            'live xl.meta bytes must be non-empty')
+    require(isinstance(backup_xl_meta, (bytes, bytearray)) and len(backup_xl_meta) > 0,
+            'backup xl.meta.bkp bytes must be non-empty')
+    return hashlib.sha256(live_xl_meta).digest() + hashlib.sha256(backup_xl_meta).digest()
+
+
+def evaluate_sub_write_quorum_overwrite_fence(drives, *, data_blocks: int, parity_blocks: int) -> dict:
+    """Evaluate R < W sub-write-quorum overwrite fencing invariants for rustfs/rustfs#9991.
+
+    Models 1x4 EC:2 (R=2, W=3) and 3x2 EC:3 (R=3, W=4) layouts where an interrupted
+    overwrite V3 lands on k = R = W - 1 (or fewer) drives:
+      - Witnessed rollback to V2: V3 drives carry valid xl.meta.bkp (V2) and matching
+        64-byte xl.meta.overwrite-aborted receipt; rolls back to V2 and consumes backup/receipt.
+      - Unwitnessed conflict: k >= R drives on V3 without valid witness return 503 SlowDownRead
+        and refuse Admin Heal (healed=0, zero drive mutations).
+      - Orphan abort receipt without xl.meta.bkp: ignored without fabricating or triggering rollback.
+      - Clean P6b split: V2 >= R intact drives and V3 < R drives cleanly serve V2 (HTTP 200).
+    """
+    require(type(data_blocks) is int and type(parity_blocks) is int and data_blocks >= 1 and parity_blocks >= 1,
+            'erasure geometry must have positive integer data and parity blocks')
+    total = data_blocks + parity_blocks
+    read_quorum = data_blocks
+    write_quorum = data_blocks + int(data_blocks == parity_blocks)
+    require(read_quorum < write_quorum, 'sub-write-quorum overwrite fencing requires R < W')
+    require(isinstance(drives, (list, tuple)) and len(drives) == total,
+            f'expected {total} drives, got {len(drives) if isinstance(drives, (list, tuple)) else type(drives).__name__}')
+
+    ordered = sorted(drives, key=lambda row: row['disk'])
+    require([row['disk'] for row in ordered] == list(range(total)),
+            'drives must cover distinct indices 0..N-1')
+
+    witnessed_rollback_disks = []
+    orphan_abort_receipts_ignored = []
+    invalid_witness_disks = []
+    unwitnessed_backup_disks = []
+
+    for row in ordered:
+        disk = row['disk']
+        gen = row['generation']
+        xl_meta = row['xl_meta_bytes']
+        bkp = row.get('xl_meta_bkp_bytes')
+        bkp_gen = row.get('xl_meta_bkp_generation')
+        receipt = row.get('abort_receipt_bytes')
+
+        if receipt is not None and bkp is None:
+            # An orphan xl.meta.overwrite-aborted without xl.meta.bkp must be ignored.
+            orphan_abort_receipts_ignored.append(disk)
+            continue
+        if bkp is not None and receipt is not None:
+            valid = (
+                gen == 'V3'
+                and bkp_gen == 'V2'
+                and isinstance(receipt, (bytes, bytearray))
+                and len(receipt) == 64
+                and bytes(receipt) == overwrite_abort_receipt_bytes(xl_meta, bkp)
+            )
+            if valid:
+                witnessed_rollback_disks.append(disk)
+            else:
+                invalid_witness_disks.append(disk)
+        elif bkp is not None:
+            unwitnessed_backup_disks.append(disk)
+
+    v3_disks = [row['disk'] for row in ordered if row['generation'] == 'V3']
+    v2_disks = [row['disk'] for row in ordered if row['generation'] == 'V2']
+    unwitnessed_v3_disks = [disk for disk in v3_disks if disk not in witnessed_rollback_disks]
+
+    if len(v3_disks) >= write_quorum:
+        return {
+            'N': total,
+            'R': read_quorum,
+            'W': write_quorum,
+            'outcome': 'SERVE_V3',
+            'httpStatus': 200,
+            'errorCode': None,
+            'servedGeneration': 'V3',
+            'healAction': 'repair_to_v3',
+            'healRefused': False,
+            'healed': total - len(v3_disks),
+            'drivesMutated': total != len(v3_disks),
+            'consumedBackupAndReceipt': False,
+            'witnessedRollbackDisks': witnessed_rollback_disks,
+            'orphanAbortReceiptsIgnored': orphan_abort_receipts_ignored,
+            'invalidWitnessDisks': invalid_witness_disks,
+            'unwitnessedBackupDisks': unwitnessed_backup_disks,
+            'postHealGenerations': ['V3'] * total,
+        }
+
+    if (
+        witnessed_rollback_disks
+        and not unwitnessed_v3_disks
+        and (len(v2_disks) + len(witnessed_rollback_disks)) >= write_quorum
+    ):
+        return {
+            'N': total,
+            'R': read_quorum,
+            'W': write_quorum,
+            'outcome': 'ROLLBACK_TO_V2',
+            'httpStatus': 200,
+            'errorCode': None,
+            'servedGeneration': 'V2',
+            'healAction': 'rollback_and_repair_v2',
+            'healRefused': False,
+            'healed': total - len(v2_disks),
+            'drivesMutated': True,
+            'consumedBackupAndReceipt': True,
+            'witnessedRollbackDisks': witnessed_rollback_disks,
+            'orphanAbortReceiptsIgnored': orphan_abort_receipts_ignored,
+            'invalidWitnessDisks': invalid_witness_disks,
+            'unwitnessedBackupDisks': unwitnessed_backup_disks,
+            'postHealGenerations': ['V2'] * total,
+        }
+
+    if len(v3_disks) >= read_quorum:
+        return {
+            'N': total,
+            'R': read_quorum,
+            'W': write_quorum,
+            'outcome': 'UNWITNESSED_CONFLICT',
+            'httpStatus': 503,
+            'errorCode': 'SlowDownRead',
+            'servedGeneration': None,
+            'healAction': 'refuse',
+            'healRefused': True,
+            'healed': 0,
+            'drivesMutated': False,
+            'consumedBackupAndReceipt': False,
+            'witnessedRollbackDisks': witnessed_rollback_disks,
+            'orphanAbortReceiptsIgnored': orphan_abort_receipts_ignored,
+            'invalidWitnessDisks': invalid_witness_disks,
+            'unwitnessedBackupDisks': unwitnessed_backup_disks,
+            'postHealGenerations': [row['generation'] for row in ordered],
+        }
+
+    if len(v2_disks) >= read_quorum and len(v3_disks) < read_quorum:
+        return {
+            'N': total,
+            'R': read_quorum,
+            'W': write_quorum,
+            'outcome': 'CLEAN_P6B_SERVE_V2',
+            'httpStatus': 200,
+            'errorCode': None,
+            'servedGeneration': 'V2',
+            'healAction': 'repair_to_v2',
+            'healRefused': False,
+            'healed': total - len(v2_disks),
+            'drivesMutated': total != len(v2_disks),
+            'consumedBackupAndReceipt': False,
+            'witnessedRollbackDisks': witnessed_rollback_disks,
+            'orphanAbortReceiptsIgnored': orphan_abort_receipts_ignored,
+            'invalidWitnessDisks': invalid_witness_disks,
+            'unwitnessedBackupDisks': unwitnessed_backup_disks,
+            'postHealGenerations': ['V2'] * total,
+        }
+
+    return {
+        'N': total,
+        'R': read_quorum,
+        'W': write_quorum,
+        'outcome': 'UNRECOVERABLE_BELOW_R',
+        'httpStatus': 503,
+        'errorCode': 'SlowDownRead',
+        'servedGeneration': None,
+        'healAction': 'refuse',
+        'healRefused': True,
+        'healed': 0,
+        'drivesMutated': False,
+        'consumedBackupAndReceipt': False,
+        'witnessedRollbackDisks': witnessed_rollback_disks,
+        'orphanAbortReceiptsIgnored': orphan_abort_receipts_ignored,
+        'invalidWitnessDisks': invalid_witness_disks,
+        'unwitnessedBackupDisks': unwitnessed_backup_disks,
+        'postHealGenerations': [row['generation'] for row in ordered],
+    }
 
 
 def object_files(snapshot, bucket, key):

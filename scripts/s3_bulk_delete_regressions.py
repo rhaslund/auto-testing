@@ -47,6 +47,8 @@ PUT_TARGET_MODES = ("hot", "tail", "hot-and-tail")
 EXTENDED_KEY_SHAPE_WRITE_CASES = ("S3C-1307", "S3C-1308", "S3C-1309")
 MODES = ("off", "on", "suspended")
 DELETE_OBJECTS_LIMIT = 1000
+MIN_LOCK_WINDOW_KEYS = 32
+MAX_LOCK_WINDOW_KEYS = 96
 REPEATED_KEY_ENTRIES = 16
 DEFAULT_BATCH_SIZES = {
     "S3C-213": (1, 32, 128, 500, DELETE_OBJECTS_LIMIT),
@@ -75,6 +77,61 @@ def now():
 def require(ok, code):
     if not ok:
         raise RequestFailure(code)
+
+
+def compute_bulk_delete_lock_window_size(batch_size, *, pool_count=1, writer_concurrency=1):
+    """Compute a proportional bulk-delete lock-window size in [32, 96] keys (rustfs/rustfs#9991)."""
+    require(type(batch_size) is int and 1 <= batch_size <= DELETE_OBJECTS_LIMIT, "InvalidDeleteBatchSize")
+    require(type(pool_count) is int and pool_count >= 1, "InvalidPoolCount")
+    require(type(writer_concurrency) is int and writer_concurrency >= 1, "InvalidWriterConcurrency")
+    if batch_size <= MIN_LOCK_WINDOW_KEYS:
+        return batch_size
+    pool_scaled = min(MAX_LOCK_WINDOW_KEYS, MIN_LOCK_WINDOW_KEYS * pool_count)
+    if writer_concurrency > 16:
+        scaled = max(MIN_LOCK_WINDOW_KEYS, (pool_scaled * 16) // writer_concurrency)
+    else:
+        scaled = pool_scaled
+    return max(MIN_LOCK_WINDOW_KEYS, min(MAX_LOCK_WINDOW_KEYS, batch_size, scaled))
+
+
+def partition_bulk_delete_lock_windows(objects, *, pool_count=1, writer_concurrency=1):
+    """Partition a DeleteObjects batch into proportional 32..96-key lock windows (rustfs/rustfs#9991)."""
+    require(isinstance(objects, (list, tuple)) and 0 < len(objects) <= DELETE_OBJECTS_LIMIT, "InvalidDeleteBatchSize")
+    window_size = compute_bulk_delete_lock_window_size(
+        len(objects),
+        pool_count=pool_count,
+        writer_concurrency=writer_concurrency,
+    )
+    windows = [list(objects[idx: idx + window_size]) for idx in range(0, len(objects), window_size)]
+    if len(objects) >= MIN_LOCK_WINDOW_KEYS and len(windows) >= 2 and len(windows[-1]) < MIN_LOCK_WINDOW_KEYS:
+        combined = windows[-2] + windows[-1]
+        if len(combined) <= MAX_LOCK_WINDOW_KEYS:
+            windows[-2:] = [combined]
+        else:
+            midpoint = (len(combined) + 1) // 2
+            windows[-2:] = [combined[:midpoint], combined[midpoint:]]
+    return windows
+
+
+def verify_zero_http_503_result(result):
+    """Assert zero HTTP 503 / ServiceUnavailable failures across bulk delete and concurrent writers."""
+    require(isinstance(result, dict), "InvalidBulkDeleteResult")
+    for worker_row in result.get("load", ()):
+        codes = worker_row.get("error_codes", ())
+        require(
+            worker_row.get("failures", 0) == 0
+            and not any("ServiceUnavailable" in str(code) or "503" in str(code) for code in codes),
+            "ConcurrentWriterHttp503",
+        )
+    require(result.get("http_503_responses", 0) == 0, "UnexpectedHttp503UnderBulkDelete")
+    require(result.get("service_unavailable_entries", 0) == 0, "UnexpectedServiceUnavailableEntry")
+    require(result.get("verdict") == "PASS", result.get("error_code") or "BulkDeleteRegressionFailed")
+    return {
+        "verdict": result["verdict"],
+        "http_503_responses": result.get("http_503_responses", 0),
+        "service_unavailable_entries": result.get("service_unavailable_entries", 0),
+        "load_workers": len(result.get("load", ())),
+    }
 
 
 def credentials():

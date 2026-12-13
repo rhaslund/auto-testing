@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & mutation tests for scripts/storage_enterprise_regressions.py (18 enterprise cases)."""
+"""Unit & mutation tests for scripts/storage_enterprise_regressions.py."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class _MockEnterpriseState:
         self.quotas: dict[str, int] = {}
         self.usage: dict[str, int] = {}
         self.reclaimed_blocked: set[str] = set()
+        self.vector_buckets: dict[str, dict[str, list[dict]]] = {}
         self.table_buckets: dict[str, dict] = {}
         self.events: dict[str, list[dict]] = {"evt109": [], "evt111": [], "kafka": []}
         self.audit: dict[str, list[dict]] = {}
@@ -203,7 +204,39 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                     if state.defect == "tbl108_vector_400":
                         self._err(400, "InvalidRequest")
                         return
+                    if name in state.vector_buckets:
+                        self._err(409, "ConflictException")
+                        return
+                    state.vector_buckets[name] = {}
                     self._send(200, json.dumps({"vectorBucketArn": f"arn:aws:s3vectors:us-east-1:123456789012:bucket/{name}"}).encode())
+                    return
+                if full_path in {"/GetVectorBucket", "/DeleteVectorBucket", "/CreateIndex", "/DeleteIndex", "/PutVectors", "/GetVectors"}:
+                    request = json.loads(body)
+                    name = request["vectorBucketName"]
+                    if name not in state.vector_buckets:
+                        self._err(404, "NotFoundException")
+                        return
+                    indexes = state.vector_buckets[name]
+                    if full_path == "/DeleteVectorBucket":
+                        if indexes and state.defect != "tbl113_accept_nonempty":
+                            if state.defect == "tbl113_lose_vector":
+                                for vectors in indexes.values():
+                                    vectors.clear()
+                            self._err(409, "ConflictException")
+                            return
+                        if state.defect != "tbl113_empty_delete_noop":
+                            del state.vector_buckets[name]
+                    elif full_path == "/CreateIndex":
+                        indexes[request["indexName"]] = []
+                    elif full_path == "/DeleteIndex":
+                        del indexes[request["indexName"]]
+                    elif full_path == "/PutVectors":
+                        indexes[request["indexName"]] = request["vectors"]
+                    elif full_path == "/GetVectors":
+                        vectors = [v for v in indexes[request["indexName"]] if v["key"] in request["keys"]]
+                        self._send(200, json.dumps({"vectors": vectors}).encode())
+                        return
+                    self._send(200, b"{}")
                     return
                 if full_path == "/rustfs/admin/v3/site-replication/remove":
                     st = "pending_remove" if state.defect == "site109_pending_remove" else "removed"
@@ -446,8 +479,8 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             for t in threads:
                 t.join(timeout=2)
 
-    def test_all_eighteen_enterprise_cases_pass(self):
-        self.assertEqual(len(mod.CASES), 18)
+    def test_all_enterprise_cases_pass(self):
+        self.assertEqual(len(mod.CASES), 19)
         for cid in mod.CASES:
             with self.subTest(case=cid):
                 res = self._run_case(cid)
@@ -470,6 +503,9 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             ("TBL-111", "tbl111_peer_unaware"),
             ("TBL-111", "tbl111_vended_leaks_b"),
             ("TBL-112", "tbl112_ghost_row"),
+            ("TBL-113", "tbl113_accept_nonempty"),
+            ("TBL-113", "tbl113_lose_vector"),
+            ("TBL-113", "tbl113_empty_delete_noop"),
             ("EVT-109", "evt109_ghost_event"),
             ("EVT-110", "evt110_delete_target_500"),
             ("EVT-111", "evt111_empty_vid"),

@@ -267,6 +267,56 @@ def run_branch(args, topology, nodes, branch):
     return result
 
 
+def probe_sub_write_quorum_overwrite_fence(
+    probe,
+    fleet,
+    bucket,
+    key,
+    contract,
+    *,
+    expected_v2_sha256=None,
+    expect_v2_served=False,
+    heal_options=None,
+):
+    """Live-cluster probe helper for rustfs/rustfs#9991 R < W sub-write-quorum overwrite fencing.
+
+    When expect_v2_served=True (witnessed rollback to V2 or clean P6b split), asserts that
+    every endpoint serves V2 with HTTP 200 and matching SHA-256.
+    When expect_v2_served=False (unwitnessed k = R = W - 1 conflict), asserts that every
+    endpoint refuses GET with 503 SlowDownRead and Admin Heal refuses repair.
+    """
+    endpoints = list(probe.binding['endpoints'])
+    require(bool(endpoints), 'overwrite fence probe requires at least one endpoint')
+    if expect_v2_served:
+        require(isinstance(expected_v2_sha256, str) and bool(expected_v2_sha256),
+                'expected_v2_sha256 is required when verifying V2 reads')
+        reads = {}
+        for endpoint in endpoints:
+            observed = fleet.record(
+                f'overwrite-fence-get-{endpoint}',
+                Probe(probe.binding, endpoint).s3('get_object', {'Bucket': bucket, 'Key': key}),
+            )
+            require(observed.get('acknowledged') is True and observed.get('resultUnknown') is False,
+                    f'{endpoint}: GET {bucket}/{key} did not return an acknowledged V2 response')
+            payload_info = observed.get('payload') or {}
+            require(payload_info.get('sha256') == expected_v2_sha256,
+                    f'{endpoint}: GET {bucket}/{key} returned wrong payload digest {payload_info.get("sha256")!r}')
+            reads[endpoint] = payload_info
+        return {'servedGeneration': 'V2', 'endpoints': reads, 'healRefused': False}
+
+    for endpoint in endpoints:
+        observed = fleet.record(
+            f'overwrite-fence-conflict-get-{endpoint}',
+            Probe(probe.binding, endpoint).s3('get_object', {'Bucket': bucket, 'Key': key}),
+        )
+        validate_unrecoverable_get(observed, contract)
+    options = dict(heal_options or {**BASE_OPTIONS, 'scanMode': 2, 'recursive': False, 'pool': 0, 'set': 0, 'remove': False})
+    active = []
+    refusal = negative_heal(probe, fleet, bucket, options, active, contract)
+    return {'servedGeneration': None, 'httpStatus': contract['unrecoverableGet']['httpStatus'],
+            'errorCode': contract['unrecoverableGet']['code'], 'healRefusal': refusal, 'healRefused': True}
+
+
 def main():
     def interrupted(signum, frame): raise KeyboardInterrupt(f'C07 interrupted by signal {signum}')
     signal.signal(signal.SIGTERM, interrupted)

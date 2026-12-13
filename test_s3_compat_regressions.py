@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1419, S3C-1421..S3C-1424)."""
+"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1424)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import threading
 import unittest
 import urllib.parse
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 import zlib
 
 ROOT = Path(__file__).resolve().parent
@@ -489,6 +490,37 @@ def _make_handler(state: _MockS3State):
                     start_after = q.get("start-after", "") if is_v2 else ""
                     marker = q.get("marker", "") if not is_v2 else ""
                     max_keys = int(q.get("max-keys", "1000"))
+                    dm_count = sum(
+                        1
+                        for k, hist in state.objects[bucket].items()
+                        if k.startswith(prefix) and hist and hist[-1].get("delete_marker")
+                    )
+                    if not is_v2 and delimiter and dm_count >= 1000:
+                        if state.defect in ("v1_rewrap_cache_marker", "v1_nested_fallback_cache_marker"):
+                            payload = base64.b64encode(
+                                json.dumps({"fallback": "[rustfs_cache:v2,payload:QQ==]"}).encode()
+                            ).decode()
+                            next_marker = (
+                                f"p/A/[rustfs_cache:v2,scan:1,payload:{payload}]"
+                                if state.defect == "v1_nested_fallback_cache_marker"
+                                else "p/A/[rustfs_cache:v2,payload:QQ==][rustfs_cache:v2,payload:Qg==]"
+                            )
+                            xml = (
+                                "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                                f"<NextMarker>{next_marker}</NextMarker>"
+                                "<CommonPrefixes><Prefix>p/A/</Prefix></CommonPrefixes></ListBucketResult>"
+                            )
+                            self._send(200, xml.encode(), {"Content-Type": "application/xml"})
+                            return
+                        if state.defect == "v1_loop_without_reaching_pg":
+                            index = int(marker.rsplit("/", 1)[-1]) + 1 if marker.startswith("p/C/") else 0
+                            next_marker = f"p/C/{index:04d}"
+                            xml = (
+                                "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                                f"<NextMarker>{next_marker}</NextMarker></ListBucketResult>"
+                            )
+                            self._send(200, xml.encode(), {"Content-Type": "application/xml"})
+                            return
                     token = q.get("continuation-token") if is_v2 else None
 
                     keys = sorted(
@@ -725,6 +757,25 @@ class S3CompatRegressionsTest(unittest.TestCase):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
 
+    def test_s3c_1420_passes_single_page_plain_listing(self):
+        detail = self._run_with_stub("S3C-1420", defect="v1_plain_single_page")
+        self.assertEqual(detail["common_prefixes"], ["p/A/", "p/C/", "p/G/"])
+        self.assertEqual(detail["delete_markers"], 2000)
+        self.assertEqual(detail["pages"], 1)
+
+    def test_s3c_1420_fails_on_rewrapped_cache_marker_and_loop(self):
+        with self.assertRaises(CaseFailed) as rewrap_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_rewrap_cache_marker")
+        self.assertIn("rustfs_cache", str(rewrap_ctx.exception))
+
+        with self.assertRaises(CaseFailed) as nested_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_nested_fallback_cache_marker")
+        self.assertIn("rustfs_cache", str(nested_ctx.exception))
+
+        with self.assertRaises(CaseFailed) as loop_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_loop_without_reaching_pg")
+        self.assertIn("exceeded", str(loop_ctx.exception))
+
     def test_cli_list_and_json_report(self):
         state = _MockS3State()
         server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
@@ -786,6 +837,9 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1417", "cond_mpu_200"),
             ("S3C-1418", "large_meta_503"),
             ("S3C-1419", "killed_mpu_503"),
+            ("S3C-1420", "v1_rewrap_cache_marker"),
+            ("S3C-1420", "v1_nested_fallback_cache_marker"),
+            ("S3C-1420", "v1_loop_without_reaching_pg"),
             ("S3C-1421", "zero_byte_suffix_range_200"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
