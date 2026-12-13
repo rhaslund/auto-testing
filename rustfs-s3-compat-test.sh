@@ -1090,11 +1090,12 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1417:ConditionalMpuCopyAndHeaders:test_s3c1417"
   "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
   "S3C-1419:KilledMultipartAbortable:test_s3c1419"
-  "S3C-1420:ListObjectsV1DelimiterDeleteMarkers:test_s3c1420"
   "S3C-1421:ZeroByteSuffixRange416:test_s3c1421"
   "S3C-1422:SseCChecksumMpuAndCrossPartRange:test_s3c1422"
   "S3C-1423:BatchDeleteUnorderedDuplicateIdempotent:test_s3c1423"
   "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
+  "S3C-1425:EmptyAndInvalidRangeReturns416:test_s3c1425"
+  "S3C-1426:ListObjectsV1DelimiterDeleteMarkers:test_s3c1426_regression"
 )
 
 s3_compat_regression_case() {
@@ -1114,11 +1115,12 @@ test_s3c1416() { s3_compat_regression_case S3C-1416; }
 test_s3c1417() { s3_compat_regression_case S3C-1417; }
 test_s3c1418() { s3_compat_regression_case S3C-1418; }
 test_s3c1419() { s3_compat_regression_case S3C-1419; }
-test_s3c1420() { s3_compat_regression_case S3C-1420; }
 test_s3c1421() { s3_compat_regression_case S3C-1421; }
 test_s3c1422() { s3_compat_regression_case S3C-1422; }
 test_s3c1423() { s3_compat_regression_case S3C-1423; }
 test_s3c1424() { s3_compat_regression_case S3C-1424; }
+test_s3c1425() { s3_compat_regression_case S3C-1425; }
+test_s3c1426_regression() { s3_compat_regression_case S3C-1426; }
 
 run_s3_regression_cases() {
   local entry cid cname fn
@@ -4142,7 +4144,7 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1420,S3C-1421,S3C-1422,S3C-1423,S3C-1424" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424,S3C-1425,S3C-1426" ;;
           *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift
