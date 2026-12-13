@@ -45,7 +45,8 @@ def process():
             raw = Path(f"/proc/{state['pid']}/environ").read_bytes().decode().split('\0')
             environment = dict(item.split('=', 1) for item in raw if '=' in item)
             observed = {key: environment.get(key) for key in ('RUSTFS_UNSAFE_BYPASS_DISK_CHECK', 'MINIO_CI',
-                        'RUSTFS_SCANNER_ENABLED', 'RUSTFS_HEAL_ENABLED', 'RUSTFS_HEAL_AUTO_HEAL_ENABLE', 'RUSTFS_HEAL_MRF_ENABLE')}
+                        'RUSTFS_SCANNER_ENABLED', 'RUSTFS_HEAL_ENABLED', 'RUSTFS_HEAL_AUTO_HEAL_ENABLE',
+                        'RUSTFS_HEAL_MRF_ENABLE', 'RUSTFS_HEAL_TASK_TIMEOUT_SECS')}
         except (FileNotFoundError, ProcessLookupError):
             running = False
     return {**state, 'running': running, 'observedEnvironment': observed}

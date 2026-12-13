@@ -151,6 +151,44 @@ aws_run_site2() {
         self.assertNotEqual(self.run_case("list_error").returncode, 0)
 
 
+class ReplicaDeleteMarkerRedeliveryTests(unittest.TestCase):
+    def run_case(self, helper_status):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        case = source[source.index("test_rep114() {"):source.index("\n# ==================== Site replication test cases")]
+        harness = r"""
+set -u
+SCRIPT_DIR=/suite
+API_ENDPOINT=http://source:9000
+SITE2_ENDPOINT=http://target:19000
+ACCESS_KEY=access
+SECRET_KEY=secret
+REGION=us-east-1
+python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; return "${HELPER_STATUS}"; }
+"""
+        return subprocess.run(["bash", "-c", harness + case + "\ntest_rep114\n"],
+                              env={**os.environ, "HELPER_STATUS": str(helper_status)},
+                              capture_output=True, text=True, timeout=5)
+
+    def test_plays_the_replica_request_against_the_target_site(self):
+        result = self.run_case(0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout.strip(),
+            "access:secret /suite/scripts/replica_delete_marker_redelivery.py "
+            "--endpoint http://target:19000 --case REP-114")
+
+    def test_every_helper_failure_is_a_failed_case(self):
+        # run_test reads exit status 2 as UNSUPPORTED; 64 is the helper's usage error.
+        for helper_status in (1, 2, 64):
+            with self.subTest(helper_status=helper_status):
+                self.assertEqual(self.run_case(helper_status).returncode, 1)
+
+    def test_the_bucket_suite_runs_the_case(self):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        suite = source[source.index("run_all_bucket_tests() {"):source.index("\ntest_rep101() {")]
+        self.assertIn('run_test REP-114 "ReplicaDeleteMarkerRedelivery"', suite)
+
+
 class SiteReplicationTests(unittest.TestCase):
     def test_both_sites_report_exactly_two_distinct_deployments(self):
         source = (ROOT / "rustfs-replication-test.sh").read_text()

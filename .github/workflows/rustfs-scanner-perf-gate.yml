@@ -154,6 +154,17 @@ jobs:
           fi
           cat "${REPORT_FILE}" >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Publish daily functional report
+        if: ${{ always() }}
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: ${{ runner.temp }}/rustfs-scanner-perf-gate-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+          SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
+          SUITE: scanner-perf-gate
+        run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
+
       - name: Upload performance gate artifacts
         if: ${{ always() && steps.evidence.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

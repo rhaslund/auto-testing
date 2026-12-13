@@ -173,6 +173,17 @@ jobs:
           path: ${{ env.FUNCTIONAL_ARTIFACTS_DIR }}
           if-no-files-found: error
 
+      - name: Publish daily functional report
+        if: ${{ always() }}
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
+          REPORT_FILE: ${{ runner.temp }}/rustfs-scanner-all-in-one-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+          SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
+          SUITE: scanner-all-in-one
+        run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
+
       - name: Cleanup environment (after)
         id: environment_cleanup
         timeout-minutes: 5
