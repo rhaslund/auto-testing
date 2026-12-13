@@ -145,6 +145,10 @@ Run `python3 scripts/s3_veeam_sosapi_capacity.py --rustfs-bin /absolute/path/to/
 
 Run `python3 -B -m unittest test_s3_veeam_sosapi_capacity.py` to check the response assertions without a RustFS process.
 
+## Capacity after peer inventory expires
+
+Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux RustFS candidate image>` with Docker Compose, Bash, curl with SigV4 support, OpenSSL, and jq. The `admin.degraded-capacity` case starts a disposable four-node EC 12+4 cluster, captures the healthy usable total, stops one peer, and waits for its four inventory records to report missing capacity. A degraded S3 PUT must still succeed and return the exact bytes on GET. The admin API must continue reporting the same usable total with cached provenance and mark used/free capacity partial. After the peer rejoins, both capacity values must report live provenance and the returning node must serve the acknowledged payload. The runner retains response evidence and removes its cluster. [Reported capacity drop](https://github.com/rustfs/rustfs/issues/10270).
+
 ## S3 request ID parity
 
 Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The case checks the two request ID headers on a successful GET and a missing object, the ID in the error XML, and the matching HTTP completion event for each request.
@@ -655,7 +659,7 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/rolling_upgrade_rollback.py` | Mixed-version rolling upgrade/rollback availability, package `/etc/default/rustfs` preservation, and MinIO adoption (`UPG-501..UPG-504`); also accessible via `./rustfs-upgrade-test.sh --rolling-probe` | `test_rolling_upgrade_rollback.py` |
 | `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
 | `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
-| `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..112`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
+| `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..113`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
 | `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
 | `scripts/memory_rss_ratchet_probe.py` | Multi-round list/PUT/DeleteObjects/5-way UploadPart RSS ceiling and idle-recovery verifier | `test_memory_rss_ratchet_probe.py` |
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |

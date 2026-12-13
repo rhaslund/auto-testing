@@ -3821,6 +3821,342 @@ def _fixture_raw_residue_hooks(
     return inject, verify, cleanup
 
 
+def compute_degraded_set_quorums(profile: PoolSpec) -> dict[str, int]:
+    """Compute read, write, and delete-recovery quorums for a PoolSpec erasure set (rustfs/rustfs#9991)."""
+    stripe_width = profile.stripe_width
+    parity_shards = profile.parity
+    data_shards = stripe_width - parity_shards
+    read_quorum = data_shards
+    write_quorum = data_shards + (1 if data_shards == parity_shards else 0)
+    return {
+        "stripeWidth": stripe_width,
+        "dataShards": data_shards,
+        "parityShards": parity_shards,
+        "readQuorum": read_quorum,
+        "writeQuorum": write_quorum,
+        "deleteRecoveryQuorum": write_quorum,
+    }
+
+
+def verify_degraded_set_delete_recovery_quorum(
+    profile: PoolSpec,
+    *,
+    online_drives_per_set: int,
+    ack_drives: int,
+    heal_committed: bool,
+    status_snapshot: Mapping[str, object] | None = None,
+    label: str = "degraded-set-delete-recovery-quorum",
+) -> dict[str, object]:
+    """Enforce the rustfs/rustfs#9991 degraded-set heal delete-recovery write-quorum invariant.
+
+    - Below write quorum (ack_drives < W, even when online_drives_per_set >= R): delete-recovery
+      must never commit or silently clear pending_keys/waiting_quorum.
+    - At or above write quorum (ack_drives >= W): degraded delete-recovery must be allowed to
+      commit cleanly across the surviving write-quorum drives.
+    """
+    quorums = compute_degraded_set_quorums(profile)
+    width = quorums["stripeWidth"]
+    read_quorum = quorums["readQuorum"]
+    write_quorum = quorums["writeQuorum"]
+    require(
+        0 <= online_drives_per_set <= width,
+        f"{label}: online_drives_per_set={online_drives_per_set} outside [0, {width}]",
+    )
+    require(
+        0 <= ack_drives <= online_drives_per_set,
+        f"{label}: ack_drives={ack_drives} outside [0, {online_drives_per_set}]",
+    )
+
+    if ack_drives < write_quorum:
+        require(
+            not heal_committed,
+            f"{label}: degraded-set delete-recovery falsely committed with {ack_drives} < W={write_quorum} "
+            f"(R={read_quorum}, N={width}) drives (rustfs/rustfs#9991 quorum violation)",
+        )
+        if status_snapshot is not None:
+            norm = extract_delete_recovery_status(status_snapshot)
+            waiting = norm.get("waiting_quorum") or 0
+            pending = int(norm["pending_keys"])
+            require(
+                pending > 0 or waiting > 0,
+                f"{label}: sub-W degraded delete-recovery ({ack_drives} < W={write_quorum}) silently "
+                f"cleared pending_keys and waiting_quorum without quorum",
+            )
+    else:
+        require(
+            heal_committed,
+            f"{label}: degraded-set delete-recovery failed to commit despite {ack_drives} >= W={write_quorum} "
+            f"(R={read_quorum}, N={width}) online drives",
+        )
+
+    return {
+        **quorums,
+        "onlineDrivesPerSet": online_drives_per_set,
+        "ackDrives": ack_drives,
+        "hasReadQuorum": online_drives_per_set >= read_quorum,
+        "hasWriteQuorum": ack_drives >= write_quorum,
+        "healCommitted": heal_committed,
+    }
+
+
+def probe_degraded_set_delete_recovery_quorum(
+    cluster,
+    active_nodes: Sequence[int],
+    profile: PoolSpec,
+    fault_nodes: Sequence[int],
+    *,
+    bucket: str = "regression-9991-degraded-dr-quorum",
+    key: str = "degraded/quorum-target.bin",
+    status_probe: Callable[[int], Mapping[str, object]] | None = None,
+    require_status_endpoint: bool = True,
+    max_recovery_settle_seconds: float = DEFAULT_DELETE_RECOVERY_SETTLE_SECONDS,
+    poll_interval: float = 0.05,
+    stability_checks: int = 1,
+    label: str = "degraded-set-delete-recovery-quorum-probe",
+) -> dict[str, object]:
+    """Live-cluster probe for degraded-set delete-recovery quorum invariance (rustfs/rustfs#9991)."""
+    nodes = tuple(active_nodes)
+    faults = tuple(fault_nodes)
+    require(len(faults) >= 1 and all(n in nodes for n in faults), f"{label}: invalid fault_nodes={faults!r}")
+    surviving = tuple(n for n in nodes if n not in faults)
+    require(len(surviving) >= 1, f"{label}: need at least one surviving node")
+    coordinator = surviving[0]
+    quorums = compute_degraded_set_quorums(profile)
+    drives_per_node_per_set = (profile.drives + profile.set_count - 1) // profile.set_count
+    online_drives = max(0, quorums["stripeWidth"] - len(faults) * drives_per_node_per_set)
+    can_commit_degraded = online_drives >= quorums["writeQuorum"]
+
+    payload_bytes = hashlib.shake_128(f"9991-degraded-{bucket}-{key}".encode()).digest(8192)
+    with cluster.s3(coordinator) as s3:
+        s3.create_bucket(Bucket=bucket)
+        s3.put_object(Bucket=bucket, Key=key, Body=payload_bytes)
+
+    cluster.stop(faults)
+    degraded_error: str | None = None
+    degraded_delete_accepted = False
+    try:
+        with cluster.s3(coordinator) as s3:
+            try:
+                s3.delete_object(Bucket=bucket, Key=key)
+                degraded_delete_accepted = True
+            except ClientError as exc:
+                err = exc.response.get("Error", {})
+                degraded_error = f"{err.get('Code', 'ClientError')}: {err.get('Message', '')}"
+        degraded_status = {
+            node: probe_delete_recovery_status(
+                cluster, node, status_probe=status_probe, allow_unsupported=not require_status_endpoint
+            )
+            for node in surviving
+        }
+        if not can_commit_degraded:
+            for node, snap in degraded_status.items():
+                if snap is not None:
+                    verify_degraded_set_delete_recovery_quorum(
+                        profile,
+                        online_drives_per_set=online_drives,
+                        ack_drives=online_drives,
+                        heal_committed=False,
+                        status_snapshot=snap,
+                        label=f"{label}-node{node}-sub-w",
+                    )
+        else:
+            require(
+                degraded_delete_accepted,
+                f"{label}: degraded delete failed unexpectedly despite online={online_drives} >= W={quorums['writeQuorum']}: "
+                f"{degraded_error}",
+            )
+    finally:
+        cluster.start(faults)
+        cluster.wait_ready(nodes)
+
+    if not degraded_delete_accepted:
+        with cluster.s3(coordinator) as s3:
+            s3.delete_object(Bucket=bucket, Key=key)
+
+    settlement = verify_delete_recovery_settled(
+        cluster,
+        nodes,
+        restarted_nodes=faults,
+        timeout=max_recovery_settle_seconds,
+        poll_interval=poll_interval,
+        stability_checks=stability_checks,
+        label=f"{label}-settled",
+        status_probe=status_probe,
+        require_status_endpoint=require_status_endpoint,
+        write_evidence=False,
+    )
+
+    for node in nodes:
+        with cluster.s3(node) as s3:
+            try:
+                s3.head_object(Bucket=bucket, Key=key)
+            except ClientError as exc:
+                status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                require(status == 404, f"{label}: node{node} HEAD deleted key returned HTTP {status} instead of 404")
+            else:
+                raise AssertionError(f"{label}: node{node} resurrected deleted key {key!r} after peer rejoin")
+
+    with cluster.s3(coordinator) as s3:
+        s3.delete_bucket(Bucket=bucket)
+
+    report = {
+        **quorums,
+        "onlineDrivesPerSet": online_drives,
+        "canCommitDegraded": can_commit_degraded,
+        "degradedDeleteAccepted": degraded_delete_accepted,
+        "degradedError": degraded_error,
+        "settlement": settlement,
+    }
+    if hasattr(cluster, "evidence"):
+        write_json(cluster.evidence / f"{label}.json", report)
+    return report
+
+
+def verify_post_expand_bulk_delete_lock_windowing(
+    cluster,
+    active_nodes: Sequence[int],
+    pool_count: int,
+    *,
+    bucket: str = "regression-9991-bulk-delete",
+    key_count: int = 128,
+    writer_count: int = 4,
+    writer_rounds: int = 4,
+    label: str = "post-expand-9991-bulk-delete-lock-window",
+) -> dict[str, object]:
+    """Verify multi-pool bulk-delete proportional 32..96 key lock-windowing and zero HTTP 503 under
+    concurrent PutObject writers post-expansion (rustfs/rustfs#9991).
+    """
+    from scripts.s3_bulk_delete_regressions import (
+        MAX_LOCK_WINDOW_KEYS,
+        MIN_LOCK_WINDOW_KEYS,
+        partition_bulk_delete_lock_windows,
+    )
+
+    nodes = tuple(active_nodes)
+    require(len(nodes) >= 1, f"{label}: active_nodes must not be empty")
+    require(pool_count >= 1, f"{label}: pool_count must be >= 1")
+    require(key_count >= MIN_LOCK_WINDOW_KEYS, f"{label}: key_count must be >= {MIN_LOCK_WINDOW_KEYS}")
+    coordinator = nodes[-1]
+
+    target_keys = [f"bulk/{idx:04d}.bin" for idx in range(key_count)]
+    writer_keys = [f"writers/hot-{idx:02d}.bin" for idx in range(writer_count)]
+    seed_payload = hashlib.shake_128(f"9991-bulk-seed-{bucket}".encode()).digest(4096)
+    writer_payload = hashlib.shake_128(f"9991-writer-{bucket}".encode()).digest(4096)
+
+    with cluster.s3(coordinator) as s3:
+        s3.create_bucket(Bucket=bucket)
+        for key in target_keys:
+            s3.put_object(Bucket=bucket, Key=key, Body=seed_payload)
+        for key in writer_keys:
+            s3.put_object(Bucket=bucket, Key=key, Body=writer_payload)
+
+    windows = partition_bulk_delete_lock_windows(
+        [{"Key": key} for key in target_keys],
+        pool_count=pool_count,
+        writer_concurrency=writer_count,
+    )
+    window_sizes = [len(window) for window in windows]
+    require(
+        all(MIN_LOCK_WINDOW_KEYS <= size <= MAX_LOCK_WINDOW_KEYS for size in window_sizes),
+        f"{label}: lock windows {window_sizes!r} violated [{MIN_LOCK_WINDOW_KEYS}, {MAX_LOCK_WINDOW_KEYS}] bounds",
+    )
+
+    http_503_errors: list[dict[str, object]] = []
+    writer_failures: list[str] = []
+    delete_entry_errors: list[dict[str, object]] = []
+    writer_successes = 0
+    lock = threading.Lock()
+    stop_writers = threading.Event()
+    writers_ready = threading.Event()
+    active_writers = 0
+
+    def _run_writer(worker_idx: int) -> None:
+        nonlocal active_writers, writer_successes
+        node = nodes[worker_idx % len(nodes)]
+        key = writer_keys[worker_idx % len(writer_keys)]
+        with cluster.s3(node) as s3:
+            with lock:
+                active_writers += 1
+                if active_writers >= writer_count:
+                    writers_ready.set()
+            for round_idx in range(writer_rounds):
+                if stop_writers.is_set() and round_idx > 0:
+                    break
+                try:
+                    s3.put_object(Bucket=bucket, Key=key, Body=writer_payload)
+                    with lock:
+                        writer_successes += 1
+                except ClientError as exc:
+                    err = exc.response.get("Error", {})
+                    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    code = str(err.get("Code", "ClientError"))
+                    with lock:
+                        if status == 503 or code in {"ServiceUnavailable", "SlowDown"}:
+                            http_503_errors.append({"phase": "writer", "node": node, "key": key, "status": status, "code": code})
+                        writer_failures.append(f"writer-{worker_idx}(node{node}): HTTP {status} {code}")
+                    break
+
+    deleted_count = 0
+    with ThreadPoolExecutor(max_workers=writer_count) as pool:
+        futures = [pool.submit(_run_writer, idx) for idx in range(writer_count)]
+        writers_ready.wait(timeout=2.0)
+        with cluster.s3(coordinator) as s3:
+            for window_idx, window in enumerate(windows):
+                try:
+                    resp = s3.delete_objects(Bucket=bucket, Delete={"Objects": window, "Quiet": False})
+                except ClientError as exc:
+                    err = exc.response.get("Error", {})
+                    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    code = str(err.get("Code", "ClientError"))
+                    if status == 503 or code in {"ServiceUnavailable", "SlowDown"}:
+                        http_503_errors.append({"phase": "delete_objects", "windowIndex": window_idx, "status": status, "code": code})
+                    raise AssertionError(
+                        f"{label}: DeleteObjects window {window_idx} failed with HTTP {status} {code} (rustfs/rustfs#9991)"
+                    ) from exc
+                deleted_count += len(resp.get("Deleted", []))
+                for entry_err in resp.get("Errors", []):
+                    code = str(entry_err.get("Code", ""))
+                    if code in {"ServiceUnavailable", "SlowDown"}:
+                        http_503_errors.append({"phase": "delete_entry", "windowIndex": window_idx, "key": entry_err.get("Key"), "code": code})
+                    delete_entry_errors.append(dict(entry_err))
+        stop_writers.set()
+        for future in futures:
+            future.result()
+
+    require(
+        not http_503_errors,
+        f"{label}: observed HTTP 503 / ServiceUnavailable under multi-pool bulk-delete + concurrent writers "
+        f"(rustfs/rustfs#9991): {http_503_errors}",
+    )
+    require(not writer_failures, f"{label}: concurrent writer failures: {writer_failures}")
+    require(not delete_entry_errors, f"{label}: DeleteObjects entry errors: {delete_entry_errors}")
+    require(deleted_count == key_count, f"{label}: deleted {deleted_count} != expected {key_count}")
+
+    with cluster.s3(coordinator) as s3:
+        listed = [item["Key"] for item in s3.list_objects_v2(Bucket=bucket).get("Contents", [])]
+        remaining_bulk = [key for key in listed if key.startswith("bulk/")]
+        require(not remaining_bulk, f"{label}: bulk keys survived lock-windowed delete: {remaining_bulk[:5]}")
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": key} for key in writer_keys], "Quiet": False})
+        s3.delete_bucket(Bucket=bucket)
+
+    report = {
+        "poolCount": pool_count,
+        "keyCount": key_count,
+        "windowSizes": window_sizes,
+        "minWindowSize": min(window_sizes),
+        "maxWindowSize": max(window_sizes),
+        "deletedCount": deleted_count,
+        "writerSuccesses": writer_successes,
+        "http503Count": len(http_503_errors),
+        "http503Errors": http_503_errors,
+        "deleteEntryErrors": delete_entry_errors,
+        "writerFailures": writer_failures,
+    }
+    if hasattr(cluster, "evidence"):
+        write_json(cluster.evidence / f"{label}.json", report)
+    return report
+
+
 def run_post_expand_rsi_regressions(
     cluster,
     active_nodes: Sequence[int],

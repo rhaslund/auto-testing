@@ -5,10 +5,10 @@ Covers:
 - STOR-138..STOR-140: Quota v2 sharded credit reclaim & cross-node reload (#9807,
   #8728, #9271), compressed/SSE raw movement integrity (#6025), and large flat-bucket
   listing latency & zero 503 (#9395, #9028).
-- TBL-108..TBL-112: AWS SDK CreateTableBucket & CreateVectorBucket (#9806),
+- TBL-108..TBL-113: AWS SDK CreateTableBucket & CreateVectorBucket (#9806),
   RenameTable crash recovery (#9421), empty catalog DeleteBucket (#8805, #9294),
-  cross-node enablement & vended credential isolation (#8993, #9184), and
-  merge/overwrite/delete correctness (#9631, #9632).
+  cross-node enablement & vended credential isolation (#8993, #9184),
+  merge/overwrite/delete correctness (#9631, #9632), and vector bucket deletion (rustfs/backlog#3407).
 - EVT-109..EVT-112 & AUD-108: Recreated bucket zero ghost events (#9500),
   unreachable target quarantine & bare DELETE (#9545), DeleteMarkerCreated
   versionId (#8835), Kafka key decode & partition affinity (#9437), and audit
@@ -41,6 +41,7 @@ if str(_ROOT) not in sys.path:
 
 from scripts.lib.s3_sigv4 import (
     CaseFailed,
+    Response,
     SigV4Client,
     deterministic_bytes,
     require_error,
@@ -241,7 +242,7 @@ def case_stor_140(ctx: EnterpriseContext) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# TBL-108..TBL-112
+# TBL-108..TBL-113
 # ---------------------------------------------------------------------------
 
 
@@ -360,6 +361,44 @@ def case_tbl_112(ctx: EnterpriseContext) -> dict[str, Any]:
     if rows != [{"id": 2, "val": "updated"}, {"id": 3, "val": "inserted"}]:
         raise CaseFailed(f"table merge/overwrite/delete produced wrong row set: {rows!r}")
     return {"table_bucket": tb_name, "final_rows": rows}
+
+
+def case_tbl_113(ctx: EnterpriseContext) -> dict[str, Any]:
+    """Reject deletion with a live index, preserve vector data and allow empty bucket recreation."""
+    bucket = unique_bucket("vec113")
+
+    def request(operation: str, **fields: Any) -> Response:
+        return ctx.client.request(
+            "POST", f"/{operation}", service="s3vectors", headers={"Content-Type": "application/json"},
+            body=json.dumps({"vectorBucketName": bucket, **fields}).encode(),
+        )
+
+    require_status(request("CreateVectorBucket"), 200, "create empty vector bucket")
+    require_status(request("DeleteVectorBucket"), 200, "delete empty vector bucket")
+    require_error(request("GetVectorBucket"), (404,), ("NotFoundException",), "read deleted vector bucket")
+    require_status(request("CreateVectorBucket"), 200, "recreate vector bucket with the same name")
+
+    index = "test.index"
+    vector = {"key": "retained", "data": {"float32": [1.25, -2.5]}}
+    require_status(
+        request("CreateIndex", indexName=index, dataType="float32", dimension=2, distanceMetric="euclidean"),
+        200, "create vector index",
+    )
+    require_status(request("PutVectors", indexName=index, vectors=[vector]), 200, "write vector")
+    require_error(request("DeleteVectorBucket"), (409,), ("ConflictException",), "delete nonempty vector bucket")
+    read = request("GetVectors", indexName=index, keys=[vector["key"]], returnData=True)
+    require_status(read, 200, "read vector after rejected deletion")
+    vectors = read.json().get("vectors")
+    if vectors != [vector]:
+        raise CaseFailed(f"expected preserved vector {vector!r}, got {vectors!r}")
+    require_status(request("DeleteIndex", indexName=index), 200, "delete test index")
+    # Index retention can keep its bucket nonempty until catalog maintenance runs.
+    cleanup = request("DeleteVectorBucket")
+    if cleanup.status == 409:
+        require_error(cleanup, (409,), ("ConflictException",), "retained index cleanup")
+    else:
+        require_status(cleanup, 200, "delete test bucket")
+    return {"bucket": bucket, "index": index, "key": vector["key"], "bucket_deleted": cleanup.status == 200}
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +664,7 @@ CASES = {
     "TBL-110": ("EmptyCatalogDeleteBucketAndCreateLatency", case_tbl_110),
     "TBL-111": ("CrossNodeTableEnablementAndVendedCredIsolation", case_tbl_111),
     "TBL-112": ("TableMergeOverwriteAndDeleteRegression", case_tbl_112),
+    "TBL-113": ("VectorBucketDeletePreservesNonemptyIndex", case_tbl_113),
     "EVT-109": ("RecreatedBucketZeroGhostEvents", case_evt_109),
     "EVT-110": ("UnreachableTargetQuarantineAndBareDelete", case_evt_110),
     "EVT-111": ("DeleteMarkerCreatedIncludesVersionId", case_evt_111),

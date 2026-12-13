@@ -190,12 +190,11 @@ python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; r
 
 
 class SiteReplicationTests(unittest.TestCase):
-    def test_both_sites_report_exactly_two_distinct_deployments(self):
-        source = (ROOT / "rustfs-replication-test.sh").read_text()
-        case = source[source.index("test_site101() {"):source.index("\n# admin_wait_user")]
-        harness = r"""
+    SITE101_HARNESS = r"""
 API_ENDPOINT=http://first
 SITE2_ENDPOINT=http://second
+SITE1_NAME=site1
+SITE2_NAME=site2
 endpoint_host_prefix() { echo site; }
 site_add_payload() { echo '{}'; }
 signed_request() { echo '{"success":true}'; }
@@ -203,18 +202,57 @@ signed_code() { echo 200; }
 admin_api() { echo "$FIRST"; }
 site2_admin_api() { echo "$SECOND"; }
 """
-        def info(ids):
-            return json.dumps({"enabled": True, "sites": [{"deploymentID": value} for value in ids]})
+    SITE101_NAMES = ("site1", "site2")
 
+    def run_site101(self, first, second):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        case = source[source.index("test_site101() {"):source.index("\n# admin_wait_user")]
+        return subprocess.run(
+            ["bash", "-c", self.SITE101_HARNESS + case + "\ntest_site101"],
+            env={**os.environ, "FIRST": first, "SECOND": second},
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def site_info(self, own, ids=("a", "b"), names=SITE101_NAMES):
+        sites = [{"deploymentID": value, "name": name} for value, name in zip(ids, names)]
+        return json.dumps({"enabled": True, "name": own, "sites": sites})
+
+    def test_both_sites_report_exactly_two_distinct_deployments(self):
         valid = ["a", "b"]
-        for first, second in ((valid, valid), (valid + [""], valid), (valid, valid + [""]), (valid, ["a", "a"])):
+        padded_ids, padded_names = [*valid, ""], [*self.SITE101_NAMES, "site3"]
+        cases = (
+            (self.site_info("site1"), self.site_info("site2"), True),
+            (self.site_info("site1", padded_ids, padded_names), self.site_info("site2"), False),
+            (self.site_info("site1"), self.site_info("site2", padded_ids, padded_names), False),
+            (self.site_info("site1"), self.site_info("site2", ["a", "a"]), False),
+        )
+        for first, second, passes in cases:
             with self.subTest(first=first, second=second):
-                result = subprocess.run(
-                    ["bash", "-c", harness + case + "\ntest_site101"],
-                    env={**os.environ, "FIRST": info(first), "SECOND": info(second)},
-                    capture_output=True, text=True, timeout=10,
-                )
-                self.assertEqual(result.returncode == 0, first == second == valid, result.stdout + result.stderr)
+                result = self.run_site101(first, second)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+
+    def test_both_sites_carry_the_names_the_add_request_gave(self):
+        # The site that receives `add` kept a name inferred from its endpoint host on itself and on its peer.
+        inferred = ("127.0.0.1", "site2")
+        cases = (
+            ("receiving site keeps an inferred name",
+             self.site_info("127.0.0.1", names=inferred), self.site_info("site2", names=inferred)),
+            ("only the peer's view lists the inferred name",
+             self.site_info("site1"), self.site_info("site2", names=inferred)),
+            ("receiving site reports another site's name as its own",
+             self.site_info("site2"), self.site_info("site2")),
+            ("peer reports another site's name as its own",
+             self.site_info("site1"), self.site_info("site1")),
+            ("info carries no site names",
+             json.dumps({"enabled": True, "sites": [{"deploymentID": "a"}, {"deploymentID": "b"}]}), self.site_info("site2")),
+        )
+        for label, first, second in cases:
+            with self.subTest(label):
+                result = self.run_site101(first, second)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("as the add request did", result.stdout)
+        swapped = self.site_info("site1", names=("site2", "site1"))
+        self.assertEqual(self.run_site101(swapped, self.site_info("site2")).returncode, 0, "site order is not significant")
 
 
 class ReplicationPollingTests(unittest.TestCase):

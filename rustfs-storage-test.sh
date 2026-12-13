@@ -843,10 +843,34 @@ quota_v1_ledger_events() {
       | {op, acquire_ms}]}'
 }
 
+# Wait until the diagnostic log shows exactly the admission, commit marker and
+# settlement acquisitions for one request.
+quota_v1_wait_ledger() {
+  local started="$1" request="$2" bucket="$3" out="$4" deadline
+  deadline=$((SECONDS + 30))
+  while :; do
+    printf 'sudo -n journalctl -u rustfs --since "@%s" --no-pager -o cat\n' "${started}" |
+      run_remote "${NODES[0]}" |
+      quota_v1_ledger_events "${request}" "config/quota-ledger/${bucket}.json" > "${out}" || return 1
+    if jq -e '.acquisitions | map(.op) | sort == ["quota_ledger_admission", "quota_ledger_mark_commit_started", "quota_ledger_settlement"]' \
+      "${out}" >/dev/null; then
+      return 0
+    fi
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "unexpected v1 ledger acquisitions for request ${request}"
+      cat "${out}"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 test_stor137() {
   local fixture="${TEST_TMP}/quota-v1" bucket=stor137-load hard_bucket=stor137-hard
-  local i pid result status cause request small_sha payload_sha started deadline elapsed successes=0
+  local i pid result status cause request small_sha payload_sha started elapsed successes=0
   local pids=() burst_failed=0 events="${TEST_TMP}/quota-v1-ledger.json"
+  local overwrite_started overwrite_request control_request overwrite_events="${TEST_TMP}/quota-v1-overwrite-ledger.json"
+  local control_events="${TEST_TMP}/quota-v1-control-ledger.json"
   mkdir -p "${fixture}" || return 1
   printf x > "${fixture}/byte" || return 1
   make_test_file "${fixture}/payload" $((32 * 1024 * 1024)) || return 1
@@ -862,22 +886,31 @@ test_stor137() {
   [ "$(cat "${fixture}/witness.status")" = 200 ] || return 1
   request="$(awk 'tolower($1) == "x-amz-request-id:" {sub(/\r$/, "", $2); print $2}' "${fixture}/witness.headers")"
   [ -n "${request}" ] || { echo "witness response is missing its request ID"; return 1; }
-  deadline=$((SECONDS + 30))
-  while :; do
-    printf 'sudo -n journalctl -u rustfs --since "@%s" --no-pager -o cat\n' "${started}" |
-      run_remote "${NODES[0]}" |
-      quota_v1_ledger_events "${request}" "config/quota-ledger/${bucket}.json" > "${events}" || return 1
-    if jq -e '.acquisitions | map(.op) | sort == ["quota_ledger_admission", "quota_ledger_mark_commit_started", "quota_ledger_settlement"]' \
-      "${events}" >/dev/null; then
-      break
-    fi
-    if [ "${SECONDS}" -ge "${deadline}" ]; then
-      echo "unexpected v1 ledger acquisitions for the witness request"
-      cat "${events}"
-      return 1
-    fi
-    sleep 1
-  done
+  quota_v1_wait_ledger "${started}" "${request}" "${bucket}" "${events}" || return 1
+
+  # A same-size overwrite changes no accounted bytes and must be admitted
+  # without acquiring the bucket's v1 ledger lock (rustfs#9690).
+  overwrite_started="$(printf 'date +%%s\n' | run_remote "${NODES[0]}")" || return 1
+  [[ "${overwrite_started}" =~ ^[0-9]+$ ]] || return 1
+  quota_v1_put "${bucket}" lock-count "${fixture}/byte" "${small_sha}" "${fixture}/overwrite" || return 1
+  [ "$(cat "${fixture}/overwrite.status")" = 200 ] || return 1
+  overwrite_request="$(awk 'tolower($1) == "x-amz-request-id:" {sub(/\r$/, "", $2); print $2}' "${fixture}/overwrite.headers")"
+  [ -n "${overwrite_request}" ] || { echo "overwrite response is missing its request ID"; return 1; }
+  # A growing control write proves the log advanced past the overwrite before
+  # asserting that the overwrite produced no ledger acquisitions.
+  quota_v1_put "${bucket}" overwrite-control "${fixture}/byte" "${small_sha}" "${fixture}/control" || return 1
+  [ "$(cat "${fixture}/control.status")" = 200 ] || return 1
+  control_request="$(awk 'tolower($1) == "x-amz-request-id:" {sub(/\r$/, "", $2); print $2}' "${fixture}/control.headers")"
+  [ -n "${control_request}" ] || { echo "control response is missing its request ID"; return 1; }
+  quota_v1_wait_ledger "${overwrite_started}" "${control_request}" "${bucket}" "${control_events}" || return 1
+  printf 'sudo -n journalctl -u rustfs --since "@%s" --no-pager -o cat\n' "${overwrite_started}" |
+    run_remote "${NODES[0]}" |
+    quota_v1_ledger_events "${overwrite_request}" "config/quota-ledger/${bucket}.json" > "${overwrite_events}" || return 1
+  if jq -e '.acquisitions | length != 0' "${overwrite_events}" >/dev/null; then
+    echo "a same-size overwrite must not acquire the v1 quota ledger"
+    cat "${overwrite_events}"
+    return 1
+  fi
 
   started=${SECONDS}
   for i in {1..64}; do
@@ -907,6 +940,11 @@ test_stor137() {
   if [ "$(cat "${fixture}/denied.status")" != 400 ] ||
     ! grep -Fq 'Bucket quota exceeded. Current usage: 1 bytes, limit: 1 bytes' "${fixture}/denied.xml"; then
     echo "hard quota did not reject a one-byte write above the cap"
+    return 1
+  fi
+  quota_v1_put "${hard_bucket}" seed "${fixture}/byte" "${small_sha}" "${fixture}/rewrite" || return 1
+  if [ "$(cat "${fixture}/rewrite.status")" != 200 ]; then
+    echo "a same-size overwrite must be admitted at the hard quota limit"
     return 1
   fi
   aws_run s3api list-objects-v2 --no-paginate --bucket "${hard_bucket}"

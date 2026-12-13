@@ -20,8 +20,8 @@
     "scripts/storage_capacity.py": "01fe5315c8e842fe5c53bf1d1fe530f0c866f25be6a98afd39a5c2d2b91910b7",
     "scripts/table_catalog_credential_errors.py": "ac7f5e27c8a1781cdaab1f2771cdd5a9bec0b81fc7684a4ec2208edf1a3dcdeb",
     "scripts/validation_catalog.py": "70ceb89b9739b09bce7db42673087da39087087c20f5b661b6d29ad34428a028",
-    "scripts/validation_heal/authority.py": "b765c29f8427aa5b39ca64153de22fa8b1b150722721222759f50fe938c3e7d9",
-    "scripts/validation_heal/authority_runner.py": "8b4e0b4db84c6ae566f14fb199e619332df3ee2e0cfc9192eee806fe80afc85f",
+    "scripts/validation_heal/authority.py": "6e85d542a06c49c64965812ddea6387f033b80c01f2b38026c6e19d231626b95",
+    "scripts/validation_heal/authority_runner.py": "1131faf823c03eb78686e87cdba6dc7dfe7d5d14299d29f8f14be2acc0ed96b4",
     "scripts/validation_heal/bounded_volume.py": "56f57d2bef882af81a7bf05365fa8b5ae01f9fcdd515b3bc930e1f36cf98e944",
     "scripts/validation_heal/bucket_metadata.py": "71c12d2f27efa74ef5ee3b86ffcfeb01c79a63f7a0d867ceb2795ac59d299e0c",
     "scripts/validation_heal/bucket_records.py": "2b46fc9923eb9d5f6d913688885580e270ac697c68467f2ce63d484fa3d7c2e1",
@@ -95,7 +95,7 @@
     "test_source_procedure_catalog.py": "b4963f20f92070068d72fcd9d3a9a09e2f28261b2f5b1e83bf4dac3efc6b16a7",
     "test_source_test_migration_inventory.py": "5c0122c6940ea224e7bde57fa1159536ab9ef132cf9d34517fe27c053a56b972",
     "test_validation_heal.py": "f09aa0c8fd9f0710968dd28b27450d8b440d952d39692929f558eb54f66baef9",
-    "test_validation_heal_authority.py": "a4334246aa9572be05a3d6881779df1e2495d9706d3a9289ba9437ac866a688a",
+    "test_validation_heal_authority.py": "23a0f86fe4d8fbd70c2aef02e218247ad8efaf79eb9b7a86580155e966182a30",
     "test_validation_heal_availability.py": "42e394d6c00359a6cb958d294af5c4eb5602c8cdb2b7c413d07584e2c9f79acc",
     "test_validation_heal_bucket_metadata.py": "331bb5aa9bce132bd2d69b81262dae0eeffd76761139c9a382dd3884f400fb1c",
     "test_validation_heal_caller_abort.py": "0d67e6f3b399c4c0392c768cf7bf9d7dd8e6166d911b942d7ed3826cb0aacfc5",
@@ -137,7 +137,7 @@
     "test_validation_replication.py": "3fe52990470926ef4b9e9f72ab9a0ae5f79c501dad9461ff7d037fc8b7bbe8ec",
     "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
     "test_validation_scanner_usage.py": "52153a44bf38546f3f2f3746b755e25a265eabfa2e07a9634340bfbc3b9e8cfd",
-    "validation-cases.json": "4878e5a72e947e515fa35c745765958cb961fe9f4cca5180c2ccb238564d5567"
+    "validation-cases.json": "e19d9d46a9c732b6bd59451c093f3d81960766ef4323513ced5d3e50c6732e77"
   },
   "cases": [
     {

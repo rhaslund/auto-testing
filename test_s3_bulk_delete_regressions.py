@@ -1058,6 +1058,58 @@ test_s3c213
         self.assertEqual(hook_fail["post_restart_inventory"]["error_code"], "RestartHookFailed")
         self.assertEqual(hook_fail["cleanup"], "PASS")
 
+    def test_issue_9991_proportional_bulk_delete_lock_windowing_bounds_and_order(self):
+        # rustfs/rustfs#9991 Round-4: proportional 32..96-key lock windows for healthy
+        # single-pool and multi-pool DeleteObjects batches.
+        self.assertEqual(probe.compute_bulk_delete_lock_window_size(16, pool_count=2), 16)
+        self.assertEqual(probe.compute_bulk_delete_lock_window_size(128, pool_count=1, writer_concurrency=4), 32)
+        self.assertEqual(probe.compute_bulk_delete_lock_window_size(256, pool_count=2, writer_concurrency=4), 64)
+        self.assertEqual(probe.compute_bulk_delete_lock_window_size(1000, pool_count=3, writer_concurrency=4), 96)
+        self.assertEqual(probe.compute_bulk_delete_lock_window_size(1000, pool_count=4, writer_concurrency=64), 32)
+
+        for pool_count in (1, 2, 3, 4):
+            for batch_size in (32, 33, 64, 96, 97, 100, 128, 256, 500, 1000):
+                with self.subTest(pool_count=pool_count, batch_size=batch_size):
+                    objects = [{"Key": f"target/{idx:04d}"} for idx in range(batch_size)]
+                    windows = probe.partition_bulk_delete_lock_windows(
+                        objects, pool_count=pool_count, writer_concurrency=8,
+                    )
+                    sizes = [len(window) for window in windows]
+                    self.assertTrue(all(32 <= size <= 96 for size in sizes), sizes)
+                    self.assertEqual([entry for window in windows for entry in window], objects)
+
+        for bad_count in (0, 1001, -1):
+            with self.assertRaises(probe.RequestFailure):
+                probe.compute_bulk_delete_lock_window_size(bad_count, pool_count=2)
+
+    def test_issue_9991_concurrent_writers_post_expansion_zero_http_503_gate(self):
+        # Healthy concurrent PutObject writers + DeleteObjects across multi-pool endpoints
+        # must record zero HTTP 503 and zero ServiceUnavailable entry errors.
+        fake = VersionedS3()
+        ok = probe.run_case(
+            "S3C-1309", "on", 32,
+            ["http://pool0-node1.invalid", "http://pool1-node1.invalid"],
+            self.root / "9991-zero-503-ok", workers=4, factory=lambda _: fake,
+        )
+        summary = probe.verify_zero_http_503_result(ok)
+        self.assertEqual(summary["verdict"], "PASS")
+        self.assertEqual(summary["http_503_responses"], 0)
+        self.assertEqual(summary["service_unavailable_entries"], 0)
+        self.assertEqual(summary["load_workers"], 4)
+
+        # Injected HTTP 503 on either DeleteObjects or concurrent PutObject writers must fail loudly.
+        for mutation, expected_code in (("http503", "UnexpectedHttp503UnderBulkDelete"), ("overlap-503", "ConcurrentWriterHttp503")):
+            with self.subTest(mutation=mutation):
+                bad_fake = VersionedS3(mutation)
+                bad = probe.run_case(
+                    "S3C-1307", "on", 16,
+                    ["http://pool0-node1.invalid", "http://pool1-node1.invalid"],
+                    self.root / f"9991-{mutation}", workers=2, factory=lambda _: bad_fake,
+                )
+                with self.assertRaises(probe.RequestFailure) as err:
+                    probe.verify_zero_http_503_result(bad)
+                self.assertEqual(err.exception.code, expected_code)
+
 
 if __name__ == "__main__":
     unittest.main()
