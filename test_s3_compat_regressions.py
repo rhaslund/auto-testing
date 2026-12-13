@@ -674,6 +674,23 @@ def _make_handler(state: _MockS3State):
                     if len(body) == 0 and state.defect == "zero_byte_suffix_range_200":
                         self._send(200, body, hdrs)
                         return
+                    if rng_hdr.startswith("bytes="):
+                        spec = rng_hdr[len("bytes=") :]
+                        suffix = spec[1:] if spec.startswith("-") else None
+                        if len(body) == 0 and suffix not in (None, "0") and state.defect == "empty_suffix_range_206":
+                            hdrs["Content-Range"] = "bytes 0--1/0"
+                            self._send(206, b"", hdrs)
+                            return
+                        if suffix == "0" and state.defect == "zero_suffix_range_206":
+                            hdrs["Content-Range"] = f"bytes {len(body)}-{len(body) - 1}/{len(body)}"
+                            self._send(206, b"", hdrs)
+                            return
+                        if "-" in spec and not spec.startswith("-"):
+                            start_s, _, end_s = spec.partition("-")
+                            if end_s and int(start_s) > int(end_s) and state.defect == "inverted_range_206":
+                                hdrs["Content-Range"] = f"bytes {start_s}-{end_s}/{len(body)}"
+                                self._send(206, b"", hdrs)
+                                return
                     span = parse_byte_range(rng_hdr, len(body))
                     if span is None:
                         self._xml_err(416, "InvalidRange", "Requested range not satisfiable")
@@ -757,23 +774,23 @@ class S3CompatRegressionsTest(unittest.TestCase):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
 
-    def test_s3c_1420_passes_single_page_plain_listing(self):
-        detail = self._run_with_stub("S3C-1420", defect="v1_plain_single_page")
+    def test_s3c_1426_passes_single_page_plain_listing(self):
+        detail = self._run_with_stub("S3C-1426", defect="v1_plain_single_page")
         self.assertEqual(detail["common_prefixes"], ["p/A/", "p/C/", "p/G/"])
         self.assertEqual(detail["delete_markers"], 2000)
         self.assertEqual(detail["pages"], 1)
 
-    def test_s3c_1420_fails_on_rewrapped_cache_marker_and_loop(self):
+    def test_s3c_1426_fails_on_rewrapped_cache_marker_and_loop(self):
         with self.assertRaises(CaseFailed) as rewrap_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_rewrap_cache_marker")
+            self._run_with_stub("S3C-1426", defect="v1_rewrap_cache_marker")
         self.assertIn("rustfs_cache", str(rewrap_ctx.exception))
 
         with self.assertRaises(CaseFailed) as nested_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_nested_fallback_cache_marker")
+            self._run_with_stub("S3C-1426", defect="v1_nested_fallback_cache_marker")
         self.assertIn("rustfs_cache", str(nested_ctx.exception))
 
         with self.assertRaises(CaseFailed) as loop_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_loop_without_reaching_pg")
+            self._run_with_stub("S3C-1426", defect="v1_loop_without_reaching_pg")
         self.assertIn("exceeded", str(loop_ctx.exception))
 
     def test_cli_list_and_json_report(self):
@@ -837,9 +854,12 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1417", "cond_mpu_200"),
             ("S3C-1418", "large_meta_503"),
             ("S3C-1419", "killed_mpu_503"),
-            ("S3C-1420", "v1_rewrap_cache_marker"),
-            ("S3C-1420", "v1_nested_fallback_cache_marker"),
-            ("S3C-1420", "v1_loop_without_reaching_pg"),
+            ("S3C-1425", "empty_suffix_range_206"),
+            ("S3C-1425", "zero_suffix_range_206"),
+            ("S3C-1425", "inverted_range_206"),
+            ("S3C-1426", "v1_rewrap_cache_marker"),
+            ("S3C-1426", "v1_nested_fallback_cache_marker"),
+            ("S3C-1426", "v1_loop_without_reaching_pg"),
             ("S3C-1421", "zero_byte_suffix_range_200"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
