@@ -2027,6 +2027,19 @@ test_s3c303() {
   assert_aws_ok || return 1
   printf '%s' "${AWS_OUT}" | jq -e --arg u "${upload_id}" '.Uploads[]? | select(.UploadId == $u)' >/dev/null \
     || { echo "incomplete upload not listed: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads 0
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e '.MaxUploads == 0 and .IsTruncated == false and ((.Uploads // []) | length) == 0' >/dev/null \
+    || { echo "zero max-uploads wrong: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads 1001
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e --arg u "${upload_id}" \
+    '.MaxUploads == 1000 and .IsTruncated == false and ([.Uploads[]? | select(.UploadId == $u)] | length) == 1' >/dev/null \
+    || { echo "clamped max-uploads wrong: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads=-1
+  assert_aws_fails_with 'InvalidArgument' "negative max-uploads must be refused" || return 1
+  printf '%s' "${AWS_OUT}" | grep -qF 'Argument max-uploads must be an integer between 0 and 2147483647' \
+    || { echo "negative max-uploads wording wrong: ${AWS_OUT}"; return 1; }
   aws_run s3api abort-multipart-upload --bucket "s3c303-b1" --key mp --upload-id "${upload_id}"
   rm_bucket "s3c303-b1"
 }
