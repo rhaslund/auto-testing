@@ -194,6 +194,118 @@ aws_run_as() {
                 )
 
 
+class SseConditionMultipartTest(unittest.TestCase):
+    def test_requires_encrypted_initiation_and_accepts_headerless_parts(self):
+        harness = r"""
+set -Eeu -o pipefail
+admin_user_add() { :; }
+admin_user_remove() { echo user-cleanup >> "$TEST_TMP/steps"; }
+admin_policy_add() { :; }
+admin_policy_attach() { :; }
+admin_api() { echo policy-cleanup >> "$TEST_TMP/steps"; }
+admin_api_code() { echo 200; }
+new_bucket() { :; }
+rm_bucket() { echo bucket-cleanup >> "$TEST_TMP/steps"; }
+aws_run() { AWS_CODE=0 AWS_OUT=""; }
+aws_run_as() {
+  shift 3
+  AWS_CODE=0 AWS_OUT=""
+  local args="$*"
+  case "$2" in
+    put-object)
+      if [ "$SCENARIO" = bug-headerless-put-allowed ] || [[ "$args" == *"--server-side-encryption AES256"* ]]; then
+        AWS_OUT='{"ETag":"\"single-etag\""}'
+      else
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the PutObject operation: Access Denied'
+      fi
+      ;;
+    create-multipart-upload)
+      if [[ "$args" == *"--server-side-encryption AES256"* ]]; then
+        if [ "$SCENARIO" = bug-encrypted-initiation-denied ]; then
+          AWS_CODE=254
+          AWS_OUT='An error occurred (AccessDenied) when calling the CreateMultipartUpload operation: Access Denied'
+        else
+          AWS_OUT='{"UploadId":"upload-115"}'
+        fi
+      elif [ "$SCENARIO" = bug-headerless-initiation-allowed ]; then
+        AWS_OUT='{"UploadId":"unexpected"}'
+      else
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the CreateMultipartUpload operation: Access Denied'
+      fi
+      ;;
+    upload-part)
+      if [ "$SCENARIO" = bug-upload-part-denied ]; then
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the UploadPart operation: Access Denied'
+      else
+        AWS_OUT='{"ETag":"\"part-1\""}'
+      fi
+      ;;
+    upload-part-copy)
+      if [ "$SCENARIO" = bug-upload-part-copy-denied ]; then
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the UploadPartCopy operation: Access Denied'
+      else
+        AWS_OUT='{"CopyPartResult":{"ETag":"\"part-2\""}}'
+      fi
+      ;;
+    complete-multipart-upload)
+      if [ "$SCENARIO" = bug-complete-denied ]; then
+        AWS_CODE=254
+        AWS_OUT='An error occurred (AccessDenied) when calling the CompleteMultipartUpload operation: Access Denied'
+      else
+        AWS_OUT='{"ETag":"\"final-2\""}'
+      fi
+      ;;
+    head-object)
+      if [ "$SCENARIO" = bug-head-missing-sse ]; then
+        AWS_OUT='{}'
+      else
+        AWS_OUT='{"ServerSideEncryption":"AES256"}'
+      fi
+      ;;
+    get-object)
+      if [ "$SCENARIO" = bug-range-mismatch ]; then
+        printf '\0\0\0\0\0\0wrongbytes' > "${@: -1}"
+      else
+        printf '\0\0\0\0\0\0part-two-b' > "${@: -1}"
+      fi
+      ;;
+    *) return 99 ;;
+  esac
+}
+"""
+        helpers = "\n".join(shell_function(name) for name in (
+            "assert_admin_ok", "assert_aws_ok", "aws_error_code", "assert_aws_denied",
+            "case_iam_115_sse_condition_multipart",
+        ))
+        scenarios = (
+            ("expected", 0),
+            ("bug-headerless-put-allowed", 1),
+            ("bug-headerless-initiation-allowed", 1),
+            ("bug-encrypted-initiation-denied", 1),
+            ("bug-upload-part-denied", 1),
+            ("bug-upload-part-copy-denied", 1),
+            ("bug-complete-denied", 1),
+            ("bug-head-missing-sse", 1),
+            ("bug-range-mismatch", 1),
+        )
+        for scenario, expected in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["bash", "-c", harness + helpers + "\nif case_iam_115_sse_condition_multipart; then exit 0; else exit 1; fi"],
+                    env={**os.environ, "TEST_TMP": directory, "SCENARIO": scenario},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual(
+                    (Path(directory) / "steps").read_text().splitlines(),
+                    ["bucket-cleanup", "user-cleanup", "policy-cleanup"],
+                )
+
+
 class AdminResponseDiagnosticsTest(unittest.TestCase):
     def test_preserves_json_xml_and_proxy_response_evidence(self):
         responses = [('{"Code":"AccessDenied","RequestId":"body-request"}', ""),

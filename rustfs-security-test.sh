@@ -16,7 +16,7 @@
 # rustfs-security-test.sh
 # RustFS unified IAM / STS / OIDC security test suite (backlog #2024).
 #
-# Integrates the backlog security case matrix (IAM-102..114, SA-101..104,
+# Integrates the backlog security case matrix (IAM-102..115, SA-101..104,
 # STS-101..112, OIDC-101..108) with the request flows proven by
 # admin_iam_crud_test / sts_query_compat_test / oidc_keycloak_live.sh.
 #
@@ -892,6 +892,113 @@ case_iam_113_access_key_list_hides_secret() {
   admin_user_remove "${user}" >/dev/null
 }
 
+case_iam_115_sse_condition_multipart() {
+  local user="sec115u" secret="sec115secret" bucket out result=0
+  local policy enc_config upload_id etag1="" etag2="" sse key
+  bucket="sec115-bucket-$(openssl rand -hex 8)"
+  policy="$(jq -nc --arg bucket "${bucket}" '{Version:"2012-10-17",Statement:[
+    {Effect:"Allow",Action:["s3:PutObject"],Resource:["arn:aws:s3:::"+$bucket+"/tasks/*"],Condition:{StringEquals:{"s3:x-amz-server-side-encryption":"AES256"}}},
+    {Effect:"Allow",Action:["s3:GetObject"],Resource:["arn:aws:s3:::"+$bucket+"/tasks/*"]}
+  ]}')" || return 1
+  enc_config='{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec115p "${policy}")"; assert_admin_ok 200 "add policy" || {
+    admin_user_remove "${user}" >/dev/null
+    return 1
+  }
+  out="$(admin_policy_attach "${user}" sec115p)"; assert_admin_ok 200 "attach policy" || {
+    admin_user_remove "${user}" >/dev/null
+    admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec115p" >/dev/null
+    return 1
+  }
+  if new_bucket "${bucket}"; then
+    aws_run s3api put-bucket-encryption --bucket "${bucket}" --server-side-encryption-configuration "${enc_config}"
+    assert_aws_ok "enable default AES256 bucket encryption" || result=1
+    printf 'plain body\n' > "${TEST_TMP}/sec115-plain"
+    aws_run_as "${user}" "${secret}" -- s3api put-object --bucket "${bucket}" --key tasks/plain.bin --body "${TEST_TMP}/sec115-plain"
+    assert_aws_denied "headerless PutObject must not satisfy the SSE condition" AccessDenied || result=1
+    aws_run_as "${user}" "${secret}" -- s3api create-multipart-upload --bucket "${bucket}" --key tasks/plain-multipart.bin
+    assert_aws_denied "headerless multipart initiation must not satisfy the SSE condition" AccessDenied || result=1
+    aws_run_as "${user}" "${secret}" -- s3api put-object --bucket "${bucket}" --key tasks/single.bin --body "${TEST_TMP}/sec115-plain" --server-side-encryption AES256
+    assert_aws_ok "explicit AES256 PutObject is allowed" || result=1
+    printf 'part-two-body\n' > "${TEST_TMP}/sec115-part2"
+    aws_run s3api put-object --bucket "${bucket}" --key tasks/source.bin --body "${TEST_TMP}/sec115-part2"
+    assert_aws_ok "seed copy source" || result=1
+    head -c 6291456 /dev/zero > "${TEST_TMP}/sec115-part1"
+    aws_run_as "${user}" "${secret}" -- s3api create-multipart-upload --bucket "${bucket}" --key tasks/multipart.bin --server-side-encryption AES256
+    if assert_aws_ok "encrypted multipart initiation is allowed"; then
+      upload_id="$(jq -r '.UploadId // empty' <<< "${AWS_OUT}")"
+      if [ -z "${upload_id}" ]; then
+        assertion_failed=1
+        echo "create-multipart-upload response omitted UploadId: ${AWS_OUT}"
+        result=1
+      else
+        aws_run_as "${user}" "${secret}" -- s3api upload-part --bucket "${bucket}" --key tasks/multipart.bin --upload-id "${upload_id}" --part-number 1 --body "${TEST_TMP}/sec115-part1"
+        if assert_aws_ok "headerless UploadPart is allowed after encrypted initiation"; then
+          etag1="$(jq -r '.ETag // empty' <<< "${AWS_OUT}")"
+          [ -n "${etag1}" ] || {
+            assertion_failed=1
+            echo "upload-part response omitted ETag: ${AWS_OUT}"
+            result=1
+          }
+        else
+          result=1
+        fi
+        aws_run_as "${user}" "${secret}" -- s3api upload-part-copy --bucket "${bucket}" --key tasks/multipart.bin --upload-id "${upload_id}" --part-number 2 --copy-source "${bucket}/tasks/source.bin"
+        if assert_aws_ok "headerless UploadPartCopy is allowed after encrypted initiation"; then
+          etag2="$(jq -r '.CopyPartResult.ETag // empty' <<< "${AWS_OUT}")"
+          [ -n "${etag2}" ] || {
+            assertion_failed=1
+            echo "upload-part-copy response omitted CopyPartResult.ETag: ${AWS_OUT}"
+            result=1
+          }
+        else
+          result=1
+        fi
+        if [ -n "${etag1}" ] && [ -n "${etag2}" ]; then
+          aws_run_as "${user}" "${secret}" -- s3api complete-multipart-upload --bucket "${bucket}" --key tasks/multipart.bin --upload-id "${upload_id}" --multipart-upload "{\"Parts\":[{\"ETag\":${etag1},\"PartNumber\":1},{\"ETag\":${etag2},\"PartNumber\":2}]}"
+          assert_aws_ok "headerless CompleteMultipartUpload is allowed after encrypted initiation" || result=1
+          aws_run_as "${user}" "${secret}" -- s3api head-object --bucket "${bucket}" --key tasks/multipart.bin
+          if assert_aws_ok "HEAD completed multipart object"; then
+            sse="$(jq -r '.ServerSideEncryption // empty' <<< "${AWS_OUT}")"
+            [ "${sse}" = "AES256" ] || {
+              assertion_failed=1
+              echo "completed multipart HEAD ServerSideEncryption=${sse:-none}, expected AES256"
+              result=1
+            }
+          else
+            result=1
+          fi
+          aws_run_as "${user}" "${secret}" -- s3api get-object --bucket "${bucket}" --key tasks/multipart.bin --range "bytes=6291450-6291465" "${TEST_TMP}/sec115-range"
+          if assert_aws_ok "ranged GET across multipart part boundary"; then
+            { head -c 6 /dev/zero; head -c 10 "${TEST_TMP}/sec115-part2"; } > "${TEST_TMP}/sec115-expected"
+            cmp -s "${TEST_TMP}/sec115-expected" "${TEST_TMP}/sec115-range" || {
+              assertion_failed=1
+              echo "ranged read across part boundary did not match original bytes"
+              result=1
+            }
+          else
+            result=1
+          fi
+        else
+          result=1
+        fi
+      fi
+    else
+      result=1
+    fi
+    for key in tasks/plain.bin tasks/single.bin tasks/source.bin tasks/multipart.bin; do
+      aws_run s3api delete-object --bucket "${bucket}" --key "${key}" >/dev/null
+    done
+    rm_bucket "${bucket}"
+  else
+    result=1
+  fi
+  admin_user_remove "${user}" >/dev/null
+  admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec115p" >/dev/null
+  return "${result}"
+}
+
 # ==================== Service accounts ====================
 
 create_service_account() {
@@ -1433,6 +1540,7 @@ run_security_cases() {
   run_test IAM-108 "explicit ListAllMyBuckets deny is enforced" case_iam_108_list_buckets_explicit_deny
   run_test IAM-109 "deny precedence over allow" case_iam_109_deny_precedence
   run_test IAM-113 "access-key bulk listing hides secrets" case_iam_113_access_key_list_hides_secret
+  run_test IAM-115 "SSE condition applies to multipart uploads" case_iam_115_sse_condition_multipart
   run_test SA-101 "service account create and use" case_sa_101_create_and_use
   run_test SA-103 "service account cannot exceed parent" case_sa_103_parent_boundary
   run_test SA-104 "service account deletion invalidates" case_sa_104_delete_invalidates
