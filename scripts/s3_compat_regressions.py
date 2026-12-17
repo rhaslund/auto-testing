@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1426).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1427).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -1585,6 +1585,168 @@ def case_s3c_1424(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def case_s3c_1427(ctx: S3CompatContext) -> dict[str, Any]:
+    """GetPart reads active and completed multipart parts with ranges and lifecycle errors (#10195)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1427")
+    key = "getpart-object.bin"
+    _create_bucket(client, bucket)
+    try:
+        upload_id = _create_mpu(client, bucket, key)
+        part1 = deterministic_bytes("1427-part1", ctx.mpu_part1_bytes)
+        part2 = deterministic_bytes("1427-part2", 2048)
+        etag1 = _upload_part(client, bucket, key, upload_id, 1, part1)
+        etag2 = _upload_part(client, bucket, key, upload_id, 2, part2)
+        part1_query = {"part": "", "partNumber": "1", "uploadId": upload_id}
+        part2_query = {"part": "", "partNumber": "2", "uploadId": upload_id}
+        no_such_upload = (
+            "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted."
+        )
+
+        active = client.request("GET", f"/{bucket}/{key}", query=part1_query)
+        require_status(active, 200, "GetPart active part 1")
+        if active.body != part1:
+            raise CaseFailed(f"GetPart active part 1 returned {len(active.body)}B instead of {len(part1)}B")
+        for name, expected in (
+            ("x-amz-multipart-upload-status", "IN_PROGRESS"),
+            ("etag", etag1),
+            ("accept-ranges", "bytes"),
+            ("content-length", str(len(part1))),
+            ("x-amz-storage-class", "STANDARD"),
+        ):
+            if active.header(name) != expected:
+                raise CaseFailed(f"GetPart active part 1 header {name}: expected {expected!r}, got {active.header(name)!r}")
+
+        ranged = client.request("GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": "bytes=5-12"})
+        require_status(ranged, 206, "GetPart active ranged part 1")
+        expected_slice = part1[5:13]
+        expected_range = f"bytes 5-12/{len(part1)}"
+        if ranged.body != expected_slice:
+            raise CaseFailed(f"GetPart active range returned {len(ranged.body)}B instead of {len(expected_slice)}B")
+        if ranged.header("content-range") != expected_range:
+            raise CaseFailed(f"GetPart active range content-range: expected {expected_range!r}, got {ranged.header('content-range')!r}")
+        if ranged.header("x-amz-multipart-upload-status") != "IN_PROGRESS":
+            raise CaseFailed(f"GetPart active range status: {ranged.header('x-amz-multipart-upload-status')!r}")
+
+        suffix = client.request("GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": "bytes=-7"})
+        require_status(suffix, 206, "GetPart active suffix part 1")
+        expected_suffix_range = f"bytes {len(part1) - 7}-{len(part1) - 1}/{len(part1)}"
+        if suffix.body != part1[-7:]:
+            raise CaseFailed("GetPart active suffix range returned the wrong bytes")
+        if suffix.header("content-range") != expected_suffix_range:
+            raise CaseFailed(
+                f"GetPart active suffix content-range: expected {expected_suffix_range!r}, got {suffix.header('content-range')!r}"
+            )
+
+        invalid_range = client.request(
+            "GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": f"bytes={len(part1)}-{len(part1) + 10}"}
+        )
+        require_error(invalid_range, 416, ("InvalidRange",), "GetPart unsatisfiable range")
+        if xml_find_text(invalid_range.xml(), "Message") != "The requested range is not satisfiable":
+            raise CaseFailed(f"GetPart InvalidRange message: {invalid_range.text()[:240]!r}")
+
+        missing_part = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "7", "uploadId": upload_id}
+        )
+        require_error(missing_part, 404, ("NoSuchPart",), "GetPart missing active part")
+        if xml_find_text(missing_part.xml(), "Message") != "The specified part does not exist.":
+            raise CaseFailed(f"GetPart NoSuchPart message: {missing_part.text()[:240]!r}")
+
+        for bad_part in ("0", "10001"):
+            bad = client.request(
+                "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": bad_part, "uploadId": upload_id}
+            )
+            require_error(bad, 400, ("InvalidArgument",), f"GetPart partNumber={bad_part}")
+
+        missing_upload = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "1", "uploadId": "missing-upload-id"}
+        )
+        require_error(missing_upload, 404, ("NoSuchUpload",), "GetPart missing upload")
+        if xml_find_text(missing_upload.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart NoSuchUpload message: {missing_upload.text()[:240]!r}")
+
+        aborted_key = "getpart-aborted.bin"
+        aborted_id = _create_mpu(client, bucket, aborted_key)
+        require_status(
+            client.request("DELETE", f"/{bucket}/{aborted_key}", query={"uploadId": aborted_id}),
+            (200, 204),
+            "AbortMultipartUpload for GetPart",
+        )
+        aborted = client.request(
+            "GET", f"/{bucket}/{aborted_key}", query={"part": "", "partNumber": "1", "uploadId": aborted_id}
+        )
+        require_error(aborted, 404, ("NoSuchUpload",), "GetPart aborted upload")
+        if xml_find_text(aborted.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart aborted upload message: {aborted.text()[:240]!r}")
+
+        complete = client.request(
+            "POST",
+            f"/{bucket}/{key}",
+            query={"uploadId": upload_id},
+            headers={"Content-Type": "application/xml"},
+            body=_complete_mpu_xml([(1, etag1, None), (2, etag2, None)]),
+        )
+        require_status(complete, 200, "CompleteMultipartUpload for GetPart")
+
+        completed_one = client.request("GET", f"/{bucket}/{key}", query=part1_query)
+        require_status(completed_one, 200, "GetPart completed part 1")
+        if completed_one.body != part1:
+            raise CaseFailed(f"GetPart completed part 1 returned {len(completed_one.body)}B instead of {len(part1)}B")
+        if completed_one.header("x-amz-multipart-upload-status") != "COMPLETED":
+            raise CaseFailed(f"GetPart completed status: {completed_one.header('x-amz-multipart-upload-status')!r}")
+        if completed_one.header("etag") != etag1:
+            raise CaseFailed(f"GetPart completed part 1 etag: expected {etag1!r}, got {completed_one.header('etag')!r}")
+
+        completed_two_range = client.request(
+            "GET", f"/{bucket}/{key}", query=part2_query, headers={"Range": "bytes=10-25"}
+        )
+        require_status(completed_two_range, 206, "GetPart completed ranged part 2")
+        expected_two_slice = part2[10:26]
+        expected_two_range = f"bytes 10-25/{len(part2)}"
+        if completed_two_range.body != expected_two_slice:
+            raise CaseFailed("GetPart completed ranged part 2 returned the wrong bytes")
+        if completed_two_range.header("content-range") != expected_two_range:
+            raise CaseFailed(
+                f"GetPart completed range content-range: expected {expected_two_range!r}, "
+                f"got {completed_two_range.header('content-range')!r}"
+            )
+        if completed_two_range.header("x-amz-multipart-upload-status") != "COMPLETED":
+            raise CaseFailed("GetPart completed ranged part 2 did not report COMPLETED")
+        if completed_two_range.header("etag") != etag2:
+            raise CaseFailed(
+                f"GetPart completed ranged part 2 etag: expected {etag2!r}, got {completed_two_range.header('etag')!r}"
+            )
+
+        completed_two = client.request("GET", f"/{bucket}/{key}", query=part2_query)
+        require_status(completed_two, 200, "GetPart completed part 2")
+        if completed_two.body != part2:
+            raise CaseFailed(f"GetPart completed part 2 returned {len(completed_two.body)}B instead of {len(part2)}B")
+
+        completed_missing_part = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "3", "uploadId": upload_id}
+        )
+        require_error(completed_missing_part, 404, ("NoSuchPart",), "GetPart completed missing part")
+
+        require_status(
+            client.request("PUT", f"/{bucket}/{key}", body=b"replacement object"),
+            200,
+            "overwrite completed multipart object",
+        )
+        overwritten = client.request("GET", f"/{bucket}/{key}", query=part2_query)
+        require_error(overwritten, 404, ("NoSuchUpload",), "GetPart overwritten completed upload")
+        if xml_find_text(overwritten.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart overwritten upload message: {overwritten.text()[:240]!r}")
+
+        return {
+            "bucket": bucket,
+            "part1_bytes": len(part1),
+            "part2_bytes": len(part2),
+            "ranges_verified": 3,
+        }
+    finally:
+        _cleanup_bucket(client, bucket)
+
+
 CASES = {
     "S3C-1408": ("ConditionalIfMatchOnDeleteMarker", case_s3c_1408),
     "S3C-1409": ("PresignedPutHoistedMetaQuery", case_s3c_1409),
@@ -1604,6 +1766,7 @@ CASES = {
     "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),
     "S3C-1424": ("ListObjectsV2FoldedPrefixStartAfter", case_s3c_1424),
+    "S3C-1427": ("GetPartActiveAndCompleted", case_s3c_1427),
 }
 
 

@@ -496,12 +496,14 @@ test_package_checksum_before_install() (
           cp "${pkg}" "${fixture}/installed"
         fi
       }
+      mkdir() { :; }
+      chown() { :; }
       if ! command -v sha256sum >/dev/null 2>&1; then
         sha256sum() { shasum -a 256 "$@"; }
         export -f sha256sum
       fi
       export fixture
-      export -f id systemctl curl dpkg
+      export -f id systemctl curl dpkg mkdir chown
       bash -c "${remote}"
     )
   }

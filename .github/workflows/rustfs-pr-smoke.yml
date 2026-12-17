@@ -15,6 +15,7 @@ on:
       - scripts/validation_retention/**
       - scripts/validation_range/**
       - scripts/validation_transport/**
+      - scripts/validation_runtime/**
       - scripts/validation_heal/mount_restart.sh
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
@@ -37,6 +38,16 @@ on:
         default: false
       multipart_completion_metrics:
         description: Verify completion metrics on a Gateway candidate
+        type: boolean
+        required: false
+        default: false
+      nofile_limit_case:
+        description: Verify startup raises the RLIMIT_NOFILE soft limit to the hard limit
+        type: boolean
+        required: false
+        default: false
+      small_cluster_metrics:
+        description: Verify cluster-scope storage metrics from non-first nodes below the reporter threshold
         type: boolean
         required: false
         default: false
@@ -79,6 +90,8 @@ jobs:
           bash -n scripts/validation_range/warm_range_purge.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
           bash -n scripts/validation_transport/upload_part_etag_case.sh
+          bash -n scripts/validation_runtime/nofile_limit_case.sh
+          bash -n scripts/validation_runtime/cluster_storage_metrics_case.sh
           bash -n scripts/validation_heal/mount_restart.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
@@ -127,6 +140,20 @@ jobs:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
           RUSTFS_EXPECT_COMPLETION_METRICS: ${{ inputs.multipart_completion_metrics }}
         run: scripts/validation_transport/upload_part_etag_case.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify startup raises RLIMIT_NOFILE soft limit
+        if: ${{ inputs.nofile_limit_case }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_runtime/nofile_limit_case.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify small-cluster cluster-scope storage metrics
+        if: ${{ inputs.small_cluster_metrics }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_runtime/cluster_storage_metrics_case.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify LIST admission while a slow GET holds its slot
         env:
