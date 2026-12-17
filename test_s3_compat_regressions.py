@@ -333,6 +333,8 @@ def _make_handler(state: _MockS3State):
                     sorted_parts = sorted(up["parts"].items())
                     combined = b"".join(item[1][0] for item in sorted_parts)
                     part_bodies = [item[1][0] for item in sorted_parts]
+                    part_numbers = [pnum for pnum, _ in sorted_parts]
+                    part_etags = [item[1] for _, item in sorted_parts]
                     part_checksums = {pnum: item[2] for pnum, item in sorted_parts if item[2] is not None}
                     etag = f'"{hashlib.md5(combined).hexdigest()}-{len(up["parts"])}"'
                     vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
@@ -345,9 +347,12 @@ def _make_handler(state: _MockS3State):
                         "expires": None,
                         "tag_count": 0,
                         "mpu": True,
+                        "upload_id": uid,
                         "ssec_md5": up.get("ssec_md5"),
                         "checksum_alg": up.get("checksum_alg"),
                         "part_bodies": part_bodies,
+                        "part_numbers": part_numbers,
+                        "part_etags": part_etags,
                         "part_checksums": part_checksums,
                     }
                     if state.buckets[bucket]["versioning"]:
@@ -579,6 +584,84 @@ def _make_handler(state: _MockS3State):
                             parts.append(f"<Contents><Key>{name}</Key><ETag>{state.objects[bucket][name][-1]['etag']}</ETag></Contents>")
                     parts.append("</ListBucketResult>")
                     self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                    return
+
+                # GetPart: GET object?part&partNumber=N&uploadId=X
+                if "part" in q and "partNumber" in q and "uploadId" in q:
+                    uid = q["uploadId"]
+                    try:
+                        pnum = int(q["partNumber"])
+                    except ValueError:
+                        self._xml_err(400, "InvalidArgument", "PartNumber")
+                        return
+                    if pnum < 1 or pnum > 10000:
+                        self._xml_err(400, "InvalidArgument", "PartNumber")
+                        return
+                    up = state.uploads.get(bucket, {}).get(uid)
+                    part_status = None
+                    body = b""
+                    etag = ""
+                    if up is not None and up["key"] == key:
+                        if pnum not in up["parts"]:
+                            if state.defect == "get_part_missing_part_200":
+                                self._send(200, b"", {})
+                                return
+                            self._xml_err(404, "NoSuchPart", "The specified part does not exist.")
+                            return
+                        body, etag, _ = up["parts"][pnum]
+                        part_status = "COMPLETED" if state.defect == "get_part_wrong_status" else "IN_PROGRESS"
+                        if state.defect == "get_part_active_wrong_bytes":
+                            body = (body[:-1] + bytes([body[-1] ^ 0xFF])) if body else b"wrong"
+                    else:
+                        hist = state.objects.get(bucket, {}).get(key, [])
+                        rec = next(
+                            (
+                                item
+                                for item in reversed(hist)
+                                if not item.get("delete_marker")
+                                and item.get("upload_id") == uid
+                                and item.get("part_numbers")
+                            ),
+                            None,
+                        )
+                        if rec is None:
+                            self._xml_err(
+                                404,
+                                "NoSuchUpload",
+                                "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted.",
+                            )
+                            return
+                        if pnum not in rec["part_numbers"]:
+                            self._xml_err(404, "NoSuchPart", "The specified part does not exist.")
+                            return
+                        index = rec["part_numbers"].index(pnum)
+                        body = rec["part_bodies"][index]
+                        etag = rec["part_etags"][index]
+                        part_status = "IN_PROGRESS" if state.defect == "get_part_wrong_status" else "COMPLETED"
+                    hdrs = {
+                        "ETag": etag,
+                        "Accept-Ranges": "bytes",
+                        "x-amz-multipart-upload-status": part_status,
+                        "x-amz-storage-class": "STANDARD",
+                    }
+                    if state.defect == "get_part_missing_status":
+                        hdrs.pop("x-amz-multipart-upload-status", None)
+                    status = 200
+                    rng_hdr = self.headers.get("Range")
+                    if rng_hdr and state.defect != "get_part_ignore_range":
+                        if state.defect == "get_part_wrong_range_status":
+                            self._send(200, body, hdrs)
+                            return
+                        total = len(body)
+                        span = parse_byte_range(rng_hdr, total)
+                        if span is None:
+                            self._xml_err(416, "InvalidRange", "The requested range is not satisfiable")
+                            return
+                        start, end = span
+                        body = body[start : end + 1]
+                        hdrs["Content-Range"] = f"bytes {start}-{end}/{total}"
+                        status = 206
+                    self._send(status, body, hdrs)
                     return
 
                 # ListParts
@@ -893,6 +976,12 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1422", "ssec_keyless_get_200"),
             ("S3C-1423", "dup_delete_returns_error"),
             ("S3C-1424", "start_after_before_fold"),
+            ("S3C-1427", "get_part_active_wrong_bytes"),
+            ("S3C-1427", "get_part_wrong_status"),
+            ("S3C-1427", "get_part_missing_status"),
+            ("S3C-1427", "get_part_missing_part_200"),
+            ("S3C-1427", "get_part_wrong_range_status"),
+            ("S3C-1427", "get_part_ignore_range"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
