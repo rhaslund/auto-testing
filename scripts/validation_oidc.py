@@ -48,17 +48,57 @@ def http(url: str, data: dict | None = None) -> tuple[int, bytes]:
         return response.code, response.read(2 * 1024 * 1024)
 
 
+VALIDATION_ALLOWED_GROUP = "/company/devops"
+VALIDATION_ALLOWED_GROUPS_CLAIM = "groups_direct"
+VALIDATION_USERS = (
+    ("validation-user", [VALIDATION_ALLOWED_GROUP]),
+    ("validation-child-user", ["/company/devops/child"]),
+    ("validation-sibling-user", ["/company/devops-tools"]),
+    ("validation-nogroup-user", []),
+)
+
+
+def fixture_subject(state: dict, username: str) -> str:
+    if username == "validation-user":
+        return state["subject"]
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "rustfs-validation:" + username))
+
+
 def realm_fixture(state: dict) -> dict:
+    users = []
+    for username, groups in VALIDATION_USERS:
+        user = {"id": fixture_subject(state, username), "username": username, "enabled": True,
+                "firstName": "Validation", "lastName": "User", "emailVerified": True,
+                "email": "validation@example.test" if username == "validation-user" else f"{username}@example.test",
+                "credentials": [{"type": "password", "value": state["password"], "temporary": False}]}
+        if groups:
+            user["attributes"] = {VALIDATION_ALLOWED_GROUPS_CLAIM: groups}
+        users.append(user)
+    mapper = {
+        "name": "groups-direct",
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-usermodel-attribute-mapper",
+        "consentRequired": False,
+        "config": {
+            "user.attribute": VALIDATION_ALLOWED_GROUPS_CLAIM,
+            "claim.name": VALIDATION_ALLOWED_GROUPS_CLAIM,
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "aggregate.attrs": "false",
+        },
+    }
     fixture = {"realm": "rustfs-validation", "enabled": True, "sslRequired": "none",
-               "accessTokenLifespan": 300, "clients": [],
-               "users": [{"id": state["subject"], "username": "validation-user", "enabled": True,
-                          "firstName": "Validation", "lastName": "User", "emailVerified": True,
-                          "email": "validation@example.test", "credentials": [
-                              {"type": "password", "value": state["password"], "temporary": False}]}]}
+               "accessTokenLifespan": 300, "clients": [], "users": users}
     for client_id, secret_name in (("rustfs-validation", "client_secret"), ("wrong-audience", "wrong_client_secret")):
-        fixture["clients"].append({"clientId": client_id, "secret": state[secret_name], "enabled": True,
-                                   "protocol": "openid-connect", "publicClient": False,
-                                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True})
+        client = {"clientId": client_id, "secret": state[secret_name], "enabled": True,
+                  "protocol": "openid-connect", "publicClient": False,
+                  "standardFlowEnabled": False, "directAccessGrantsEnabled": True}
+        if client_id == "rustfs-validation":
+            client["protocolMappers"] = [mapper]
+        fixture["clients"].append(client)
     return fixture
 
 
@@ -108,10 +148,10 @@ def xml_values(body: bytes) -> dict[str, str]:
     return {element.tag.rsplit("}", 1)[-1]: element.text or "" for element in ET.fromstring(body).iter()}
 
 
-def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
+def token(state: dict, client_id: str, secret_name: str, username: str = "validation-user") -> tuple[str, dict]:
     status, body = http(state["issuer"] + "/protocol/openid-connect/token",
                         {"grant_type": "password", "client_id": client_id,
-                         "client_secret": state[secret_name], "username": "validation-user",
+                         "client_secret": state[secret_name], "username": username,
                          "password": state["password"], "scope": "openid"})
     if status != 200:
         raise RuntimeError(f"Keycloak password login failed (HTTP {status})")
@@ -119,10 +159,13 @@ def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
     payload = encoded.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     audience = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
-    if (claims["iss"] != state["issuer"] or client_id not in audience or claims["sub"] != state["subject"]
-            or claims.get("preferred_username") != "validation-user"):
+    if (claims["iss"] != state["issuer"] or client_id not in audience or claims["sub"] != fixture_subject(state, username)
+            or claims.get("preferred_username") != username):
         raise RuntimeError("Keycloak identity claims differ from the configured fixture")
-    return encoded, {name: claims[name] for name in ("iss", "sub", "aud", "exp", "preferred_username")}
+    identity = {name: claims[name] for name in ("iss", "sub", "aud", "exp", "preferred_username")}
+    if VALIDATION_ALLOWED_GROUPS_CLAIM in claims:
+        identity[VALIDATION_ALLOWED_GROUPS_CLAIM] = claims[VALIDATION_ALLOWED_GROUPS_CLAIM]
+    return encoded, identity
 
 
 def sts(endpoint: str, identity_token: str, subject: str, policy: dict | None = None) -> tuple[dict, dict]:
@@ -193,6 +236,9 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims
+        claimed_groups = claims.get(VALIDATION_ALLOWED_GROUPS_CLAIM)
+        if claimed_groups != [VALIDATION_ALLOWED_GROUP] and claimed_groups != VALIDATION_ALLOWED_GROUP:
+            raise RuntimeError("validation identity lacks the configured allowlist group claim")
         # RustFS exposes the configured username claim as the STS session identity.
         # The JWT's issuer-scoped subject was independently checked above.
         identity_credentials, identity_session = sts(endpoint, encoded, claims["preferred_username"])
@@ -206,6 +252,17 @@ def test(directory: Path, endpoint: str) -> None:
         if identity_denial != "AccessDenied":
             raise RuntimeError("readonly identity boundary did not return AccessDenied")
         observations["checks"]["identity_write_denied"] = identity_denial
+        for label, username in (("nested_child", "validation-child-user"),
+                                ("sibling_prefix", "validation-sibling-user"),
+                                ("missing_claim", "validation-nogroup-user")):
+            denied_token, denied_claims = token(state, "rustfs-validation", "client_secret", username)
+            observations["checks"]["allowlist_" + label + "_claim"] = denied_claims.get(VALIDATION_ALLOWED_GROUPS_CLAIM)
+            status, response = http(endpoint.rstrip("/") + "/", {"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15",
+                                        "DurationSeconds": "900", "WebIdentityToken": denied_token})
+            code = xml_values(response).get("Code")
+            if status != 403 or code != "AccessDenied" or b"<AccessKeyId>" in response:
+                raise RuntimeError(f"group allowlist did not reject {label} identity (HTTP {status}, code {code})")
+            observations["checks"]["allowlist_" + label + "_denied"] = {"http_status": status, "code": code}
         policy = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject",
                    "Resource": f"arn:aws:s3:::{buckets[0]}/*"}]}
         session, session_observation = sts(endpoint, encoded, claims["preferred_username"], policy)

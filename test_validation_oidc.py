@@ -13,6 +13,44 @@ from scripts.validation_oidc import aws, sts
 
 
 class OidcBoundaryTest(unittest.TestCase):
+    def test_allowlist_fixture_users_and_claim_mapper(self):
+        import base64
+        from scripts.validation_oidc import (
+            VALIDATION_ALLOWED_GROUP,
+            VALIDATION_ALLOWED_GROUPS_CLAIM,
+            fixture_subject,
+            realm_fixture,
+            token,
+        )
+
+        state = {"subject": "main-subject", "issuer": "http://issuer.test", "password": "password",
+                 "client_secret": "secret", "wrong_client_secret": "wrong"}
+        realm = realm_fixture(state)
+        users = {user["username"]: user for user in realm["users"]}
+        self.assertEqual(users["validation-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         [VALIDATION_ALLOWED_GROUP])
+        self.assertEqual(users["validation-child-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         [VALIDATION_ALLOWED_GROUP + "/child"])
+        self.assertEqual(users["validation-sibling-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         ["/company/devops-tools"])
+        self.assertNotIn("attributes", users["validation-nogroup-user"])
+        client = next(item for item in realm["clients"] if item["clientId"] == "rustfs-validation")
+        mapper = client["protocolMappers"][0]
+        self.assertEqual(mapper["protocolMapper"], "oidc-usermodel-attribute-mapper")
+        self.assertEqual(mapper["config"]["user.attribute"], VALIDATION_ALLOWED_GROUPS_CLAIM)
+        self.assertEqual(mapper["config"]["claim.name"], VALIDATION_ALLOWED_GROUPS_CLAIM)
+
+        username = "validation-child-user"
+        payload = base64.urlsafe_b64encode(json.dumps({
+            "iss": state["issuer"], "sub": fixture_subject(state, username),
+            "aud": "rustfs-validation", "exp": 0, "preferred_username": username,
+            VALIDATION_ALLOWED_GROUPS_CLAIM: [VALIDATION_ALLOWED_GROUP + "/child"],
+        }).encode()).rstrip(b"=").decode()
+        with patch("scripts.validation_oidc.http",
+                   return_value=(200, json.dumps({"id_token": f"header.{payload}.signature"}).encode())):
+            _, identity = token(state, "rustfs-validation", "client_secret", username)
+        self.assertEqual(identity[VALIDATION_ALLOWED_GROUPS_CLAIM], [VALIDATION_ALLOWED_GROUP + "/child"])
+
     def test_failed_container_start_removes_owned_network_and_finalizes_receipt(self):
         root = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
