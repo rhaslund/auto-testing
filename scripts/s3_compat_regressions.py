@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1427).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1428).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -66,6 +66,7 @@ class S3CompatContext:
     xl_meta_header_bytes: int = 2048
     large_meta_min_total_bytes: int = 0
     mpu_part1_bytes: int = 5 * 1024 * 1024 + 137
+    table_list_keys: int = 16001
 
 
 def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = False) -> Response:
@@ -975,10 +976,12 @@ def _put_objects_batch(
     items: Sequence[tuple[str, bytes]],
     *,
     workers: int = 4,
+    progress: list[tuple[str, bytes]] | None = None,
 ) -> None:
     """Upload many small objects concurrently using persistent per-thread HTTP(S) connections."""
     tls = threading.local()
     conns_lock = threading.Lock()
+    progress_lock = threading.Lock()
     open_conns: list[http.client.HTTPConnection] = []
 
     def _get_conn() -> http.client.HTTPConnection:
@@ -1026,6 +1029,9 @@ def _put_objects_batch(
                     raise CaseFailed(
                         f"batch PUT {raw_path}: expected HTTP 200/204, got {resp.status} ({resp_body[:160]!r})"
                     )
+                if progress is not None:
+                    with progress_lock:
+                        progress.append(entry)
                 return
             except (OSError, http.client.HTTPException) as exc:
                 _reset_conn()
@@ -1036,6 +1042,164 @@ def _put_objects_batch(
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             for _ in pool.map(_put_one, items):
+                pass
+    finally:
+        for conn in open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _create_uploads_batch(
+    client: SigV4Client,
+    bucket: str,
+    keys: Sequence[str],
+    *,
+    workers: int = 4,
+    progress: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
+    """Create many multipart uploads concurrently using persistent per-thread connections."""
+    tls = threading.local()
+    conns_lock = threading.Lock()
+    progress_lock = threading.Lock()
+    open_conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn() -> http.client.HTTPConnection:
+        conn = getattr(tls, "conn", None)
+        if conn is None:
+            conn = client._connection()
+            tls.conn = conn
+            with conns_lock:
+                open_conns.append(conn)
+        return conn
+
+    def _reset_conn() -> None:
+        conn = getattr(tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tls.conn = None
+
+    def _create_one(key: str) -> tuple[str, str]:
+        raw_path = f"/{bucket}/{key}"
+        target = f"{uri_encode(raw_path, encode_slash=False)}?uploads="
+        payload_hash = sha256_hex(b"")
+        for attempt in range(4):
+            headers = sign_v4_headers(
+                "POST",
+                client.host_header,
+                raw_path,
+                [("uploads", "")],
+                {},
+                client.access_key,
+                client.secret_key,
+                region=client.region,
+                payload_hash=payload_hash,
+                session_token=client.session_token,
+            )
+            conn = _get_conn()
+            try:
+                conn.request("POST", target, headers=headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                if resp.status != 200:
+                    raise CaseFailed(
+                        f"batch CreateMultipartUpload {raw_path}: expected HTTP 200, got {resp.status} ({resp_body[:160]!r})"
+                    )
+                upload_id = xml_find_text(ET.fromstring(resp_body), "UploadId")
+                if not upload_id:
+                    raise CaseFailed(f"batch CreateMultipartUpload {raw_path}: missing UploadId")
+                result = (key, upload_id)
+                if progress is not None:
+                    with progress_lock:
+                        progress.append(result)
+                return result
+            except (OSError, http.client.HTTPException) as exc:
+                _reset_conn()
+                if attempt == 3:
+                    raise CaseFailed(f"batch CreateMultipartUpload {raw_path} failed: {exc}") from exc
+                time.sleep(0.02 * (attempt + 1))
+        raise CaseFailed(f"batch CreateMultipartUpload {raw_path} exhausted attempts")
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_create_one, keys))
+    finally:
+        for conn in open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _abort_uploads_batch(
+    client: SigV4Client,
+    bucket: str,
+    uploads: Sequence[tuple[str, str]],
+    *,
+    workers: int = 4,
+) -> None:
+    """Abort many multipart uploads concurrently using persistent per-thread connections."""
+    tls = threading.local()
+    conns_lock = threading.Lock()
+    open_conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn() -> http.client.HTTPConnection:
+        conn = getattr(tls, "conn", None)
+        if conn is None:
+            conn = client._connection()
+            tls.conn = conn
+            with conns_lock:
+                open_conns.append(conn)
+        return conn
+
+    def _reset_conn() -> None:
+        conn = getattr(tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tls.conn = None
+
+    def _abort_one(entry: tuple[str, str]) -> None:
+        key, upload_id = entry
+        raw_path = f"/{bucket}/{key}"
+        target = f"{uri_encode(raw_path, encode_slash=False)}?uploadId={uri_encode(upload_id)}"
+        payload_hash = sha256_hex(b"")
+        for attempt in range(4):
+            headers = sign_v4_headers(
+                "DELETE",
+                client.host_header,
+                raw_path,
+                [("uploadId", upload_id)],
+                {},
+                client.access_key,
+                client.secret_key,
+                region=client.region,
+                payload_hash=payload_hash,
+                session_token=client.session_token,
+            )
+            conn = _get_conn()
+            try:
+                conn.request("DELETE", target, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status not in (200, 204, 404):
+                    raise CaseFailed(f"batch AbortMultipartUpload {raw_path}: HTTP {resp.status}")
+                return
+            except (OSError, http.client.HTTPException) as exc:
+                _reset_conn()
+                if attempt == 3:
+                    raise CaseFailed(f"batch AbortMultipartUpload {raw_path} failed: {exc}") from exc
+                time.sleep(0.02 * (attempt + 1))
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(_abort_one, uploads):
                 pass
     finally:
         for conn in open_conns:
@@ -1782,6 +1946,76 @@ def case_s3c_1427(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _assert_table_prefix_response(resp: Response, expected: Sequence[str], label: str) -> None:
+    root = resp.xml()
+    prefixes = [xml_find_text(item, "Prefix") or "" for item in xml_find_all(root, "CommonPrefixes")]
+    truncated = (xml_find_text(root, "IsTruncated") or "").lower()
+    if prefixes != list(expected) or truncated != "false":
+        raise CaseFailed(
+            f"{label}: expected common prefixes {list(expected)!r} with IsTruncated=false, "
+            f"got {prefixes!r} with IsTruncated={truncated!r}"
+        )
+    for tag in ("Contents", "Version", "DeleteMarker", "Upload"):
+        if xml_find_all(root, tag):
+            raise CaseFailed(f"{label}: expected only common prefixes, got <{tag}> entries")
+
+
+def _cleanup_table_list_bucket(
+    client: SigV4Client,
+    bucket: str,
+    seeded_objects: list[tuple[str, bytes]],
+    created_uploads: list[tuple[str, str]],
+) -> None:
+    try:
+        force = client.request("DELETE", f"/{bucket}", headers={"x-minio-force-delete": "true"})
+        if force.status in (200, 204, 404):
+            return
+        if created_uploads:
+            _abort_uploads_batch(client, bucket, created_uploads, workers=16)
+        if seeded_objects:
+            _delete_objects_batch(client, bucket, [(key, None) for key, _ in seeded_objects])
+        final = client.request("DELETE", f"/{bucket}")
+        if final.status in (200, 204, 404):
+            return
+    except Exception:
+        pass
+    _cleanup_bucket(client, bucket)
+
+
+def case_s3c_1428(ctx: S3CompatContext) -> dict[str, Any]:
+    """Table-enabled listings skip emitted common prefixes past the raw scan cap (rustfs/rustfs#10603)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1428")
+    root_prefix = "warehouse/iceberg/"
+    first_prefix = f"{root_prefix}ns-a/"
+    second_prefix = f"{root_prefix}ns-b/"
+    keys = [f"{first_prefix}data/part-{index:05d}" for index in range(ctx.table_list_keys)]
+    keys.append(f"{second_prefix}data/one")
+    expected_prefixes = [first_prefix, second_prefix]
+    seeded_objects: list[tuple[str, bytes]] = []
+    created_uploads: list[tuple[str, str]] = []
+    bucket_created = False
+    try:
+        _create_bucket(client, bucket)
+        bucket_created = True
+        enable = client.request("PUT", f"/iceberg/v1/buckets/{bucket}")
+        require_status(enable, 200, "Enable table bucket for ListObjects isolation")
+        _put_objects_batch(client, bucket, [(key, b"x") for key in keys], workers=16, progress=seeded_objects)
+        _create_uploads_batch(client, bucket, keys, workers=16, progress=created_uploads)
+        for query, label in (
+            ({"list-type": "2", "prefix": root_prefix, "delimiter": "/", "max-keys": "1000"}, "ListObjectsV2"),
+            ({"versions": "", "prefix": root_prefix, "delimiter": "/", "max-keys": "1000"}, "ListObjectVersions"),
+            ({"uploads": "", "prefix": root_prefix, "delimiter": "/", "max-uploads": "1000"}, "ListMultipartUploads"),
+        ):
+            resp = client.request("GET", f"/{bucket}", query=query)
+            require_status(resp, 200, label)
+            _assert_table_prefix_response(resp, expected_prefixes, label)
+        return {"bucket": bucket, "key_count": len(keys), "operations": 3}
+    finally:
+        if bucket_created:
+            _cleanup_table_list_bucket(client, bucket, seeded_objects, created_uploads)
+
+
 CASES = {
     "S3C-1408": ("ConditionalIfMatchOnDeleteMarker", case_s3c_1408),
     "S3C-1409": ("PresignedPutHoistedMetaQuery", case_s3c_1409),
@@ -1802,6 +2036,7 @@ CASES = {
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),
     "S3C-1424": ("ListObjectsV2FoldedPrefixStartAfter", case_s3c_1424),
     "S3C-1427": ("GetPartActiveAndCompleted", case_s3c_1427),
+    "S3C-1428": ("TableListCommonPrefixPagination", case_s3c_1428),
 }
 
 

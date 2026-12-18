@@ -1074,7 +1074,7 @@ test_s3c1309() { bulk_delete_regression S3C-1309; }
 test_s3c1310() { bulk_delete_regression S3C-1310; }
 test_s3c1311() { bulk_delete_regression S3C-1311; }
 
-# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1427).
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1428).
 # Invoked via --suite regressions or --cases S3C-1408,... without altering the
 # default catalogued case list checked by test_validation_s3_compatibility.py.
 S3_COMPAT_REGRESSION_ENTRIES=(
@@ -1097,6 +1097,7 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1425:EmptyAndInvalidRangeReturns416:test_s3c1425"
   "S3C-1426:ListObjectsV1DelimiterDeleteMarkers:test_s3c1426_regression"
   "S3C-1427:GetPartActiveAndCompleted:test_s3c1427"
+  "S3C-1428:TableListCommonPrefixPagination:test_s3c1428"
 )
 
 s3_compat_regression_case() {
@@ -1123,6 +1124,7 @@ test_s3c1424() { s3_compat_regression_case S3C-1424; }
 test_s3c1425() { s3_compat_regression_case S3C-1425; }
 test_s3c1426_regression() { s3_compat_regression_case S3C-1426; }
 test_s3c1427() { s3_compat_regression_case S3C-1427; }
+test_s3c1428() { s3_compat_regression_case S3C-1428; }
 
 run_s3_regression_cases() {
   local entry cid cname fn
@@ -4182,7 +4184,7 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424,S3C-1425,S3C-1426,S3C-1427" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424,S3C-1425,S3C-1426,S3C-1427,S3C-1428" ;;
           *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift

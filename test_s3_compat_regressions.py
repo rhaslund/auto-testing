@@ -136,6 +136,9 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             body = self._read_body()
             with state.lock:
+                if bucket == "iceberg" and key.startswith("v1/buckets/"):
+                    self._send(200)
+                    return
                 # Bucket-level operations
                 if not key:
                     if "versioning" in q:
@@ -193,6 +196,9 @@ def _make_handler(state: _MockS3State):
 
                 if bucket not in state.buckets:
                     self._xml_err(404, "NoSuchBucket")
+                    return
+                if state.defect == "table_list_put_failure" and key.endswith("/part-00001"):
+                    self._xml_err(500, "InternalError")
                     return
 
                 copy_src = self.headers.get("x-amz-copy-source")
@@ -317,6 +323,9 @@ def _make_handler(state: _MockS3State):
 
                 # CreateMultipartUpload
                 if "uploads" in q:
+                    if state.defect == "table_list_upload_failure" and key.endswith("/part-00001"):
+                        self._xml_err(500, "InternalError")
+                        return
                     uid = state.next_id("upload")
                     state.uploads.setdefault(bucket, {})[uid] = {
                         "key": key,
@@ -472,11 +481,39 @@ def _make_handler(state: _MockS3State):
                         return
                     if "uploads" in q:
                         enc = q.get("encoding-type", "")
-                        parts = ["<ListMultipartUploadsResult>"]
-                        if enc == "url":
-                            parts.append("<EncodingType>url</EncodingType>")
+                        prefix = q.get("prefix", "")
+                        delimiter = q.get("delimiter", "")
+                        common: set[str] = set()
+                        rows: list[tuple[str, str]] = []
                         for uid, up in state.uploads.get(bucket, {}).items():
                             k = up["key"]
+                            if prefix and not k.startswith(prefix):
+                                continue
+                            if delimiter:
+                                didx = k.find(delimiter, len(prefix))
+                                if didx != -1:
+                                    common.add(k[: didx + len(delimiter)])
+                                    continue
+                            rows.append((k, uid))
+                        if (
+                            state.defect == "table_list_prefix_truncated_uploads"
+                            and prefix == "warehouse/iceberg/"
+                            and delimiter == "/"
+                            and common
+                        ):
+                            common = {sorted(common)[0]}
+                            truncated = True
+                        else:
+                            truncated = False
+                        parts = [
+                            "<ListMultipartUploadsResult>",
+                            f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
+                        ]
+                        if enc == "url":
+                            parts.append("<EncodingType>url</EncodingType>")
+                        for cp in sorted(common):
+                            parts.append(f"<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>")
+                        for k, uid in rows:
                             if enc == "url" and state.defect != "list_uploads_unencoded":
                                 k = urllib.parse.quote(k, safe="/")
                             parts.append(f"<Upload><Key>{k}</Key><UploadId>{uid}</UploadId></Upload>")
@@ -488,17 +525,32 @@ def _make_handler(state: _MockS3State):
                             self._xml_err(503, "SlowDownRead")
                             return
                         prefix = q.get("prefix", "")
+                        delimiter = q.get("delimiter", "")
                         max_keys = int(q.get("max-keys", "1000"))
                         entries = []
+                        common: set[str] = set()
                         for k, hist in sorted(state.objects[bucket].items()):
                             if prefix and not k.startswith(prefix):
                                 continue
+                            if delimiter:
+                                didx = k.find(delimiter, len(prefix))
+                                if didx != -1:
+                                    common.add(k[: didx + len(delimiter)])
+                                    continue
                             for rec in hist:
                                 entries.append((k, rec))
                         truncated = len(entries) > max_keys
+                        if (
+                            state.defect == "table_list_prefix_truncated_versions"
+                            and prefix == "warehouse/iceberg/"
+                            and delimiter == "/"
+                            and common
+                        ):
+                            common = {sorted(common)[0]}
+                            truncated = True
                         shown = entries[:max_keys]
                         parts = ["<ListVersionsResult>", f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>"]
-                        if truncated:
+                        if truncated and shown:
                             parts.append(f"<NextKeyMarker>{shown[-1][0]}</NextKeyMarker>")
                         for k, rec in shown:
                             if rec.get("delete_marker"):
@@ -506,6 +558,8 @@ def _make_handler(state: _MockS3State):
                             else:
                                 etag = "" if (rec["mpu"] and state.defect == "empty_mpu_version_etag") else rec["etag"]
                                 parts.append(f"<Version><Key>{k}</Key><VersionId>{rec['version_id']}</VersionId><ETag>{etag}</ETag></Version>")
+                        for cp in sorted(common):
+                            parts.append(f"<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>")
                         parts.append("</ListVersionsResult>")
                         self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
                         return
@@ -591,6 +645,13 @@ def _make_handler(state: _MockS3State):
 
                     page = ordered[:max_keys]
                     truncated = len(ordered) > max_keys
+                    if (
+                        state.defect == "table_list_prefix_truncated_objects"
+                        and prefix == "warehouse/iceberg/"
+                        and delimiter == "/"
+                    ):
+                        page = [entry for entry in ordered if entry[1] == "prefix"][:1]
+                        truncated = True
                     parts = [
                         "<ListBucketResult>",
                         f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
@@ -839,6 +900,12 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             with state.lock:
                 if not key:
+                    if (
+                        state.defect in ("table_list_put_failure", "table_list_upload_failure")
+                        and self.headers.get("x-minio-force-delete")
+                    ):
+                        self._xml_err(409, "BucketNotEmpty")
+                        return
                     state.buckets.pop(bucket, None)
                     state.objects.pop(bucket, None)
                     state.uploads.pop(bucket, None)
@@ -889,7 +956,16 @@ class S3CompatRegressionsTest(unittest.TestCase):
         thread.start()
         try:
             client = SigV4Client(f"http://127.0.0.1:{server.server_port}", "testak", "testsk")
-            ctx = mod.S3CompatContext(client=client, xl_meta_versions=6, xl_meta_header_bytes=128, mpu_part1_bytes=4096)
+            # The live table-list case uses the default 16,001 keys to pass the
+            # raw scan cap; the offline stub seeds a small set and injects the
+            # truncation defect in its pagination oracle.
+            ctx = mod.S3CompatContext(
+                client=client,
+                xl_meta_versions=6,
+                xl_meta_header_bytes=128,
+                mpu_part1_bytes=4096,
+                table_list_keys=3,
+            )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
         finally:
@@ -913,6 +989,26 @@ class S3CompatRegressionsTest(unittest.TestCase):
         ]:
             with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, expected):
                 self._run_with_stub("S3C-1416", defect=defect)
+
+    def test_s3c_1428_cleans_partial_seed_when_force_delete_is_refused(self):
+        for defect in ("table_list_put_failure", "table_list_upload_failure"):
+            with self.subTest(defect=defect):
+                state = _MockS3State(defect=defect)
+                server = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    client = SigV4Client(f"http://127.0.0.1:{server.server_port}", "testak", "testsk")
+                    ctx = mod.S3CompatContext(client=client, table_list_keys=3)
+                    with self.assertRaises(CaseFailed):
+                        mod.case_s3c_1428(ctx)
+                    self.assertEqual(state.buckets, {})
+                    self.assertTrue(all(not entries for entries in state.objects.values()))
+                    self.assertTrue(all(not entries for entries in state.uploads.values()))
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
 
     def test_s3c_1426_passes_single_page_plain_listing(self):
         detail = self._run_with_stub("S3C-1426", defect="v1_plain_single_page")
@@ -1021,6 +1117,9 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1427", "get_part_missing_part_200"),
             ("S3C-1427", "get_part_wrong_range_status"),
             ("S3C-1427", "get_part_ignore_range"),
+            ("S3C-1428", "table_list_prefix_truncated_objects"),
+            ("S3C-1428", "table_list_prefix_truncated_versions"),
+            ("S3C-1428", "table_list_prefix_truncated_uploads"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
