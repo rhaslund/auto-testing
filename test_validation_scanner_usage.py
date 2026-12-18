@@ -316,13 +316,18 @@ class RunnerTests(unittest.TestCase):
                     probe.observed.append({"scanner_cycle": cycle})
                     return {"state": state, "size": size, "count": 1, "certificate": certificate, "metadata_available": True}
 
-                with patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle, patch.object(probe, "sample", sample):
+                estimate = {"observed": {"objects": 1, "size": 48}}
+                with (patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle,
+                      patch.object(probe, "sample", sample),
+                      patch.object(probe, "snapshot_estimate", return_value=estimate)):
                     if carried_size != 48:
                         with self.assertRaisesRegex(ProbeError, "Carried counters changed"):
                             probe.freshness()
                         continue
                     probe.freshness()
-                self.assertEqual(evidence.save.call_args.args[1]["published_cycles"], [9, 10])
+                stored = evidence.save.call_args.args[1]
+                self.assertEqual(stored["published_cycles"], [9, 10])
+                self.assertEqual(stored["snapshot_estimates"], [estimate] * 5)
                 self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
                 self.assertEqual(settle.call_count, 2)
 
@@ -352,7 +357,9 @@ class RunnerTests(unittest.TestCase):
                     return {"state": state, "certificate": cert, "count": 64, "size": 67552,
                             "metadata_available": True}
 
-                with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+                with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+                      patch.object(probe, "sample", sample),
+                      patch.object(probe, "snapshot_estimate", return_value={})):
                     with self.assertRaises(ProbeError) as error:
                         probe.freshness()
                 self.assertEqual(error.exception.verdict, verdict)
@@ -370,10 +377,148 @@ class RunnerTests(unittest.TestCase):
             probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
             return {"state": state, "certificate": cert, "count": 1, "size": 8, "metadata_available": True}
 
-        with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+        with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+              patch.object(probe, "sample", sample),
+              patch.object(probe, "snapshot_estimate", return_value={})):
             with patch("scripts.validation_scanner_usage.runner.time.monotonic", side_effect=[0, 0, 0, 20]):
                 with self.assertRaisesRegex(ProbeError, "1 of 2") as error:
                     probe.freshness()
+        self.assertEqual(error.exception.verdict, "BLOCKED")
+        self.assertFalse(probe.passed)
+
+    @staticmethod
+    def snapshot_estimate_client(snapshot_value, account_value, paths):
+        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+            paths.append(path)
+            if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
+                return copy.deepcopy(snapshot_value)
+            if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
+                return copy.deepcopy(account_value)
+            raise AssertionError(path)
+        return SimpleNamespace(admin=admin)
+
+    @staticmethod
+    def snapshot_estimate_payloads():
+        snapshot_value = snapshot(
+            {"objects_count": 10, "size": 100, "usage_value_state": "carried",
+             "usage_certification": certificate(3)},
+            snapshot_view=True,
+            observed_buckets={"bucket": {
+                "objects": 25, "size": 250,
+                "completed_at": {"secs_since_epoch": 1800000001, "nanos_since_epoch": 500000000}}})
+        account_value = {"buckets": [{
+            "name": "bucket", "objects": 10, "size": 100, "usage_value_state": "carried",
+            "usage_updated_at": 1800000000000, "initial_scan": False,
+            "scan_progress": {"stage": "completed", "updated_at": 1800000001500,
+                              "objects": 25, "size": 250, "sources_observed": 2, "sources_total": 2,
+                              "partial": False, "converged": True}}]}
+        return snapshot_value, account_value
+
+    def test_snapshot_estimate_validates_separate_estimate_and_preserved_certification(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual(result["row"]["state"], "carried")
+        self.assertEqual(result["row"]["count"], 10)
+        self.assertEqual(result["account_progress"]["stage"], "completed")
+        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
+                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+
+    def test_snapshot_estimate_requires_completed_consistent_account_progress(self):
+        cases = {
+            "missing_snapshot_view": (lambda s, a: s.pop("snapshot_view"), None, "UNSUPPORTED"),
+            "disabled_snapshot_view": (lambda s, a: s.update(snapshot_view=False), None, "FAIL"),
+            "malformed_observed_map": (lambda s, a: s.update(observed_buckets=[]), None, "FAIL"),
+            "malformed_objects": (lambda s, a: s["observed_buckets"]["bucket"].update(objects=True), None, "FAIL"),
+            "negative_size": (lambda s, a: s["observed_buckets"]["bucket"].update(size=-1), None, "FAIL"),
+            "bad_time": (lambda s, a: s["observed_buckets"]["bucket"].update(
+                completed_at={"secs_since_epoch": 1, "nanos_since_epoch": 10**9}), None, "FAIL"),
+            "zero_time": (lambda s, a: s["observed_buckets"]["bucket"].update(
+                completed_at={"secs_since_epoch": 0, "nanos_since_epoch": 0}), None, "FAIL"),
+            "observed_row": (lambda s, a: s["buckets_usage"]["bucket"].update(
+                usage_value_state="observed", usage_certification=None), None, "FAIL"),
+            "missing_account_progress": (lambda s, a: a["buckets"][0].pop("scan_progress"), None, "FAIL"),
+            "wrong_stage": (lambda s, a: a["buckets"][0]["scan_progress"].update(stage="scanning"), None, "FAIL"),
+            "partial_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(partial=True), None, "FAIL"),
+            "unconverged_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(converged=False), None, "FAIL"),
+            "incomplete_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(sources_observed=1), None, "FAIL"),
+            "zero_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(
+                sources_observed=0, sources_total=0), None, "FAIL"),
+            "mismatched_objects": (lambda s, a: a["buckets"][0]["scan_progress"].update(objects=26), None, "FAIL"),
+            "mismatched_size": (lambda s, a: a["buckets"][0]["scan_progress"].update(size=260), None, "FAIL"),
+            "zero_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at=0), None, "FAIL"),
+            "non_integer_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at="1"), None, "FAIL"),
+            "non_integer_progress_counters": (lambda s, a: a["buckets"][0]["scan_progress"].update(objects=True), None, "FAIL"),
+            "initial_scan_flag": (lambda s, a: a["buckets"][0].update(initial_scan=True), None, "FAIL"),
+            "replaced_objects": (lambda s, a: a["buckets"][0].update(objects=25), None, "FAIL"),
+            "replaced_size": (lambda s, a: a["buckets"][0].update(size=250), None, "FAIL"),
+            "changed_state": (lambda s, a: a["buckets"][0].update(usage_value_state="certified"), None, "FAIL"),
+            "unknown_state": (lambda s, a: a["buckets"][0].update(usage_value_state="observed"), None, "FAIL"),
+            "zero_requested_time": (lambda s, a: a["buckets"][0].update(usage_updated_at=0), None, "FAIL"),
+            "missing_buckets": (lambda s, a: a.pop("buckets"), None, "FAIL"),
+            "duplicate_bucket": (lambda s, a: a["buckets"].append(copy.deepcopy(a["buckets"][0])), None, "FAIL"),
+        }
+        for name, (mutate, _, verdict) in cases.items():
+            with self.subTest(name=name):
+                snapshot_value, account_value = self.snapshot_estimate_payloads()
+                mutate(snapshot_value, account_value)
+                paths = []
+                probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                                    Mock(), Mock(), options())
+                with self.assertRaises(ProbeError) as error:
+                    probe.snapshot_estimate("bucket")
+                self.assertEqual(error.exception.verdict, verdict, name)
+
+    def test_snapshot_estimate_tolerates_a_publication_between_admin_reads(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(
+            objects=11, size=110, usage_updated_at=1800000002000,
+            scan_progress={"stage": "completed", "updated_at": 1800000002500,
+                           "objects": 26, "size": 260, "sources_observed": 2, "sources_total": 2,
+                           "partial": False, "converged": True})
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual(result["account_progress"]["updated_at"], 1800000002500)
+
+    def test_snapshot_estimate_requires_measured_row_and_present_estimate(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        for missing_row, missing_estimate in ((True, False), (False, True)):
+            with self.subTest(missing_row=missing_row, missing_estimate=missing_estimate):
+                value = copy.deepcopy(snapshot_value)
+                if missing_row:
+                    value["buckets_usage"] = {}
+                if missing_estimate:
+                    value["observed_buckets"] = {}
+                paths = []
+                probe = PublicProbe(self.snapshot_estimate_client(value, account_value, paths),
+                                    Mock(), Mock(), options())
+                self.assertIsNone(probe.snapshot_estimate("bucket"))
+                self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot"])
+
+    def test_freshness_requires_a_separate_snapshot_estimate(self):
+        fixture = Mock()
+        fixture.create.return_value = "bucket"
+        fixture.oracle.return_value = ({"count": 1, "size": 48}, "listed")
+        probe = PublicProbe(Mock(), fixture, Mock(), options(poll_interval=0, freshness_samples=1))
+        frames = iter([(8, "certified", certificate(8)), (9, "carried", certificate(8))])
+
+        def sample(_bucket):
+            cycle, state, cert = next(frames)
+            probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+            return {"state": state, "certificate": cert, "count": 1, "size": 48,
+                    "metadata_available": True}
+
+        with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+              patch.object(probe, "sample", sample),
+              patch.object(probe, "snapshot_estimate", return_value=None)):
+            with self.assertRaisesRegex(ProbeError, "verified snapshot estimate") as error:
+                probe.freshness()
         self.assertEqual(error.exception.verdict, "BLOCKED")
         self.assertFalse(probe.passed)
 
