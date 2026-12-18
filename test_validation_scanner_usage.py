@@ -494,15 +494,12 @@ class RunnerTests(unittest.TestCase):
             "incomplete_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(sources_observed=1), None, "FAIL"),
             "zero_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(
                 sources_observed=0, sources_total=0), None, "FAIL"),
-            "mismatched_objects": (lambda s, a: a["buckets"][0]["scan_progress"].update(objects=26), None, "FAIL"),
-            "mismatched_size": (lambda s, a: a["buckets"][0]["scan_progress"].update(size=260), None, "FAIL"),
             "zero_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at=0), None, "FAIL"),
             "non_integer_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at="1"), None, "FAIL"),
             "non_integer_progress_counters": (lambda s, a: a["buckets"][0]["scan_progress"].update(objects=True), None, "FAIL"),
             "initial_scan_flag": (lambda s, a: a["buckets"][0].update(initial_scan=True), None, "FAIL"),
             "replaced_objects": (lambda s, a: a["buckets"][0].update(objects=25), None, "FAIL"),
             "replaced_size": (lambda s, a: a["buckets"][0].update(size=250), None, "FAIL"),
-            "changed_state": (lambda s, a: a["buckets"][0].update(usage_value_state="certified"), None, "FAIL"),
             "unknown_state": (lambda s, a: a["buckets"][0].update(usage_value_state="observed"), None, "FAIL"),
             "zero_requested_time": (lambda s, a: a["buckets"][0].update(usage_updated_at=0), None, "FAIL"),
             "missing_buckets": (lambda s, a: a.pop("buckets"), None, "FAIL"),
@@ -549,8 +546,7 @@ class RunnerTests(unittest.TestCase):
         cases = {
             "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
                 usage_value_state="certified", usage_updated_at=1800000000000, objects=12, size=120),
-            "carried_without_progress_newer_time": lambda s, a: a["buckets"][0].update(
-                usage_value_state="carried", usage_updated_at=1800000002000),
+            "carried_without_progress_same_certificate": lambda s, a: a["buckets"][0].pop("scan_progress"),
             "certificate_time_backwards": lambda s, a: a["buckets"][0].update(
                 usage_updated_at=1799999999999),
             "progress_time_backwards": lambda s, a: a["buckets"][0]["scan_progress"].update(
@@ -559,7 +555,7 @@ class RunnerTests(unittest.TestCase):
         for name, mutate in cases.items():
             with self.subTest(name=name):
                 snapshot_value, account_value = self.snapshot_estimate_payloads()
-                if name in {"certified_transition_same_certificate", "carried_without_progress_newer_time"}:
+                if name == "certified_transition_same_certificate":
                     account_value["buckets"][0].pop("scan_progress")
                 mutate(snapshot_value, account_value)
                 probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
@@ -567,6 +563,38 @@ class RunnerTests(unittest.TestCase):
                 with self.assertRaises(ProbeError) as error:
                     probe.snapshot_estimate("bucket")
                 self.assertEqual(error.exception.verdict, "FAIL", name)
+
+    def test_snapshot_estimate_accepts_transitions_and_frozen_minimum_completion_time(self):
+        # certified -> carried with mark_carried preserving certificate time and totals.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        snapshot_value["buckets_usage"]["bucket"]["usage_value_state"] = "certified"
+        account_value["buckets"][0]["usage_value_state"] = "carried"
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["row"]["state"], "certified")
+        self.assertEqual(result["account_progress"]["stage"], "completed")
+        account_value["buckets"][0].pop("scan_progress")
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket")["account_progress"])
+
+        # A newer carried certificate drops the estimate without a newer observation.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(usage_updated_at=1800000002000, objects=11, size=110)
+        account_value["buckets"][0].pop("scan_progress")
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket")["account_progress"])
+
+        # The minimum source completion time can stay frozen while newer counters publish.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0]["scan_progress"].update(objects=26, size=260)
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual((result["account_progress"]["objects"], result["account_progress"]["size"]), (26, 260))
 
     def test_snapshot_estimate_requires_measured_row_and_present_estimate(self):
         snapshot_value, account_value = self.snapshot_estimate_payloads()

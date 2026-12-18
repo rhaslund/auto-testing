@@ -369,13 +369,16 @@ class PublicProbe:
                 "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
         if usage_updated_at == cert_ms:
             # The two reads can straddle a publication; compare only when both describe the same certificate.
-            require(info.get("usage_value_state") == view["state"] and (row_objects, row_size) == (view["count"], view["size"]),
-                    "Account snapshot changed certified bucket totals or provenance", "FAIL")
+            # Certified and carried are both certified values: mark_carried preserves the certificate and totals.
+            require((row_objects, row_size) == (view["count"], view["size"]),
+                    "Account snapshot changed certified bucket totals", "FAIL")
         progress = info.get("scan_progress")
         if progress is None:
-            # A bucket can become certified between the two reads; the newer
-            # certified publication legitimately drops the separate estimate.
-            require(info.get("usage_value_state") == "certified" and usage_updated_at > cert_ms,
+            # A publication between the two reads can legitimately drop the
+            # separate estimate: a newer certificate has no newer observation
+            # yet, or the same certificate transitioned between certified and
+            # carried.
+            require(usage_updated_at > cert_ms or info.get("usage_value_state") != view["state"],
                     "Account snapshot omitted the carried bucket estimate", "FAIL")
         else:
             require(isinstance(progress, dict), "Account snapshot estimate is malformed", "FAIL")
@@ -392,9 +395,8 @@ class PublicProbe:
                     "Account snapshot estimate timestamp is malformed", "FAIL")
             require(progress_updated_at >= completed_ms,
                     "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
-            if progress_updated_at == completed_ms:
-                require((progress["objects"], progress["size"]) == (objects, size),
-                        "Account snapshot estimate disagrees with observed_buckets", "FAIL")
+            # completed_at is the minimum across erasure sets, so it can stay
+            # frozen across cycles while a newer observation changes counters.
         return {"bucket": bucket, "row": view, "observed": {
             "objects": objects, "size": size, "completed_at_ms": completed_ms},
             "account_progress": progress}
