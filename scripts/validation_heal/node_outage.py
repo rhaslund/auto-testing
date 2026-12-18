@@ -111,6 +111,9 @@ def workload(recorder, bucket, expected, fixture):
     key = "objects/0002.bin" if fixture == "DV" else "objects/0006.bin"
     response = recorder.call("delete_object", {"Bucket": bucket, "Key": key})
     manifest = delete_ack(manifest, key, response, fixture)
+    if fixture == "DB":
+        repeated = recorder.call("delete_object", {"Bucket": bucket, "Key": key}, expect_http=(200, 204))
+        manifest = delete_ack(manifest, key, repeated, fixture)
     if fixture == "DV":
         old = next(entry for entry in expected if entry["key"] == "objects/0001.bin" and not entry["isLatest"])
         response = recorder.call("delete_object", {"Bucket": bucket, "Key": old["key"], "VersionId": old["versionId"]})

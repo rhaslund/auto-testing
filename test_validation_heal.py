@@ -30,7 +30,7 @@ from scripts.validation_heal.versions import validate_all_members_online, wait_a
 from scripts.validation_heal.heal_probe import Probe, validate_s3_request
 from scripts.validation_heal.prepare_heal_meta_inspector import quorum_contract, size_contract
 from scripts.validation_heal.boundaries import verify_size_contract, boundary_sizes, verify_boundary_ranges
-from scripts.validation_heal.node_outage import quorum_plan, put_ack, delete_ack, replica_census, validate_deleted_read
+from scripts.validation_heal.node_outage import quorum_plan, put_ack, delete_ack, replica_census, validate_deleted_read, workload
 from scripts.validation_heal.fleet_node import runtime_config, BACKGROUND_CONFIG
 from scripts.validation_heal.object_lock import (validate_protection, validate_protected_delete, cleanup_locked_fleet,
     seed_locked, BRANCHES as LOCK_BRANCHES, KEYS as LOCK_KEYS, CLEANUP_SECONDS)
@@ -1099,6 +1099,44 @@ class HealNodeOutageTest(unittest.TestCase):
         unversioned = [{"key": "key", "versionId": "null", "deleteMarker": False, "isLatest": True}]
         self.assertEqual(len(put_ack(unversioned, "key", b"x", {}, "DB")), 1)
         self.assertEqual(delete_ack(unversioned, "key", {}, "DB"), [])
+
+    def test_unversioned_node_outage_workload_repeats_delete_for_idempotent_retry(self):
+        old_payload = b"old"
+        expected = [{"key": "objects/0006.bin", "versionId": "null", "deleteMarker": False, "isLatest": True,
+                     "payload": {"size": len(old_payload), "sha256": hashlib.sha256(old_payload).hexdigest()}}]
+
+        class ProbeStub:
+            def __init__(self):
+                self.objects = {"objects/0006.bin": copy.deepcopy(expected[0]["payload"])}
+
+            def s3(self, operation, params, body=None):
+                if operation == "get_object":
+                    return {"acknowledged": True, "payload": self.objects.get(params["Key"])}
+                raise AssertionError(f"unexpected probe operation: {operation}")
+
+        class RecorderStub:
+            def __init__(self, output):
+                self.probe, self.output, self.deletes = ProbeStub(), output, []
+
+            def call(self, operation, params, body=None, **kwargs):
+                key = params.get("Key")
+                if operation == "put_object":
+                    self.probe.objects[key] = {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                    return {}
+                if operation == "delete_object":
+                    self.deletes.append((key, kwargs.get("expect_http")))
+                    self.probe.objects.pop(key, None)
+                    return {}
+                if operation == "head_object":
+                    return {}
+                raise AssertionError(f"unexpected recorder operation: {operation}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RecorderStub(Path(directory))
+            manifest = workload(recorder, "bucket", expected, "DB")
+        self.assertEqual(recorder.deletes,
+                         [("objects/0006.bin", None), ("objects/0006.bin", (200, 204))])
+        self.assertNotIn("objects/0006.bin", {entry["key"] for entry in manifest})
 
     def test_physical_census_requires_each_drive_and_preserves_surviving_authority(self):
         bucket, expected, repaired = self.snapshot()
