@@ -365,26 +365,36 @@ class PublicProbe:
         require(info.get("usage_value_state") in {"certified", "carried"}, "Account snapshot measured row lost its provenance", "FAIL")
         usage_updated_at = info.get("usage_updated_at")
         require(integer(usage_updated_at) and usage_updated_at > 0, "Account snapshot measured row lost its certificate time", "FAIL")
+        require(usage_updated_at >= cert_ms,
+                "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
         if usage_updated_at == cert_ms:
             # The two reads can straddle a publication; compare only when both describe the same certificate.
             require(info.get("usage_value_state") == view["state"] and (row_objects, row_size) == (view["count"], view["size"]),
                     "Account snapshot changed certified bucket totals or provenance", "FAIL")
         progress = info.get("scan_progress")
-        require(isinstance(progress, dict), "Account snapshot omitted the carried bucket estimate", "FAIL")
-        require(progress.get("stage") == "completed" and progress.get("partial") is False
-                and progress.get("converged") is True,
-                "Carried bucket estimate is not a completed traversal", "FAIL")
-        require(integer(progress.get("sources_observed")) and progress["sources_observed"] > 0
-                and progress.get("sources_observed") == progress.get("sources_total"),
-                "Carried bucket estimate source counts are incomplete", "FAIL")
-        require(integer(progress.get("objects")) and integer(progress.get("size")),
-                "Account snapshot estimate counters must be non-negative integers", "FAIL")
-        progress_updated_at = progress.get("updated_at")
-        require(integer(progress_updated_at) and progress_updated_at > 0,
-                "Account snapshot estimate timestamp is malformed", "FAIL")
-        if progress_updated_at == completed_ms:
-            require((progress["objects"], progress["size"]) == (objects, size),
-                    "Account snapshot estimate disagrees with observed_buckets", "FAIL")
+        if progress is None:
+            # A bucket can become certified between the two reads; the newer
+            # certified publication legitimately drops the separate estimate.
+            require(info.get("usage_value_state") == "certified" and usage_updated_at > cert_ms,
+                    "Account snapshot omitted the carried bucket estimate", "FAIL")
+        else:
+            require(isinstance(progress, dict), "Account snapshot estimate is malformed", "FAIL")
+            require(progress.get("stage") == "completed" and progress.get("partial") is False
+                    and progress.get("converged") is True,
+                    "Carried bucket estimate is not a completed traversal", "FAIL")
+            require(integer(progress.get("sources_observed")) and progress["sources_observed"] > 0
+                    and progress.get("sources_observed") == progress.get("sources_total"),
+                    "Carried bucket estimate source counts are incomplete", "FAIL")
+            require(integer(progress.get("objects")) and integer(progress.get("size")),
+                    "Account snapshot estimate counters must be non-negative integers", "FAIL")
+            progress_updated_at = progress.get("updated_at")
+            require(integer(progress_updated_at) and progress_updated_at > 0,
+                    "Account snapshot estimate timestamp is malformed", "FAIL")
+            require(progress_updated_at >= completed_ms,
+                    "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
+            if progress_updated_at == completed_ms:
+                require((progress["objects"], progress["size"]) == (objects, size),
+                        "Account snapshot estimate disagrees with observed_buckets", "FAIL")
         return {"bucket": bucket, "row": view, "observed": {
             "objects": objects, "size": size, "completed_at_ms": completed_ms},
             "account_progress": progress}

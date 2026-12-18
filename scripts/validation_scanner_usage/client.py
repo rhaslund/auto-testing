@@ -69,6 +69,20 @@ class Evidence:
         return name
 
 
+def sigv4_quote(value):
+    return parse.quote(value, safe="-_.~")
+
+
+def canonical_sigv4_target(target):
+    """Split a request target into its canonical SigV4 URI and sorted query."""
+    parts = parse.urlsplit(target)
+    canonical_uri = parse.quote(parts.path or "/", safe="/-_.~")
+    parameters = sorted((sigv4_quote(name), sigv4_quote(value))
+                        for name, value in parse.parse_qsl(parts.query, keep_blank_values=True))
+    canonical_query = "&".join(f"{name}={value}" for name, value in parameters)
+    return canonical_uri, canonical_query
+
+
 def endpoint_url(value):
     message = "endpoint must be an HTTP(S) origin without credentials, query or path"
     try:
@@ -163,7 +177,9 @@ class Client:
         if self.session:
             headers["x-amz-security-token"] = self.session
         signed = ";".join(sorted(headers))
-        canonical = "GET\n" + path + "\n\n" + "".join(f"{key}:{headers[key]}\n" for key in sorted(headers))
+        canonical_uri, canonical_query = canonical_sigv4_target(path)
+        canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
+        canonical += "".join(f"{key}:{headers[key]}\n" for key in sorted(headers))
         canonical += "\n" + signed + "\n" + payload
         scope = f"{day}/{self.region}/s3/aws4_request"
         message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()

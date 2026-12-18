@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import copy
 from contextlib import redirect_stderr
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -25,7 +27,7 @@ from unittest.mock import Mock, patch
 from scripts.validation_catalog import catalog_modules, validate_snapshot
 from scripts.validation_report import check_result
 from scripts.select_validation_cases import select_validation_cases, sweepable_cases
-from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError, bucket_view, endpoint_url, run_command, sha256
+from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError, bucket_view, canonical_sigv4_target, endpoint_url, run_command, sha256
 from scripts.validation_scanner_usage.contracts import CASES, assertion_id, catalog_module, select_cases
 from scripts.validation_scanner_usage.cycle import CycleTracker
 from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
@@ -241,6 +243,51 @@ class ValueContractTests(unittest.TestCase):
             with self.subTest(state=state), self.assertRaisesRegex(ProbeError, "usage_value_state") as error:
                 bucket_view(snapshot({"objects_count": 1, "size": 8, "usage_value_state": state}), "bucket")
             self.assertEqual(error.exception.verdict, "FAIL")
+
+    def test_signed_admin_requests_canonicalize_path_and_query_separately(self):
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"),
+                         ("/rustfs/admin/v3/datausageinfo", "a=1&a=2&view=snapshot"))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo"),
+                         ("/rustfs/admin/v3/datausageinfo", ""))
+        captured = {}
+        class Response:
+            code = 200
+            headers = {"x-amz-request-id": "unit-request"}
+            def read(self, _limit):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *_exc):
+                return False
+        def fake_open(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["headers"] = {key.lower(): value for key, value in req.header_items()}
+            return Response()
+        with tempfile.TemporaryDirectory() as directory:
+            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+                "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
+            target = "/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"
+            with patch.object(client.http, "open", side_effect=fake_open):
+                self.assertEqual(client.admin(target), {"ok": True})
+            self.assertEqual(captured["url"], "http://example.invalid" + target)
+            headers = captured["headers"]
+            stamp = headers["x-amz-date"]
+            day = stamp[:8]
+            payload = hashlib.sha256(b"").hexdigest()
+            signed = "host;x-amz-content-sha256;x-amz-date"
+            canonical = ("GET\n/rustfs/admin/v3/datausageinfo\na=1&a=2&view=snapshot\n"
+                         f"host:{headers['host']}\n"
+                         f"x-amz-content-sha256:{headers['x-amz-content-sha256']}\n"
+                         f"x-amz-date:{stamp}\n\n{signed}\n{payload}")
+            scope = f"{day}/us-east-1/s3/aws4_request"
+            message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+            key = ("AWS4unit-secret").encode()
+            for part in (day, "us-east-1", "s3", "aws4_request"):
+                key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+            signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+            self.assertEqual(
+                headers["authorization"],
+                f"AWS4-HMAC-SHA256 Credential=unit-access/{scope}, SignedHeaders={signed}, Signature={signature}")
 
     def test_signed_admin_requests_never_follow_redirects(self):
         received = []
@@ -485,6 +532,41 @@ class RunnerTests(unittest.TestCase):
         result = probe.snapshot_estimate("bucket")
         self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
         self.assertEqual(result["account_progress"]["updated_at"], 1800000002500)
+
+    def test_snapshot_estimate_allows_carried_to_certified_transition_and_requires_monotonic_times(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(
+            objects=12, size=120, usage_value_state="certified", usage_updated_at=1800000002000)
+        account_value["buckets"][0].pop("scan_progress")
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertIsNone(result["account_progress"])
+        self.assertEqual(result["row"]["state"], "carried")
+
+        cases = {
+            "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
+                usage_value_state="certified", usage_updated_at=1800000000000, objects=12, size=120),
+            "carried_without_progress_newer_time": lambda s, a: a["buckets"][0].update(
+                usage_value_state="carried", usage_updated_at=1800000002000),
+            "certificate_time_backwards": lambda s, a: a["buckets"][0].update(
+                usage_updated_at=1799999999999),
+            "progress_time_backwards": lambda s, a: a["buckets"][0]["scan_progress"].update(
+                updated_at=1800000001499),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                snapshot_value, account_value = self.snapshot_estimate_payloads()
+                if name in {"certified_transition_same_certificate", "carried_without_progress_newer_time"}:
+                    account_value["buckets"][0].pop("scan_progress")
+                mutate(snapshot_value, account_value)
+                probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                                    Mock(), Mock(), options())
+                with self.assertRaises(ProbeError) as error:
+                    probe.snapshot_estimate("bucket")
+                self.assertEqual(error.exception.verdict, "FAIL", name)
 
     def test_snapshot_estimate_requires_measured_row_and_present_estimate(self):
         snapshot_value, account_value = self.snapshot_estimate_payloads()
