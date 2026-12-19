@@ -131,6 +131,7 @@ def runtime_settings(owner):
         config.update(RUSTFS_HEAL_MRF_ENABLE="false")
     if owner.get("runtimeProfile") == "outcome-legacy" and owner.get("outcomePhase") == "legacy":
         config["RUSTFS_SHARD_INTEGRITY_WRITE"] = "false"
+    config["RUSTFS_HEAL_TASK_TIMEOUT_SECS"] = str(owner.get("healTaskTimeoutSecs", 300))
     return config
 
 
@@ -736,6 +737,18 @@ def owned(run_id):
             phase = json.loads(phase_file.read_text())
             require(phase == {"runId": run_id, "phase": "legacy"}, "J02 phase marker differs")
             owner = {**owner, "outcomePhase": "legacy"}
+    if owner.get("runtimeProfile") == "offline-replay":
+        phase_file = checked(state / "heal-timeout-phase.json", state)
+        if phase_file.exists():
+            info = phase_file.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                    and info.st_size <= 16384 and not info.st_mode & 0o022,
+                    "Heal task timeout phase marker lost private ownership")
+            phase = json.loads(phase_file.read_text())
+            require(set(phase) == {"runId", "seconds"} and phase["runId"] == run_id
+                    and type(phase["seconds"]) is str and phase["seconds"] in {"0", "300"},
+                    "Heal task timeout phase marker differs")
+            owner = {**owner, "healTaskTimeoutSecs": phase["seconds"]}
     return state, roots, owner
 
 
@@ -749,7 +762,7 @@ def start(request):
                 "J02 phase commit is incomplete; service cannot start")
         if owner.get("outcomePhase") == "legacy":
             outcome_legacy_phase({"runId": owner["runId"], "action": "outcome-legacy-phase"})
-    if owner.get("runtimeProfile") in {"incarnation-checkpoint", "incarnation-mrf", "outcome-legacy", "frozen-race-legacy", "lock-timeout", "lock-successor"}:
+    if owner.get("runtimeProfile") in {"incarnation-checkpoint", "incarnation-mrf", "outcome-legacy", "frozen-race-legacy", "lock-timeout", "lock-successor", "offline-replay"}:
         runtime_configuration(state, owner)
     filter_properties = i05_filter_properties(owner)
     command("systemd-run", "--unit=" + owner["unit"], "--property=Type=exec",
@@ -922,7 +935,7 @@ def process_once(request):
     executable = (root / "exe").resolve(strict=True)
     require(executable == state / "rustfs" and digest(executable) == owner["binarySha256"], "signal target is not the owned candidate")
     environment = dict(item.split("=", 1) for item in (root / "environ").read_bytes().decode().split("\0") if "=" in item)
-    settings = {**runtime_settings(owner), "RUSTFS_HEAL_TASK_TIMEOUT_SECS": "300"}
+    settings = runtime_settings(owner)
     require(all(environment.get(key) == value for key, value in settings.items()), "owned process runtime changed")
     result = {**base, "state": before[0], "startTicks": int(before[19]), "executable": str(executable),
         "mountNamespace": os.readlink(root / "ns/mnt"), "commandSha256": hashlib.sha256((root / "cmdline").read_bytes()).hexdigest(),
@@ -1036,7 +1049,7 @@ def process_graceful(request):
 
 
 def process_crash(request):
-    require(owned(request["runId"])[2].get("runtimeProfile") in {"replacement", "replacement-target", "root-restart", "journal-bounded", "durable-mrf", "mrf-crash", "incarnation-checkpoint", "incarnation-mrf"}
+    require(owned(request["runId"])[2].get("runtimeProfile") in {"replacement", "replacement-target", "root-restart", "journal-bounded", "durable-mrf", "mrf-crash", "incarnation-checkpoint", "incarnation-mrf", "offline-replay"}
             and process(request).get("state") == "T", "crash observation requires a paused owned recovery service")
     before = pidfd_signal(request, signal.SIGKILL)
     deadline = time.monotonic() + 30
@@ -1053,6 +1066,63 @@ def process_crash(request):
             and service.get("Result") == "signal", "process has no exact non-graceful SIGKILL exit witness")
     return {"before": before, "after": after, "signal": "SIGKILL", "actualSignal": 9,
             "pidfdBound": True, "graceful": False, "platformEventIssued": False}
+
+
+def heal_timeout_phase(request):
+    """Set the run-owned Heal task timeout for an offline-replay unclean restart."""
+    require(set(request) == {"runId", "action", "seconds"}
+            and type(request.get("seconds")) is str and request["seconds"] in {"0", "300"},
+            "Heal timeout phase accepts no arbitrary settings")
+    state, _, owner = owned(request["runId"])
+    stopped(owner)
+    require(owner.get("runtimeProfile") == "offline-replay"
+            and digest(checked(state / "rustfs", state)) == owner["binarySha256"],
+            "Heal timeout phase requires the stopped offline-replay candidate")
+    seconds = request["seconds"]
+    current = runtime_configuration(state, owner)
+    require(current.get("RUSTFS_HEAL_TASK_TIMEOUT_SECS") == str(owner.get("healTaskTimeoutSecs", 300)),
+            "Heal timeout phase configuration differs from its current phase")
+    fault = fault_module()
+    with fault.directory(state) as fd:
+        info = os.stat("service.env", dir_fd=fd, follow_symlinks=False)
+        require(info.st_uid == 0 and not info.st_mode & 0o077, "Heal timeout configuration lost its private ownership")
+        raw = fault.read_file(fd, "service.env", 65536)
+        lines = raw.decode().splitlines()
+        require(all("=" in line for line in lines), "Heal timeout configuration has an invalid entry")
+        values = dict(line.split("=", 1) for line in lines)
+        wanted = {**runtime_settings(owner), "RUSTFS_HEAL_TASK_TIMEOUT_SECS": seconds}
+        require(len(lines) == len(values)
+                and values.get("RUSTFS_HEAL_TASK_TIMEOUT_SECS") in {"0", "300"}
+                and all(values.get(key) == value for key, value in wanted.items()
+                        if key != "RUSTFS_HEAL_TASK_TIMEOUT_SECS"),
+                "Heal timeout phase changed settings outside the task timeout")
+        if values.get("RUSTFS_HEAL_TASK_TIMEOUT_SECS") != seconds:
+            values["RUSTFS_HEAL_TASK_TIMEOUT_SECS"] = seconds
+            changed = ("\n".join(f"{key}={value}" for key, value in values.items()) + "\n").encode()
+            try:
+                fault.new_file(fd, "heal-timeout-service.env.new", changed)
+            except FileExistsError:
+                require(fault.read_file(fd, "heal-timeout-service.env.new", 65536) == changed,
+                        "Heal timeout staged configuration differs")
+            os.rename("heal-timeout-service.env.new", "service.env", src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        phase = fault.encode({"runId": owner["runId"], "seconds": seconds})
+        try:
+            fault.new_file(fd, "heal-timeout-phase.new", phase)
+        except FileExistsError:
+            require(fault.read_file(fd, "heal-timeout-phase.new", 16384) == phase, "Heal timeout staged phase differs")
+        try:
+            existing = fault.read_file(fd, "heal-timeout-phase.json", 16384)
+        except FileNotFoundError:
+            existing = None
+        if existing != phase:
+            os.rename("heal-timeout-phase.new", "heal-timeout-phase.json", src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        else:
+            os.unlink("heal-timeout-phase.new", dir_fd=fd)
+    return {"seconds": seconds, "previousSeconds": current["RUSTFS_HEAL_TASK_TIMEOUT_SECS"],
+            "environmentSha256": hashlib.sha256((state / "service.env").read_bytes()).hexdigest(),
+            "candidateUnchanged": True, "serviceStopped": True}
 
 
 def fault_module():
@@ -2168,6 +2238,7 @@ def main(request):
     actions.update({"replace-drive": replace_drive, "replacement-state": replacement_state, "replacement-probe": replacement_probe})
     actions.update({"format-export": format_export, "foreign-format": foreign_format, "restore-replacement": restore_replacement})
     actions.update({"process": process, "process-metrics": process_metrics, "process-signal": process_signal, "process-graceful": process_graceful, "process-crash": process_crash})
+    actions["heal-timeout-phase"] = heal_timeout_phase
     actions["caller-socket"] = lambda req: caller_socket_backend.run(req, globals())
     require(request.get("action") in actions, "unsupported node operation")
     try:

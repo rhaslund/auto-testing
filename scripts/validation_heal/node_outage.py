@@ -23,6 +23,7 @@ try:
     from .inspector import verify as verify_inspector
     from .matrix import select
     from .shards import SIZES, files, map_target, run_task
+    from .stop import idle_fleet
     from .versions import public_version_id, validate_version_receipts, verify_quorum_contract
 except ImportError:
     from heal_probe import Probe, compare_inventories, payload, require, save
@@ -31,6 +32,7 @@ except ImportError:
     from inspector import verify as verify_inspector
     from matrix import select
     from shards import SIZES, files, map_target, run_task
+    from stop import idle_fleet
     from versions import public_version_id, validate_version_receipts, verify_quorum_contract
 
 
@@ -166,6 +168,99 @@ def validate_deleted_read(observed, version):
             "rejoined endpoint returned a deleted identity or an unrecognized refusal")
 
 
+def validate_unclean_auto_heal(journal):
+    """Require the unclean-shutdown erasure-set heal to finish, never time out."""
+    scheduled = started = completed = timed_out = 0
+    started_ids, completed_ids, timed_out_ids = set(), set(), set()
+    for line in journal.splitlines():
+        offset = line.find("{")
+        if offset < 0:
+            continue
+        try:
+            event = json.loads(line[offset:])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") == "heal_unclean_shutdown" and event.get("message") == (
+                "Unclean shutdown detected; scheduling erasure-set heal for local sets"):
+            scheduled += 1
+        elif event.get("event") == "heal_task_state" and event.get("heal_type") == "erasure_set":
+            task_id = event.get("task_id")
+            require(isinstance(task_id, str) and task_id, "unclean erasure-set heal omitted its task identity")
+            state = event.get("state")
+            if state == "started":
+                started += 1
+                started_ids.add(task_id)
+            elif state == "completed":
+                completed += 1
+                completed_ids.add(task_id)
+            elif state == "timed_out":
+                timed_out += 1
+                timed_out_ids.add(task_id)
+    require(scheduled > 0, "unclean restart did not schedule the automatic erasure-set heal")
+    require(started > 0, "unclean restart scheduled no automatic erasure-set heal task")
+    require(timed_out == 0, "automatic erasure-set heal was aborted as timed_out: " + ", ".join(sorted(timed_out_ids)))
+    require(started_ids <= completed_ids and completed > 0,
+            "automatic erasure-set heal did not complete after the unclean restart")
+    return {"uncleanShutdownScheduled": True, "erasureSetTasksStarted": sorted(started_ids),
+            "erasureSetTasksCompleted": sorted(completed_ids), "timedOutTasks": sorted(timed_out_ids),
+            "uncleanScheduledEvents": scheduled}
+
+
+def capture_logs(fleet, node, cursor, label):
+    pages = []
+    for _ in range(10):
+        observed = fleet.record(label, {"node": node, **fleet.remote(node, "logs", afterCursor=cursor)})
+        require(observed.get("complete") is True and observed.get("afterCursor"),
+                "unclean restart journal window lost completeness or cursor")
+        pages.append(observed["journal"])
+        if observed.get("hasMore") is not True:
+            return "\n".join(pages)
+        require(observed["afterCursor"] != cursor, "unclean restart journal cursor did not advance")
+        cursor = observed["afterCursor"]
+    raise ValueError("unclean restart journal exceeded its bounded page budget")
+
+
+def unclean_auto_heal(fleet, binding, node):
+    identity = fleet.record("unclean-process", {"node": node, **fleet.remote(node, "process")})
+    require(type(identity.get("pid")) is int and identity["pid"] > 1 and identity.get("state") != "T",
+            "unclean restart requires the original live service process")
+    fleet.frozen_processes[node] = identity
+    fleet.record("unclean-freeze", {"node": node,
+        **fleet.remote(node, "process-signal", signal="SIGSTOP", expected=identity)})
+    crash = fleet.record("unclean-sigkill", {"node": node, **fleet.remote(node, "process-crash", expected=identity)})
+    require(crash.get("actualSignal") == 9 and crash.get("signal") == "SIGKILL" and crash.get("graceful") is False
+            and crash.get("pidfdBound") is True and crash.get("platformEventIssued") is False,
+            "unclean restart lacks its exact non-graceful SIGKILL witness")
+    del fleet.frozen_processes[node]
+    fleet.record("unclean-release-unit", {"node": node, **fleet.remote(node, "stop")})
+    checkpoint = fleet.record("unclean-journal-start", {"node": node, **fleet.remote(node, "logs", checkpoint=True)})
+    require(checkpoint.get("complete") is True and checkpoint.get("afterCursor"), "unclean journal checkpoint is missing")
+    phase = fleet.record("unclean-short-heal-timeout", {"node": node,
+        **fleet.remote(node, "heal-timeout-phase", seconds="0")})
+    require(phase.get("seconds") == "0" and phase.get("candidateUnchanged") is True,
+            "unclean restart did not select the short Heal task timeout")
+    fleet.record("unclean-restart", {"node": node, **fleet.remote(node, "start")})
+    fleet.wait_ready()
+    cursor = checkpoint["afterCursor"]
+    deadline = time.monotonic() + 120
+    while True:
+        observed = fleet.remote(node, "logs", afterCursor=cursor)
+        require(observed.get("complete") is True and observed.get("afterCursor"),
+                "unclean restart journal window lost completeness or cursor")
+        if "Unclean shutdown detected; scheduling erasure-set heal for local sets" in observed.get("journal", ""):
+            break
+        require(time.monotonic() < deadline, "unclean restart did not schedule the automatic erasure-set heal within 120 seconds")
+        time.sleep(1)
+    idle = idle_fleet(fleet, binding)
+    journal = capture_logs(fleet, node, cursor, "unclean-journal")
+    proof = validate_unclean_auto_heal(journal)
+    return {**proof, "node": node, "taskTimeoutSeconds": 0,
+            "idleCoverage": {endpoint: value["coverage"] for endpoint, value in idle.items()},
+            "interruption": "paused run-owned process, pidfd SIGKILL, same unit/env/volumes/candidate"}
+
+
 def run_branch(args, branch, nodes):
     fixture = BRANCHES[branch]
     directory = args.evidence / branch
@@ -257,6 +352,7 @@ def run_branch(args, branch, nodes):
         final = fleet.snapshot("physical-after-verifier", quiescent=True)
         require(physical_content(repaired) == physical_content(final), "verification task unexpectedly repaired or changed the MRF result")
         fleet.start()
+        unclean = unclean_auto_heal(fleet, binding, nodes[-1])
         for endpoint in binding["endpoints"]:
             entry_probe = Probe(binding, endpoint)
             current = fleet.record("s3-rejoined-" + endpoint, entry_probe.inventory(bucket, unversioned_current_tags=fixture == "DB"))
@@ -267,6 +363,7 @@ def run_branch(args, branch, nodes):
                 observed = fleet.record("deleted-identity-read-" + endpoint, entry_probe.s3("get_object", params))
                 validate_deleted_read(observed, version)
         result.update(verdict="PASS", allNodeS3ManifestEqual=True, responsibility=responsibility,
+                      uncleanAutoHeal=unclean,
                       physical={"allExpectedReplicaIdentities": True, "survivingShardsUnchanged": True,
                                 "newTargetShardsVerified": True, "streamingShardProofs": len(proofs),
                                 "backupRestorationUsed": False, "source": "MRF"})
