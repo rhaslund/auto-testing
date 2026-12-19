@@ -208,6 +208,21 @@ def validate_unclean_auto_heal(journal):
             "uncleanScheduledEvents": scheduled}
 
 
+def unclean_heal_task_observed(journal):
+    """Return True once the unclean-shutdown journal shows an erasure-set heal task."""
+    for line in journal.splitlines():
+        offset = line.find("{")
+        if offset < 0:
+            continue
+        try:
+            event = json.loads(line[offset:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "heal_task_state" and event.get("heal_type") == "erasure_set":
+            return True
+    return False
+
+
 def capture_logs(fleet, node, cursor, label):
     pages = []
     for _ in range(10):
@@ -249,9 +264,13 @@ def unclean_auto_heal(fleet, binding, node):
         observed = fleet.remote(node, "logs", afterCursor=cursor)
         require(observed.get("complete") is True and observed.get("afterCursor"),
                 "unclean restart journal window lost completeness or cursor")
-        if "Unclean shutdown detected; scheduling erasure-set heal for local sets" in observed.get("journal", ""):
+        journal = observed.get("journal", "")
+        # The scheduling log precedes list_buckets and submit_heal_request, so
+        # wait for the erasure-set task event before treating the queue as idle.
+        if ("Unclean shutdown detected; scheduling erasure-set heal for local sets" in journal
+                and unclean_heal_task_observed(journal)):
             break
-        require(time.monotonic() < deadline, "unclean restart did not schedule the automatic erasure-set heal within 120 seconds")
+        require(time.monotonic() < deadline, "unclean restart did not start the automatic erasure-set heal within 120 seconds")
         time.sleep(1)
     idle = idle_fleet(fleet, binding)
     journal = capture_logs(fleet, node, cursor, "unclean-journal")

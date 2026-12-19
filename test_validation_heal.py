@@ -1243,10 +1243,13 @@ class HealNodeOutageTest(unittest.TestCase):
         identity = {"pid": 41, "startTicks": 7, "state": "S", "unit": "u"}
         calls = []
         journal = self.unclean_journal(self.unclean_events())
+        schedule_only = self.unclean_journal(self.unclean_events(states=()))
 
         class FakeFleet:
             nodes = ["n0"]
             frozen_processes = {}
+            def __init__(self, frames):
+                self.frames = list(frames)
             def record(self, label, value):
                 calls.append((label, value))
                 return value
@@ -1256,16 +1259,23 @@ class HealNodeOutageTest(unittest.TestCase):
                 if action == "process-crash": return {"actualSignal": 9, "signal": "SIGKILL", "graceful": False,
                                                      "pidfdBound": True, "platformEventIssued": False}
                 if action == "logs":
+                    if "afterCursor" in params:
+                        current = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+                    else:
+                        current = ""
                     return {"complete": True, "afterCursor": "cursor-2", "hasMore": False,
-                            "journal": journal if "afterCursor" in params else "", "entries": 4}
+                            "journal": current, "entries": 4}
                 if action == "heal-timeout-phase": return {"seconds": "0", "candidateUnchanged": True}
                 return {"ok": True}
             def wait_ready(self): calls.append(("wait_ready", {}))
 
-        fleet = FakeFleet()
+        fleet = FakeFleet([schedule_only, journal, journal])
         binding = {"endpoints": {"node1": "http://rustfs-node1:9000"}}
         idle = {"http://rustfs-node1:9000": {"coverage": {"expected": 1, "responded": 1, "unknown": 0}}}
-        with patch("scripts.validation_heal.node_outage.idle_fleet", return_value=idle):
+        def idle_side_effect(*_args):
+            calls.append(("idle_fleet", {}))
+            return idle
+        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect):
             proof = unclean_auto_heal(fleet, binding, "n0")
         self.assertEqual(proof["taskTimeoutSeconds"], 0)
         self.assertEqual(proof["erasureSetTasksCompleted"], ["auto-erasure-task"])
@@ -1273,10 +1283,15 @@ class HealNodeOutageTest(unittest.TestCase):
         self.assertNotIn("n0", fleet.frozen_processes)
         self.assertTrue(any(action == "process-signal" and params.get("signal") == "SIGSTOP" for action, params in calls))
         self.assertTrue(any(action == "start" for action, params in calls))
-        journal = self.unclean_journal(self.unclean_events(states=("started", "timed_out")))
+        idle_index = next(index for index, (action, _) in enumerate(calls) if action == "idle_fleet")
+        polls_before_idle = [index for index, (action, params) in enumerate(calls[:idle_index])
+                             if action == "logs" and "afterCursor" in params]
+        self.assertGreaterEqual(len(polls_before_idle), 2,
+                                "idle_fleet must wait until an erasure-set heal task event is observed")
+        timed_out_journal = self.unclean_journal(self.unclean_events(states=("started", "timed_out")))
         with patch("scripts.validation_heal.node_outage.idle_fleet", return_value=idle), \
                 self.assertRaisesRegex(ValueError, "timed_out"):
-            unclean_auto_heal(FakeFleet(), binding, "n0")
+            unclean_auto_heal(FakeFleet([timed_out_journal, timed_out_journal]), binding, "n0")
 
     def test_heal_task_timeout_phase_changes_only_the_offline_replay_timeout(self):
         self.assertEqual(runtime_settings({"runtimeProfile": "offline-replay"})["RUSTFS_HEAL_TASK_TIMEOUT_SECS"], "300")
