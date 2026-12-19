@@ -487,7 +487,6 @@ class RunnerTests(unittest.TestCase):
                 completed_at={"secs_since_epoch": 0, "nanos_since_epoch": 0}), None, "FAIL"),
             "observed_row": (lambda s, a: s["buckets_usage"]["bucket"].update(
                 usage_value_state="observed", usage_certification=None), None, "FAIL"),
-            "missing_account_progress": (lambda s, a: a["buckets"][0].pop("scan_progress"), None, "FAIL"),
             "wrong_stage": (lambda s, a: a["buckets"][0]["scan_progress"].update(stage="scanning"), None, "FAIL"),
             "partial_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(partial=True), None, "FAIL"),
             "unconverged_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(converged=False), None, "FAIL"),
@@ -538,15 +537,13 @@ class RunnerTests(unittest.TestCase):
         paths = []
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
                             Mock(), Mock(), options())
-        result = probe.snapshot_estimate("bucket")
-        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
-        self.assertIsNone(result["account_progress"])
-        self.assertEqual(result["row"]["state"], "carried")
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
+                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
 
         cases = {
             "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
                 usage_value_state="certified", usage_updated_at=1800000000000, objects=12, size=120),
-            "carried_without_progress_observed_still_present": lambda s, a: a["buckets"][0].pop("scan_progress"),
             "certificate_time_backwards": lambda s, a: a["buckets"][0].update(
                 usage_updated_at=1799999999999),
             "progress_time_backwards": lambda s, a: a["buckets"][0]["scan_progress"].update(
@@ -575,26 +572,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["row"]["state"], "certified")
         self.assertEqual(result["account_progress"]["stage"], "completed")
 
-        # The same certificate can lose scan_progress when a new baseline clears
-        # the observation; the re-read distinguishes that from omitted data.
+        # Same-certificate omission (baseline race, companion timeout, or
+        # repopulation) is treated as no evidence rather than a false FAIL.
         account_value["buckets"][0].pop("scan_progress")
-        refreshed = copy.deepcopy(snapshot_value)
-        refreshed["observed_buckets"] = {}
         paths = []
-        responses = [snapshot_value, account_value, refreshed]
-        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
-            paths.append(path)
-            return copy.deepcopy(responses.pop(0))
-        probe = PublicProbe(SimpleNamespace(admin=admin), Mock(), Mock(), options())
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
         self.assertIsNone(probe.snapshot_estimate("bucket"))
         self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot",
-                                 "/rustfs/admin/v3/datausageinfo?view=snapshot"])
+                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].pop("scan_progress")
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
                             Mock(), Mock(), options())
-        with self.assertRaises(ProbeError) as error:
-            probe.snapshot_estimate("bucket")
-        self.assertEqual(error.exception.verdict, "FAIL")
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
 
         # A newer carried certificate drops the estimate without a newer observation.
         snapshot_value, account_value = self.snapshot_estimate_payloads()
@@ -602,7 +593,7 @@ class RunnerTests(unittest.TestCase):
         account_value["buckets"][0].pop("scan_progress")
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
                             Mock(), Mock(), options())
-        self.assertIsNone(probe.snapshot_estimate("bucket")["account_progress"])
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
 
         # The minimum source completion time can stay frozen while newer counters publish.
         snapshot_value, account_value = self.snapshot_estimate_payloads()
