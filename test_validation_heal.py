@@ -1242,14 +1242,18 @@ class HealNodeOutageTest(unittest.TestCase):
     def test_unclean_rejoin_restarts_with_zero_task_timeout_and_requires_auto_heal_completion(self):
         identity = {"pid": 41, "startTicks": 7, "state": "S", "unit": "u"}
         calls = []
-        journal = self.unclean_journal(self.unclean_events())
         schedule_only = self.unclean_journal(self.unclean_events(states=()))
+        started_only = self.unclean_journal(self.unclean_events(schedule=False, states=("started",)))
+        started_completed = self.unclean_journal(self.unclean_events(schedule=False, states=("started", "completed")))
+        timed_out_journal = self.unclean_journal(self.unclean_events(states=("started", "timed_out")))
 
         class FakeFleet:
             nodes = ["n0"]
             frozen_processes = {}
-            def __init__(self, frames):
-                self.frames = list(frames)
+            def __init__(self, *, paginated=False, timed_out=False):
+                self.paginated = paginated
+                self.timed_out = timed_out
+                self.page_two_visits = 0
             def record(self, label, value):
                 calls.append((label, value))
                 return value
@@ -1259,23 +1263,29 @@ class HealNodeOutageTest(unittest.TestCase):
                 if action == "process-crash": return {"actualSignal": 9, "signal": "SIGKILL", "graceful": False,
                                                      "pidfdBound": True, "platformEventIssued": False}
                 if action == "logs":
-                    if "afterCursor" in params:
-                        current = self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
-                    else:
-                        current = ""
-                    return {"complete": True, "afterCursor": "cursor-2", "hasMore": False,
-                            "journal": current, "entries": 4}
+                    if "afterCursor" not in params:
+                        return {"complete": True, "afterCursor": "cursor-2", "hasMore": False, "journal": "", "entries": 0}
+                    if not self.paginated:
+                        return {"complete": True, "afterCursor": "cursor-2", "hasMore": False,
+                                "journal": timed_out_journal if self.timed_out else schedule_only, "entries": 4}
+                    if params["afterCursor"] == "cursor-2":
+                        return {"complete": True, "afterCursor": "cursor-3", "hasMore": True,
+                                "journal": schedule_only, "entries": 1}
+                    self.page_two_visits += 1
+                    return {"complete": True, "afterCursor": "cursor-4", "hasMore": False,
+                            "journal": started_only if self.page_two_visits == 1 else started_completed, "entries": 2}
                 if action == "heal-timeout-phase": return {"seconds": "0", "candidateUnchanged": True}
                 return {"ok": True}
             def wait_ready(self): calls.append(("wait_ready", {}))
 
-        fleet = FakeFleet([schedule_only, journal, journal])
+        fleet = FakeFleet(paginated=True)
         binding = {"endpoints": {"node1": "http://rustfs-node1:9000"}}
         idle = {"http://rustfs-node1:9000": {"coverage": {"expected": 1, "responded": 1, "unknown": 0}}}
         def idle_side_effect(*_args):
             calls.append(("idle_fleet", {}))
             return idle
-        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect):
+        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect), \
+                patch("scripts.validation_heal.node_outage.time.sleep"):
             proof = unclean_auto_heal(fleet, binding, "n0")
         self.assertEqual(proof["taskTimeoutSeconds"], 0)
         self.assertEqual(proof["erasureSetTasksCompleted"], ["auto-erasure-task"])
@@ -1284,14 +1294,16 @@ class HealNodeOutageTest(unittest.TestCase):
         self.assertTrue(any(action == "process-signal" and params.get("signal") == "SIGSTOP" for action, params in calls))
         self.assertTrue(any(action == "start" for action, params in calls))
         idle_index = next(index for index, (action, _) in enumerate(calls) if action == "idle_fleet")
-        polls_before_idle = [index for index, (action, params) in enumerate(calls[:idle_index])
-                             if action == "logs" and "afterCursor" in params]
-        self.assertGreaterEqual(len(polls_before_idle), 2,
-                                "idle_fleet must wait until an erasure-set heal task event is observed")
-        timed_out_journal = self.unclean_journal(self.unclean_events(states=("started", "timed_out")))
-        with patch("scripts.validation_heal.node_outage.idle_fleet", return_value=idle), \
+        log_calls_before_idle = [(action, params) for action, params in calls[:idle_index]
+                                 if action == "logs" and "afterCursor" in params]
+        page_two_before_idle = [params["afterCursor"] for _, params in log_calls_before_idle
+                                if params["afterCursor"] == "cursor-3"]
+        self.assertGreaterEqual(len(page_two_before_idle), 2,
+                                "idle_fleet must wait for paginated terminal erasure-set heal events")
+        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect), \
+                patch("scripts.validation_heal.node_outage.time.sleep"), \
                 self.assertRaisesRegex(ValueError, "timed_out"):
-            unclean_auto_heal(FakeFleet([timed_out_journal, timed_out_journal]), binding, "n0")
+            unclean_auto_heal(FakeFleet(timed_out=True), binding, "n0")
 
     def test_heal_task_timeout_phase_changes_only_the_offline_replay_timeout(self):
         self.assertEqual(runtime_settings({"runtimeProfile": "offline-replay"})["RUSTFS_HEAL_TASK_TIMEOUT_SECS"], "300")

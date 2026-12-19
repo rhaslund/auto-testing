@@ -168,10 +168,7 @@ def validate_deleted_read(observed, version):
             "rejoined endpoint returned a deleted identity or an unrecognized refusal")
 
 
-def validate_unclean_auto_heal(journal):
-    """Require the unclean-shutdown erasure-set heal to finish, never time out."""
-    scheduled = started = completed = timed_out = 0
-    started_ids, completed_ids, timed_out_ids = set(), set(), set()
+def journal_events(journal):
     for line in journal.splitlines():
         offset = line.find("{")
         if offset < 0:
@@ -180,8 +177,14 @@ def validate_unclean_auto_heal(journal):
             event = json.loads(line[offset:])
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict):
-            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def unclean_heal_progress(journal):
+    scheduled = 0
+    started, completed, timed_out, terminal = set(), set(), set(), set()
+    for event in journal_events(journal):
         if event.get("event") == "heal_unclean_shutdown" and event.get("message") == (
                 "Unclean shutdown detected; scheduling erasure-set heal for local sets"):
             scheduled += 1
@@ -190,51 +193,52 @@ def validate_unclean_auto_heal(journal):
             require(isinstance(task_id, str) and task_id, "unclean erasure-set heal omitted its task identity")
             state = event.get("state")
             if state == "started":
-                started += 1
-                started_ids.add(task_id)
+                started.add(task_id)
             elif state == "completed":
-                completed += 1
-                completed_ids.add(task_id)
+                completed.add(task_id)
+                terminal.add(task_id)
             elif state == "timed_out":
-                timed_out += 1
-                timed_out_ids.add(task_id)
-    require(scheduled > 0, "unclean restart did not schedule the automatic erasure-set heal")
-    require(started > 0, "unclean restart scheduled no automatic erasure-set heal task")
-    require(timed_out == 0, "automatic erasure-set heal was aborted as timed_out: " + ", ".join(sorted(timed_out_ids)))
-    require(started_ids <= completed_ids and completed > 0,
-            "automatic erasure-set heal did not complete after the unclean restart")
-    return {"uncleanShutdownScheduled": True, "erasureSetTasksStarted": sorted(started_ids),
-            "erasureSetTasksCompleted": sorted(completed_ids), "timedOutTasks": sorted(timed_out_ids),
-            "uncleanScheduledEvents": scheduled}
+                timed_out.add(task_id)
+                terminal.add(task_id)
+            elif state in {"cancelled", "failed", "verification_unavailable"}:
+                terminal.add(task_id)
+    return {"scheduled": scheduled, "started": started, "completed": completed,
+            "timedOut": timed_out, "terminal": terminal}
 
 
-def unclean_heal_task_observed(journal):
-    """Return True once the unclean-shutdown journal shows an erasure-set heal task."""
-    for line in journal.splitlines():
-        offset = line.find("{")
-        if offset < 0:
-            continue
-        try:
-            event = json.loads(line[offset:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "heal_task_state" and event.get("heal_type") == "erasure_set":
-            return True
-    return False
+def validate_unclean_auto_heal(journal):
+    """Require the unclean-shutdown erasure-set heal to finish, never time out."""
+    progress = unclean_heal_progress(journal)
+    started, completed, timed_out = progress["started"], progress["completed"], progress["timedOut"]
+    require(progress["scheduled"] > 0, "unclean restart did not schedule the automatic erasure-set heal")
+    require(started, "unclean restart scheduled no automatic erasure-set heal task")
+    require(not timed_out, "automatic erasure-set heal was aborted as timed_out: " + ", ".join(sorted(timed_out)))
+    require(started <= completed,
+            "automatic erasure-set heal did not complete after the unclean restart: " + ", ".join(sorted(started - completed)))
+    return {"uncleanShutdownScheduled": True, "erasureSetTasksStarted": sorted(started),
+            "erasureSetTasksCompleted": sorted(completed), "timedOutTasks": sorted(timed_out),
+            "uncleanScheduledEvents": progress["scheduled"]}
+
+
+def read_journal(fleet, node, cursor, label=None):
+    pages = []
+    page_cursor = cursor
+    for _ in range(10):
+        observed = fleet.remote(node, "logs", afterCursor=page_cursor)
+        if label is not None:
+            fleet.record(label, {"node": node, **observed})
+        require(observed.get("complete") is True and observed.get("afterCursor"),
+                "unclean restart journal window lost completeness or cursor")
+        pages.append(observed.get("journal", ""))
+        if observed.get("hasMore") is not True:
+            return "\n".join(pages)
+        require(observed["afterCursor"] != page_cursor, "unclean restart journal cursor did not advance")
+        page_cursor = observed["afterCursor"]
+    raise ValueError("unclean restart journal exceeded its bounded page budget")
 
 
 def capture_logs(fleet, node, cursor, label):
-    pages = []
-    for _ in range(10):
-        observed = fleet.record(label, {"node": node, **fleet.remote(node, "logs", afterCursor=cursor)})
-        require(observed.get("complete") is True and observed.get("afterCursor"),
-                "unclean restart journal window lost completeness or cursor")
-        pages.append(observed["journal"])
-        if observed.get("hasMore") is not True:
-            return "\n".join(pages)
-        require(observed["afterCursor"] != cursor, "unclean restart journal cursor did not advance")
-        cursor = observed["afterCursor"]
-    raise ValueError("unclean restart journal exceeded its bounded page budget")
+    return read_journal(fleet, node, cursor, label)
 
 
 def unclean_auto_heal(fleet, binding, node):
@@ -261,16 +265,15 @@ def unclean_auto_heal(fleet, binding, node):
     cursor = checkpoint["afterCursor"]
     deadline = time.monotonic() + 120
     while True:
-        observed = fleet.remote(node, "logs", afterCursor=cursor)
-        require(observed.get("complete") is True and observed.get("afterCursor"),
-                "unclean restart journal window lost completeness or cursor")
-        journal = observed.get("journal", "")
-        # The scheduling log precedes list_buckets and submit_heal_request, so
-        # wait for the erasure-set task event before treating the queue as idle.
-        if ("Unclean shutdown detected; scheduling erasure-set heal for local sets" in journal
-                and unclean_heal_task_observed(journal)):
+        journal = read_journal(fleet, node, cursor)
+        progress = unclean_heal_progress(journal)
+        # The scheduling log precedes list_buckets and submit_heal_request, and
+        # journald delivery is asynchronous, so wait until every started task
+        # has a terminal heal_task_state event before polling for an idle fleet.
+        if progress["scheduled"] and (
+                progress["timedOut"] or (progress["started"] and progress["started"] <= progress["terminal"])):
             break
-        require(time.monotonic() < deadline, "unclean restart did not start the automatic erasure-set heal within 120 seconds")
+        require(time.monotonic() < deadline, "unclean restart did not start and settle the automatic erasure-set heal within 120 seconds")
         time.sleep(1)
     idle = idle_fleet(fleet, binding)
     journal = capture_logs(fleet, node, cursor, "unclean-journal")
