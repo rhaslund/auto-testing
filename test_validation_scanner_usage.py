@@ -1084,7 +1084,7 @@ class RunnerTests(unittest.TestCase):
             ("cycle", "cycle fence above the previous"),
             ("primary", "primary usage slot"),
             ("paths", "outside the scanner usage-state files"),
-            ("adopt", "did not adopt the reset leader epoch"),
+            ("adopt", "did not publish at or above the reset leader epoch"),
         ):
             def configure(client, mutation=mutation):
                 original_post = client.admin_post
@@ -1109,6 +1109,39 @@ class RunnerTests(unittest.TestCase):
                 failed = self.run_case(case, configure=configure, convergence_timeout=0.2)
                 self.assertEqual(failed["assertions"][0]["status"], "FAIL", failed)
                 self.assertIn(expected, failed["reason"])
+
+    def test_usage_25_reset_recovery_ignores_stale_cache_and_unpublished_polls(self):
+        case, = select_cases("USAGE-25")
+        def configure(client):
+            original_post = client.admin_post
+            original_admin = client.admin
+            state = {"posts": 0, "polls": 0}
+            def admin_post(path, body, endpoint_index=0):
+                value = original_post(path, body, endpoint_index)
+                state["posts"] += 1
+                return value
+            def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+                if state["posts"] == 0:
+                    return original_admin(path, endpoint_index=endpoint_index)
+                state["polls"] += 1
+                if state["polls"] == 1:
+                    stale = original_admin(path, endpoint_index=endpoint_index)
+                    stale["scanner_epoch"] = 1
+                    stale["scanner_cycle"] = client.serial
+                    return stale
+                if state["polls"] == 2:
+                    return unpublished_snapshot()
+                return original_admin(path, endpoint_index=endpoint_index)
+            client.admin_post = admin_post
+            client.admin = admin
+        result = self.run_case(case, configure=configure, convergence_timeout=0.5)
+        self.assertEqual(result["assertions"][0]["status"], "PASS", result)
+        samples_path, = (self.directory / "evidence" / case.id).glob("*-usage-samples.json")
+        samples = json.loads(samples_path.read_text())
+        ignored = [row for row in samples if row.get("ignored_pre_reset")]
+        self.assertEqual([row["scanner_epoch"] for row in ignored[:2]], [1, None])
+        self.assertTrue(samples[-1]["view"]["converged"])
+        self.assertGreaterEqual(samples[-1]["scanner_epoch"], 2)
 
 
 class NativeTests(unittest.TestCase):

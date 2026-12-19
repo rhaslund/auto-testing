@@ -192,8 +192,17 @@ class PublicProbe:
     def check(self, index, facts):
         self.passed[index] = self.evidence.save("assertion", facts)
 
-    def sample(self, bucket, endpoint_index=0):
+    def sample(self, bucket, endpoint_index=0, *, min_epoch=None, min_cycle=None):
         snapshot = self.client.admin(endpoint_index=endpoint_index)
+        if min_epoch is not None or min_cycle is not None:
+            epoch, cycle = snapshot.get("scanner_epoch"), snapshot.get("scanner_cycle")
+            if not (integer(epoch) and (min_epoch is None or epoch >= min_epoch)
+                    and (min_cycle is None or integer(cycle) and cycle >= min_cycle)):
+                row = {"collected_at": utc_now(), "bucket": bucket, "ignored_pre_reset": True,
+                       "scanner_cycle": cycle, "scanner_epoch": epoch,
+                       "raw_evidence": self.client.last_evidence}
+                self.observed.append(row)
+                return None
         cycle = self.cycles.observe(snapshot, endpoint_index)
         view = bucket_view(snapshot, bucket)
         row = {"collected_at": utc_now(), "bucket": bucket, "view": view,
@@ -216,6 +225,33 @@ class PublicProbe:
                 self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
                                                            "actual": view, "samples": samples})
                 raise ProbeError("Usage did not converge to exact independently listed values within the configured deadline", "FAIL")
+            time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
+
+    def wait_reset_usage(self, bucket, expected, leader_epoch, next_cycle):
+        deadline = time.monotonic() + self.options.convergence_timeout
+        samples = 0
+        fence_observed = False
+        while True:
+            view = self.sample(bucket, min_epoch=None if fence_observed else leader_epoch,
+                               min_cycle=None if fence_observed else next_cycle)
+            samples += 1
+            if view is not None:
+                fence_observed = True
+                if view["converged"] and all(view[field] == value for field, value in expected.items()):
+                    return self.evidence.save("convergence", {"bucket": bucket, "expected": expected,
+                                                              "actual": view, "samples": samples,
+                                                              "resetLeaderEpoch": leader_epoch,
+                                                              "resetNextCycle": next_cycle})
+                if time.monotonic() >= deadline:
+                    self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
+                                                               "actual": view, "samples": samples})
+                    raise ProbeError("Usage did not converge to exact independently listed values within the configured deadline", "FAIL")
+            elif time.monotonic() >= deadline:
+                self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
+                                                           "actual": None, "samples": samples,
+                                                           "resetLeaderEpoch": leader_epoch,
+                                                           "resetNextCycle": next_cycle})
+                raise ProbeError("Usage did not publish at or above the reset leader epoch and cycle fence within the configured deadline", "FAIL")
             time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
 
     def seed(self, bucket, count=None, *, endpoints=False):
@@ -429,10 +465,11 @@ class PublicProbe:
                 "Usage reset did not replace the primary usage slot", "FAIL")
         require(set(paths) <= usage_slots,
                 "Usage reset reported a slot outside the scanner usage-state files", "FAIL")
-        # The reset fences a fresh leader epoch; prior cycle history is superseded.
+        # The reset fences a fresh leader epoch; ignore cached or stale pre-reset
+        # snapshots until a publication at or above the reset fence is observed.
         self.cycles = CycleTracker()
         values, oracle = self.fixture.oracle(bucket, verify_payloads=True)
-        converged = self.wait_usage(bucket, values)
+        converged = self.wait_reset_usage(bucket, values, leader_epoch, next_cycle)
         after = self.observed[-1]
         require(integer(after.get("scanner_epoch")) and after["scanner_epoch"] >= leader_epoch
                 and integer(after.get("scanner_cycle")) and after["scanner_cycle"] >= next_cycle,
