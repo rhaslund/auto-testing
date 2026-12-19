@@ -4992,6 +4992,33 @@
             ],
             "case_ids": []
           }
+        },
+        {
+          "id": "scanner.usage-25-usage-reset-recovery",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "native-test"
+          ],
+          "assertions": [
+            "A full-rebuild usage-state reset reports a bootstrap-pending marker, fences a leader epoch above the previous scanner epoch and a cycle above the previous cycle, and the scanner rebuilds exact bucket usage from an independent inventory after the reset.",
+            "A full-rebuild usage-state reset supersedes a stale bootstrap-pending primary marker when a persisted backup has an epoch at or above it: the reset fences an epoch above the backup, removes the stale backup slot, and leaves the bootstrap-pending rebuild marker ready for startup recovery."
+          ],
+          "probes": {
+            "designCode": "USAGE-25",
+            "procedure": "docs/scanner-usage-validation.md",
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_usage/run_case.sh",
+            "publicScenario": "reset-recovery"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-usage-test.sh"
+            ],
+            "case_ids": []
+          }
         }
       ]
     },

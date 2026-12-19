@@ -88,6 +88,9 @@ class FakeClient:
         self.pending = False
         self.observed = False
         self.malformed = False
+        self.leader_epoch = 1
+        self.reset_next_cycle = None
+        self.reset_requests = []
 
     def s3(self, operation, *arguments, endpoint_index=0):
         self.last_evidence = self.evidence.save("fake-s3", {"operation": operation, "arguments": list(map(str, arguments)),
@@ -139,7 +142,8 @@ class FakeClient:
     def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
-        value = {"scanner_cycle": self.serial, "scanner_epoch": 1, "usage_snapshot_complete": True,
+        value = {"scanner_cycle": self.reset_next_cycle if self.reset_next_cycle is not None else self.serial,
+                 "scanner_epoch": self.leader_epoch, "usage_snapshot_complete": True,
                  "usage_snapshot_converged": not self.pending, "buckets_usage": {}}
         for bucket, rows in self.buckets.items():
             value["buckets_usage"][bucket] = {"objects_count": len({row["Key"] for row in rows}),
@@ -149,6 +153,21 @@ class FakeClient:
                 "usage_value_state": "observed" if self.observed else "certified",
                 "usage_certification": None if self.observed else certificate(self.serial)}
         self.last_evidence = self.evidence.save("fake-admin", value)
+        return value
+
+    def admin_post(self, path, body, endpoint_index=0):
+        if self.malformed:
+            raise ProbeError("Admin returned invalid JSON")
+        payload = json.loads(body)
+        assert path == "/rustfs/admin/v3/scanner/usage-state/reset" and payload == {"mode": "full-rebuild"}
+        self.reset_requests.append((path, payload))
+        previous_cycle = self.reset_next_cycle if self.reset_next_cycle is not None else self.serial
+        self.leader_epoch += 1
+        self.reset_next_cycle = previous_cycle + 1
+        value = {"status": "reset", "mode": "full-rebuild", "usage_state": "bootstrap-pending",
+                 "leader_epoch": self.leader_epoch, "next_cycle": self.reset_next_cycle,
+                 "reset_paths": ["buckets/.usage.v2.json"]}
+        self.last_evidence = self.evidence.save("fake-admin-post", {"path": path, "body": payload, "response": value})
         return value
 
 
@@ -326,6 +345,53 @@ class ValueContractTests(unittest.TestCase):
                         self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v3/datausageinfo")])
                         record = json.loads((Path(directory) / client.last_evidence).read_text())
                         self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v3/datausageinfo"))
+
+    def test_signed_admin_post_includes_body_hash_and_content_type(self):
+        captured = {}
+        class Response:
+            code = 200
+            headers = {"x-amz-request-id": "unit-post"}
+            def read(self, _limit):
+                return b'{"status": "reset"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *_exc):
+                return False
+        def fake_open(req, timeout=None):
+            captured["method"] = req.get_method()
+            captured["data"] = req.data
+            captured["url"] = req.full_url
+            captured["headers"] = {key.lower(): value for key, value in req.header_items()}
+            return Response()
+        with tempfile.TemporaryDirectory() as directory:
+            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+                "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
+            body = b'{"mode":"full-rebuild"}'
+            target = "/rustfs/admin/v3/scanner/usage-state/reset"
+            with patch.object(client.http, "open", side_effect=fake_open):
+                self.assertEqual(client.admin_post(target, body), {"status": "reset"})
+            self.assertEqual((captured["method"], captured["data"], captured["url"]),
+                             ("POST", body, "http://example.invalid" + target))
+            headers = captured["headers"]
+            self.assertEqual(headers["content-type"], "application/json")
+            stamp = headers["x-amz-date"]
+            day = stamp[:8]
+            payload = hashlib.sha256(body).hexdigest()
+            signed = "content-type;host;x-amz-content-sha256;x-amz-date"
+            canonical = ("POST\n" + target + "\n\n"
+                         f"content-type:{headers['content-type']}\n"
+                         f"host:{headers['host']}\n"
+                         f"x-amz-content-sha256:{payload}\n"
+                         f"x-amz-date:{stamp}\n\n{signed}\n{payload}")
+            scope = f"{day}/us-east-1/s3/aws4_request"
+            message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+            key = ("AWS4unit-secret").encode()
+            for part in (day, "us-east-1", "s3", "aws4_request"):
+                key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+            signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+            self.assertEqual(
+                headers["authorization"],
+                f"AWS4-HMAC-SHA256 Credential=unit-access/{scope}, SignedHeaders={signed}, Signature={signature}")
 
 
 class RunnerTests(unittest.TestCase):
@@ -999,6 +1065,52 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue((Path(directory) / client.last_evidence).is_file())
 
 
+    def test_usage_25_reset_recovery_public_probe_and_failures(self):
+        case, = select_cases("USAGE-25")
+        self.assertEqual(case.scenario, "reset-recovery")
+        result = self.run_case(case, convergence_timeout=0.5)
+        self.assertEqual(result["verdict"], "BLOCKED", result)
+        self.assertEqual([item["status"] for item in result["assertions"]], ["PASS", "BLOCKED"], result)
+        self.assertEqual(len(self.client.reset_requests), 1)
+        evidence_path, = (self.directory / "evidence" / case.id).glob("*-assertion.json")
+        evidence = json.loads(evidence_path.read_text())
+        self.assertEqual(evidence["reset"]["usage_state"], "bootstrap-pending")
+        self.assertEqual(evidence["reset"]["reset_paths"], ["buckets/.usage.v2.json"])
+        self.assertGreater(evidence["after_reset"]["scanner_epoch"], evidence["before_reset"]["scanner_epoch"])
+        self.assertGreaterEqual(evidence["after_reset"]["scanner_cycle"], evidence["reset"]["next_cycle"])
+        for mutation, expected in (
+            ("status", "did not report a bootstrap-pending reset"),
+            ("leader", "leader epoch above the previous"),
+            ("cycle", "cycle fence above the previous"),
+            ("primary", "primary usage slot"),
+            ("paths", "outside the scanner usage-state files"),
+            ("adopt", "did not adopt the reset leader epoch"),
+        ):
+            def configure(client, mutation=mutation):
+                original_post = client.admin_post
+                def admin_post(path, body, endpoint_index=0):
+                    value = original_post(path, body, endpoint_index)
+                    if mutation == "status":
+                        value["status"] = "accepted"
+                    elif mutation == "leader":
+                        value["leader_epoch"] = client.leader_epoch - 1
+                    elif mutation == "cycle":
+                        value["next_cycle"] = client.reset_next_cycle - 1
+                    elif mutation == "primary":
+                        value["reset_paths"] = ["buckets/.usage.json"]
+                    elif mutation == "paths":
+                        value["reset_paths"] = ["buckets/.usage.v2.json", "buckets/.other.json"]
+                    elif mutation == "adopt":
+                        client.leader_epoch = 1
+                        client.reset_next_cycle = 1
+                    return value
+                client.admin_post = admin_post
+            with self.subTest(mutation=mutation):
+                failed = self.run_case(case, configure=configure, convergence_timeout=0.2)
+                self.assertEqual(failed["assertions"][0]["status"], "FAIL", failed)
+                self.assertIn(expected, failed["reason"])
+
+
 class NativeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1289,12 +1401,12 @@ class RegistrationTests(unittest.TestCase):
                 results = [execute_case(case, directory, options(execution="native", endpoints=[]), PROVENANCE, client_factory=client)
                            for case in select_cases("all")]
                 client.assert_not_called()
-            self.assertEqual(len(results), 24)
+            self.assertEqual(len(results), 25)
             self.assertTrue(all(result["verdict"] == "BLOCKED" for result in results))
             self.assertTrue(all(result["profile"] == "native-test" and result["hit_count"] == 0 for result in results))
             self.assertTrue(all(result["cleanup_status"] == "PASS" for result in results))
             self.assertTrue(all(assertion["status"] == "BLOCKED" for result in results for assertion in result["assertions"]))
-            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 24)
+            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 25)
 
     def test_usage_rows_are_registered_without_rewriting_source_counts(self):
         catalog = json.loads((ROOT / "validation-cases.json").read_text())
@@ -1312,7 +1424,7 @@ class RegistrationTests(unittest.TestCase):
             [case["id"] for module in catalog_modules(catalog) for case in module["cases"]],
             source_and_local_ids,
         )
-        self.assertEqual(len(select_cases("all")), 24)
+        self.assertEqual(len(select_cases("all")), 25)
         self.assertEqual([case.number for case in select_cases("blackbox")], [1, 20])
         self.assertNotIn(CASES[0].id, [case for case, _ in sweepable_cases(catalog)])
         self.assertEqual(select_validation_cases(catalog, case=CASES[0].id), [(CASES[0].id, "scanner-usage-regressions")])
@@ -1335,7 +1447,7 @@ class RegistrationTests(unittest.TestCase):
                                   "--cases", "all", "--artifacts-dir", str(destination),
                                   "--candidate-manifest", str(Path(directory) / "not-a-manifest")], 10)
             self.assertEqual(result["exit_code"], 0, result)
-            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 24)
+            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 25)
             self.assertFalse(destination.exists())
 
     def test_usage_24_contract_oracle_and_native_command_binding(self):
@@ -1417,6 +1529,69 @@ class RegistrationTests(unittest.TestCase):
                                   native_manifest=manifest)
             self.assertEqual(result["verdict"], "PASS", result)
             self.assertEqual(result["assertions"][0]["native_evidence"][0]["hard_failures"], 0)
+
+    def test_usage_25_contract_oracle_and_native_command_binding(self):
+        case, = select_cases("USAGE-25")
+        self.assertEqual(case.id, "scanner.usage-25-usage-reset-recovery")
+        self.assertEqual(case.design_id, "USAGE-25")
+        expected_test = "scanner::tests::scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup"
+        self.assertEqual(expected_native_test(case), expected_test)
+        self.assertEqual(NATIVE_TEST_BINDINGS["USAGE-25"]["crate"], "rustfs-scanner")
+        validate_native_binding(case, expected_test)
+        validate_native_binding(case, "scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup")
+        with self.assertRaises(ProbeError) as mismatch:
+            validate_native_binding(case, "scanner::tests::other_reset_test")
+        self.assertEqual(mismatch.exception.verdict, "UNSUPPORTED")
+        good = {"cases": [{
+            "backup_epoch": 7, "leader_epoch": 8, "next_cycle": 42, "reset_above_backup": True,
+            "backup_removed": True, "usage_state": "bootstrap-pending", "startup_floor_epoch": 8,
+            "reset_paths": ["buckets/.usage.v2.json", "buckets/.usage.v2.json.bkp"],
+        }]}
+        evaluate_native_assertion(case, "USAGE-25-A02", good)
+        for evidence in (
+            {"cases": []},
+            {"cases": [dict(good["cases"][0], reset_above_backup=False)]},
+            {"cases": [dict(good["cases"][0], backup_removed=False)]},
+            {"cases": [dict(good["cases"][0], usage_state="certified")]},
+            {"cases": [dict(good["cases"][0], leader_epoch=7)]},
+            {"cases": [dict(good["cases"][0], startup_floor_epoch=7)]},
+            {"cases": [dict(good["cases"][0], reset_paths=["buckets/.usage.v2.json"])]},
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(ProbeError) as error:
+                evaluate_native_assertion(case, "USAGE-25-A02", evidence)
+            self.assertEqual(error.exception.verdict, "FAIL")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "rustfs-scanner"
+            payload = {"case_id": "USAGE-25", "assertion_id": "USAGE-25-A02", "status": "PASS", "evidence": good}
+            cleanup_payload = {"case_id": "USAGE-25", "status": "PASS"}
+            fake_bin.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"if '--list' in sys.argv:\n"
+                f"    print({(expected_test + ': test')!r})\n"
+                f"else:\n"
+                f"    print('running 1 test')\n"
+                f"    print({('test ' + expected_test + ' ... ok')!r})\n"
+                f"    print({('usage_assertion: ' + json.dumps(payload))!r})\n"
+                f"    print({('usage_cleanup: ' + json.dumps(cleanup_payload))!r})\n"
+                f"    print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out;')\n"
+            )
+            fake_bin.chmod(0o700)
+            manifest = {
+                "schema_version": 1,
+                "source_commit": PROVENANCE["source_commit"],
+                "cases": {"USAGE-25": {"tests": [{
+                    "binary": str(fake_bin), "binary_sha256": sha256(fake_bin),
+                    "test": expected_test, "assertions": ["USAGE-25-A02"],
+                }]}},
+            }
+            def factory(*args, **kwargs):
+                self.client = FakeClient(*args, **kwargs)
+                return self.client
+            result = execute_case(case, root / "artifacts", options(convergence_timeout=0.2), PROVENANCE,
+                                  native_manifest=manifest, client_factory=factory)
+            self.assertEqual(result["verdict"], "PASS", result)
+            self.assertTrue(result["assertions"][1]["native_evidence"][0]["cases"][0]["backup_removed"])
 
 
 if __name__ == "__main__":

@@ -400,6 +400,48 @@ class PublicProbe:
             "objects": objects, "size": size, "completed_at_ms": completed_ms},
             "account_progress": progress}
 
+    def reset_recovery(self):
+        bucket = self.fixture.create("reset-recovery")
+        self.seed(bucket)
+        values, oracle = self.fixture.oracle(bucket, verify_payloads=True)
+        initial = self.wait_usage(bucket, values)
+        before = self.observed[-1]
+        epoch, cycle = before.get("scanner_epoch"), before.get("scanner_cycle")
+        require(integer(epoch) and integer(cycle),
+                "Usage reset recovery requires the published scanner epoch and cycle identity", "UNSUPPORTED")
+        reset = self.client.admin_post("/rustfs/admin/v3/scanner/usage-state/reset",
+                                       b'{"mode":"full-rebuild"}')
+        require(reset.get("status") == "reset" and reset.get("mode") == "full-rebuild"
+                and reset.get("usage_state") == "bootstrap-pending",
+                "Full-rebuild usage reset did not report a bootstrap-pending reset", "FAIL")
+        leader_epoch, next_cycle = reset.get("leader_epoch"), reset.get("next_cycle")
+        paths = reset.get("reset_paths")
+        usage_slots = {"buckets/.usage.v2.json", "buckets/.usage.v2.json.bkp", "buckets/.usage.json",
+                       "buckets/.usage.json.bkp", "buckets/.usage.observed.json"}
+        require(integer(leader_epoch) and integer(next_cycle) and isinstance(paths, list)
+                and all(isinstance(path, str) for path in paths),
+                "Full-rebuild usage reset response is malformed", "FAIL")
+        require(leader_epoch > epoch,
+                "Usage reset did not fence a leader epoch above the previous scanner epoch", "FAIL")
+        require(next_cycle > cycle,
+                "Usage reset did not advance the cycle fence above the previous cycle", "FAIL")
+        require("buckets/.usage.v2.json" in paths,
+                "Usage reset did not replace the primary usage slot", "FAIL")
+        require(set(paths) <= usage_slots,
+                "Usage reset reported a slot outside the scanner usage-state files", "FAIL")
+        # The reset fences a fresh leader epoch; prior cycle history is superseded.
+        self.cycles = CycleTracker()
+        values, oracle = self.fixture.oracle(bucket, verify_payloads=True)
+        converged = self.wait_usage(bucket, values)
+        after = self.observed[-1]
+        require(integer(after.get("scanner_epoch")) and after["scanner_epoch"] >= leader_epoch
+                and integer(after.get("scanner_cycle")) and after["scanner_cycle"] >= next_cycle,
+                "Rebuilt usage publication did not adopt the reset leader epoch and cycle fence", "FAIL")
+        self.check(0, {"before_reset": {"scanner_epoch": epoch, "scanner_cycle": cycle},
+                       "initial_convergence": initial, "reset": reset, "independent_inventory": oracle,
+                       "after_reset": {"scanner_epoch": after["scanner_epoch"], "scanner_cycle": after["scanner_cycle"]},
+                       "convergence": converged})
+
     def freshness(self):
         bucket = self.fixture.create("freshness")
         self.seed(bucket)

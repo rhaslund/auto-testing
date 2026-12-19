@@ -115,6 +115,9 @@ CASES = (
         ("native", "A signed receipt for durable partial progress is accepted when only the worker and leader publication epochs differ. A companion observation retains the worker identity and is rejected if its epoch differs from the receipt."),)),
     Case(24, "local-checkpoint-retry-bucket", "Requeue and converge retry bucket during local worker checkpoint recovery", None, (
         ("native", "A local worker checkpoint recovery that classifies a bucket into RetryBucket requeues that bucket across scanner rounds with zero hard failures and converges to a complete usage snapshot."),)),
+    Case(25, "usage-reset-recovery", "Usage-state reset supersedes stale bootstrap state and rebuilds usage", "reset-recovery", (
+        ("public", "A full-rebuild usage-state reset reports a bootstrap-pending marker, fences a leader epoch above the previous scanner epoch and a cycle above the previous cycle, and the scanner rebuilds exact bucket usage from an independent inventory after the reset."),
+        ("native", "A full-rebuild usage-state reset supersedes a stale bootstrap-pending primary marker when a persisted backup has an epoch at or above it: the reset fences an epoch above the backup, removes the stale backup slot, and leaves the bootstrap-pending rebuild marker ready for startup recovery."))),
 )
 
 

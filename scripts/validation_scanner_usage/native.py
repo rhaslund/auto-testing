@@ -18,6 +18,11 @@ NATIVE_TEST_BINDINGS = {
         "test": "scanner_io::tests::checkpoint_owner::local_worker_checkpoint_retry_bucket_requeues_and_converges",
         "assertions": ("USAGE-24-A01",),
     },
+    "USAGE-25": {
+        "crate": "rustfs-scanner",
+        "test": "scanner::tests::scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup",
+        "assertions": ("USAGE-25-A02",),
+    },
 }
 
 
@@ -59,6 +64,36 @@ def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
         ):
             raise ProbeError(
                 "USAGE-24 retry-bucket checkpoint oracle failed: expected snapshot_complete=true, hard_failures=0, and bucket_completed=true",
+                "FAIL",
+                cleanup_status="FAIL",
+            )
+    if case.design_id == "USAGE-25" and identifier == "USAGE-25-A02":
+        cases = evidence.get("cases")
+        valid = isinstance(cases, list) and bool(cases)
+        if valid:
+            for item in cases:
+                if not (
+                    isinstance(item, dict)
+                    and item.get("reset_above_backup") is True
+                    and item.get("backup_removed") is True
+                    and item.get("usage_state") == "bootstrap-pending"
+                    and type(item.get("backup_epoch")) is int
+                    and type(item.get("leader_epoch")) is int
+                    and type(item.get("next_cycle")) is int
+                    and type(item.get("startup_floor_epoch")) is int
+                    and item["backup_epoch"] >= 0
+                    and item["leader_epoch"] > item["backup_epoch"]
+                    and item["startup_floor_epoch"] == item["leader_epoch"]
+                    and item["next_cycle"] > 0
+                    and isinstance(item.get("reset_paths"), list)
+                    and "buckets/.usage.v2.json" in item["reset_paths"]
+                    and "buckets/.usage.v2.json.bkp" in item["reset_paths"]
+                ):
+                    valid = False
+                    break
+        if not valid:
+            raise ProbeError(
+                "USAGE-25 usage reset-recovery oracle failed: expected reset leader_epoch above the backup epoch, backup removed, bootstrap-pending usage state and cleared usage slots",
                 "FAIL",
                 cleanup_status="FAIL",
             )
