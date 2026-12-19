@@ -374,10 +374,23 @@ class PublicProbe:
                     "Account snapshot changed certified bucket totals", "FAIL")
         progress = info.get("scan_progress")
         if progress is None:
+            if usage_updated_at == cert_ms:
+                # A new Complete cycle can publish a primary baseline and clear
+                # non-pending observations (or the companion read can time out)
+                # between the two Admin reads. Re-read the strict snapshot once:
+                # a cleared estimate means this sample is not evidence of an
+                # omitted field; an estimate still present means accountinfo is
+                # inconsistent.
+                refreshed = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+                require(refreshed.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
+                refreshed_observed = refreshed.get("observed_buckets", {})
+                require(isinstance(refreshed_observed, dict),
+                        "Strict usage snapshot observed_buckets must be an object", "FAIL")
+                if refreshed_observed.get(bucket) is None:
+                    return None
+                raise ProbeError("Account snapshot omitted the carried bucket estimate", "FAIL")
             # A publication between the two reads can legitimately drop the
-            # separate estimate: a newer certificate has no newer observation
-            # yet, or the same certificate transitioned between certified and
-            # carried.
+            # separate estimate when a newer certificate has no newer observation yet.
             require(usage_updated_at > cert_ms or info.get("usage_value_state") != view["state"],
                     "Account snapshot omitted the carried bucket estimate", "FAIL")
         else:

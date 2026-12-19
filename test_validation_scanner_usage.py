@@ -546,7 +546,7 @@ class RunnerTests(unittest.TestCase):
         cases = {
             "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
                 usage_value_state="certified", usage_updated_at=1800000000000, objects=12, size=120),
-            "carried_without_progress_same_certificate": lambda s, a: a["buckets"][0].pop("scan_progress"),
+            "carried_without_progress_observed_still_present": lambda s, a: a["buckets"][0].pop("scan_progress"),
             "certificate_time_backwards": lambda s, a: a["buckets"][0].update(
                 usage_updated_at=1799999999999),
             "progress_time_backwards": lambda s, a: a["buckets"][0]["scan_progress"].update(
@@ -574,10 +574,27 @@ class RunnerTests(unittest.TestCase):
         result = probe.snapshot_estimate("bucket")
         self.assertEqual(result["row"]["state"], "certified")
         self.assertEqual(result["account_progress"]["stage"], "completed")
+
+        # The same certificate can lose scan_progress when a new baseline clears
+        # the observation; the re-read distinguishes that from omitted data.
         account_value["buckets"][0].pop("scan_progress")
+        refreshed = copy.deepcopy(snapshot_value)
+        refreshed["observed_buckets"] = {}
+        paths = []
+        responses = [snapshot_value, account_value, refreshed]
+        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+            paths.append(path)
+            return copy.deepcopy(responses.pop(0))
+        probe = PublicProbe(SimpleNamespace(admin=admin), Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
+                                 "/rustfs/admin/v3/accountinfo?view=snapshot",
+                                 "/rustfs/admin/v3/datausageinfo?view=snapshot"])
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
                             Mock(), Mock(), options())
-        self.assertIsNone(probe.snapshot_estimate("bucket")["account_progress"])
+        with self.assertRaises(ProbeError) as error:
+            probe.snapshot_estimate("bucket")
+        self.assertEqual(error.exception.verdict, "FAIL")
 
         # A newer carried certificate drops the estimate without a newer observation.
         snapshot_value, account_value = self.snapshot_estimate_payloads()
