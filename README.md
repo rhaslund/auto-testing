@@ -714,6 +714,17 @@ For TIER-117 the runner sets `RUSTFS_E2E_TIER_PROOF_BARRIER_DIR` only on the ini
 
 Missing endpoints or hooks, incomplete evidence, client timeouts and incorrect business error codes fail the run. On failure the runner prints the location of a private directory containing any saved server logs. The fixture data is cleaned up. Server logs may contain sensitive diagnostics. These standalone cases are outside the two-topology report. Run the fast contract tests with `python3 -B -m unittest -v test_validation_tier_remove_long_proof.py`.
 
+### Self-hosted tier outbound allowlist for shared addresses (rustfs/rustfs#11006)
+
+[Issue #11006](https://github.com/rustfs/rustfs/issues/11006) covers a self-hosted RustFS tier whose endpoint hostname resolves to a shared `100.64.0.0/10` address. The `tiering.outbound-allowlist-shared` case starts disposable cold and hot RustFS processes on an isolated Linux host, with an IPv4 address in `100.64.0.0/10` assigned to the host. The cold process listens on that address and the hot process listens on loopback with `RUSTFS_OUTBOUND_ALLOW_ORIGINS` set to the exact cold origin plus metadata, link-local, and loopback probe origins. Adding tiers for those forbidden origins and for an unlisted port on the shared address must fail with HTTP 400 `InvalidArgument` and a `tier endpoint is not allowed` diagnostic. Adding the allowlisted shared tier must succeed; the runner then uploads an object, writes a transition lifecycle rule, runs the manual transition, waits for the cold bucket object and `COLD` storage class, and requires `GET` to return the original bytes.
+
+```bash
+python3 -B scripts/tier_outbound_allowlist.py --rustfs-bin /path/to/rustfs --target-host 100.64.0.40
+python3 -B scripts/tier_outbound_allowlist.py --rustfs-bin /path/to/rustfs --target-host 100.64.0.40 --target-hostname cold.example.internal
+```
+
+Replace the example address with a shared IPv4 address assigned to the test host. With `--target-hostname`, the name must resolve only to `--target-host` (for example through `/etc/hosts`); that path exercises connection-time DNS filtering of shared answers. The release binary rejects loopback tier destinations, so the target cannot use loopback. The runner cleans up both processes and temporary volumes. Run the offline contract tests with `python3 -B -m unittest -v test_validation_tier_outbound_allowlist.py`.
+
 ## Standalone regression and probe runners
 
 In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalone runners live under `scripts/` (backed by `scripts/lib/s3_sigv4.py`) with matching local stub/mutation `unittest` suites:
